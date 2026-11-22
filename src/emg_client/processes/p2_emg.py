@@ -1,0 +1,455 @@
+"""Independent P2 EMG acquisition runtime and spawn worker loop (2000Hz batching + hot reload)."""
+
+from __future__ import annotations
+
+import os
+import queue
+import time
+from dataclasses import asdict
+from typing import Any
+
+from emg_client.config.models import AppConfig, ConfigValidationError, EmgConfig
+from emg_client.contracts.ipc import (
+    ControlCommand,
+    ControlCommandType,
+    ProcessRole,
+    QueueAccounting,
+    StatusEvent,
+    StatusEventType,
+)
+from emg_client.emg.ble_source import BleakEmgSource
+from emg_client.emg.contracts import BleConstants, BleDeviceConfig, EmgBatch
+from emg_client.emg.filter_config import EmgPipelineConfig, FilterEpochEvent
+from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID, MockEmgSource
+from emg_client.emg.pipeline import EmgPipeline
+from emg_client.emg.source import EmgDeviceSource
+from emg_client.logging_setup import configure_process_logging
+from emg_client.platform_adapters.base import BleAdapter
+from emg_client.platform_adapters.registry import get_platform_bundle
+
+
+def build_emg_source_from_config(
+    emg_cfg: EmgConfig,
+    *,
+    ble_adapter: BleAdapter | None = None,
+    realtime_pacing: bool = True,
+    segments_per_packet: int = 10,
+) -> EmgDeviceSource:
+    """Instantiate MockEmgSource or BleakEmgSource from top-level EmgConfig."""
+    adapter = ble_adapter or get_platform_bundle().ble
+    if emg_cfg.source_kind == "mock":
+        device_id = emg_cfg.target_device_id or DEFAULT_MOCK_DEVICE_ID
+        return MockEmgSource(
+            device_id=device_id,
+            sample_rate_hz=emg_cfg.sample_rate_hz,
+            segments_per_packet=segments_per_packet,
+            realtime_pacing=realtime_pacing,
+            ble_adapter=adapter,
+        )
+    if emg_cfg.source_kind == "ble":
+        device_id = emg_cfg.target_device_id or "AA:BB:CC:DD:EE:01"
+        ble_cfg = BleDeviceConfig(sampling_rate=emg_cfg.sample_rate_hz)
+        return BleakEmgSource(
+            device_id=device_id,
+            sample_rate_hz=emg_cfg.sample_rate_hz,
+            ble_config=ble_cfg,
+            ble_adapter=adapter,
+        )
+    raise ConfigValidationError(f"Unsupported emg.source_kind: {emg_cfg.source_kind!r}")
+
+
+class P2EmgRuntime:
+    """Core runtime for P2 EMG acquisition, dual-stream preprocessing, and queue accounting.
+
+    Can be driven directly in-process for deterministic 2000Hz stress tests or executed
+    inside the spawned `P2-EMG` worker process.
+    """
+
+    def __init__(
+        self,
+        config: AppConfig,
+        cmd_queue: Any,
+        status_queue: Any,
+        *,
+        emg_data_queue: Any | None = None,
+        emg_gui_queue: Any | None = None,
+        source: EmgDeviceSource | None = None,
+        pipeline: EmgPipeline | None = None,
+        heartbeat_interval_sec: float = 0.5,
+        read_timeout_sec: float = 0.005,
+        idle_cmd_timeout_sec: float = 0.02,
+        realtime_mock_pacing: bool = True,
+        segments_per_packet: int = 10,
+        pid: int | None = None,
+    ) -> None:
+        self._config = config
+        self._config.validate()
+        self._cmd_queue = cmd_queue
+        self._status_queue = status_queue
+        self._emg_data_queue = emg_data_queue
+        self._emg_gui_queue = emg_gui_queue
+        self._heartbeat_interval_sec = float(heartbeat_interval_sec)
+        self._read_timeout_sec = float(read_timeout_sec)
+        self._idle_cmd_timeout_sec = float(idle_cmd_timeout_sec)
+        self._pid = os.getpid() if pid is None else int(pid)
+        self._role = ProcessRole.P2_EMG
+        self._bundle = get_platform_bundle()
+
+        self._source: EmgDeviceSource = (
+            source
+            if source is not None
+            else build_emg_source_from_config(
+                self._config.emg,
+                ble_adapter=self._bundle.ble,
+                realtime_pacing=realtime_mock_pacing,
+                segments_per_packet=segments_per_packet,
+            )
+        )
+        self._pipeline: EmgPipeline = (
+            pipeline
+            if pipeline is not None
+            else EmgPipeline(EmgPipelineConfig.from_emg_config(self._config.emg))
+        )
+
+        self.status_accounting = QueueAccounting(queue_name="P2-EMG->P1.status")
+        self.data_accounting = QueueAccounting(queue_name="P2-EMG->P4.emg_data")
+        self.sample_accounting = QueueAccounting(queue_name="P2-EMG->P4.emg_samples")
+        self.gui_accounting = QueueAccounting(queue_name="P2-EMG->P1.emg_gui")
+
+        self._session_active: bool = False
+        self._session_id: str | None = None
+        self._last_heartbeat_mono: float = time.monotonic()
+
+    @property
+    def config(self) -> AppConfig:
+        return self._config
+
+    @property
+    def source(self) -> EmgDeviceSource:
+        return self._source
+
+    @property
+    def pipeline(self) -> EmgPipeline:
+        return self._pipeline
+
+    @property
+    def session_active(self) -> bool:
+        return self._session_active
+
+    @property
+    def session_id(self) -> str | None:
+        return self._session_id
+
+    def build_telemetry_payload(self, **extra: Any) -> dict[str, Any]:
+        """Construct a rich telemetry snapshot of stream quality, filter epochs, and queues."""
+        payload: dict[str, Any] = {
+            "platform": self._bundle.platform.value,
+            "session_active": self._session_active,
+            "session_id": self._session_id,
+            "source_kind": self._source.source_kind,
+            "device_id": self._source.device_id,
+            "sample_rate_hz": self._source.sample_rate_hz,
+            "is_connected": self._source.is_connected,
+            "is_streaming": self._source.is_streaming,
+            "quality_metrics": asdict(self._source.quality_metrics),
+            "data_accounting": asdict(self.data_accounting),
+            "sample_accounting": asdict(self.sample_accounting),
+            "gui_accounting": asdict(self.gui_accounting),
+            "filter_epoch_id": self._pipeline.epoch_id,
+            "filter_epochs": [ep.to_dict() for ep in self._pipeline.epoch_history],
+            "total_samples_processed": self._pipeline.total_samples_processed,
+            "last_process_time_ms": self._pipeline.last_process_time_ms,
+            "max_process_time_ms": self._pipeline.max_process_time_ms,
+        }
+        if isinstance(self._source, BleakEmgSource):
+            payload["ble_link_diagnostics"] = self._source.link_diagnostics.to_dict()
+        payload.update(extra)
+        return payload
+
+    def emit_status(
+        self,
+        event_type: StatusEventType,
+        *,
+        correlation_id: str | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> StatusEvent:
+        """Emit a StatusEvent to P1 while maintaining strict status_accounting conservation."""
+        self.status_accounting.record_put_success(1)
+        snapshot = QueueAccounting(
+            queue_name=self.status_accounting.queue_name,
+            produced=self.status_accounting.produced,
+            enqueued=self.status_accounting.enqueued,
+            consumed=self.status_accounting.consumed,
+            drop_overflow=self.status_accounting.drop_overflow,
+        )
+        event = StatusEvent(
+            event_type=event_type,
+            source_role=self._role,
+            pid=self._pid,
+            correlation_id=correlation_id,
+            accounting=snapshot,
+            payload=payload if payload is not None else {},
+        )
+        try:
+            self._status_queue.put_nowait(event)
+        except queue.Full:
+            self.status_accounting.enqueued -= 1
+            self.status_accounting.drop_overflow += 1
+        return event
+
+    def _enqueue_processed_batch(self, batch: EmgBatch) -> None:
+        n_samples = batch.sample_count
+        if self._emg_data_queue is not None:
+            try:
+                self._emg_data_queue.put_nowait(batch)
+                self.data_accounting.record_put_success(1)
+                self.sample_accounting.record_put_success(n_samples)
+            except queue.Full:
+                self.data_accounting.record_put_drop(1)
+                self.sample_accounting.record_put_drop(n_samples)
+        else:
+            self.data_accounting.record_put_success(1)
+            self.sample_accounting.record_put_success(n_samples)
+
+        if self._emg_gui_queue is not None:
+            try:
+                self._emg_gui_queue.put_nowait(batch)
+                self.gui_accounting.record_put_success(1)
+            except queue.Full:
+                self.gui_accounting.record_put_drop(1)
+
+    def acquire_and_process_once(self, read_timeout_s: float | None = None) -> EmgBatch | None:
+        """Read one batch from EmgDeviceSource, filter via EmgPipeline, and enqueue downstream."""
+        if not self._session_active or not self._source.is_streaming:
+            return None
+
+        timeout = self._read_timeout_sec if read_timeout_s is None else float(read_timeout_s)
+        raw_batch = self._source.read_batch(timeout_s=timeout)
+        if raw_batch is None or raw_batch.sample_count == 0:
+            return None
+
+        processed_batch = self._pipeline.process_batch(raw_batch)
+        self._enqueue_processed_batch(processed_batch)
+        return processed_batch
+
+    def _resolve_pipeline_update_config(self, payload: dict[str, Any]) -> EmgPipelineConfig:
+        if "pipeline_config" in payload:
+            raw_pipe = payload["pipeline_config"]
+            if isinstance(raw_pipe, EmgPipelineConfig):
+                return raw_pipe
+            if isinstance(raw_pipe, dict):
+                merged = self._pipeline.config.to_dict()
+                merged.update(raw_pipe)
+                return EmgPipelineConfig.from_dict(merged)
+            raise ConfigValidationError(f"Invalid pipeline_config payload: {raw_pipe!r}")
+
+        if "emg_config" in payload:
+            raw_emg = payload["emg_config"]
+            emg_cfg = raw_emg if isinstance(raw_emg, EmgConfig) else EmgConfig(**raw_emg)
+            emg_cfg.validate()
+            self._config.emg = emg_cfg
+            return EmgPipelineConfig.from_emg_config(emg_cfg)
+
+        if "config" in payload:
+            new_app_cfg = AppConfig.from_dict(payload["config"])
+            self._config = new_app_cfg
+            return EmgPipelineConfig.from_emg_config(new_app_cfg.emg)
+
+        # Fallback: treat top-level payload keys matching EmgPipelineConfig as partial overrides
+        merged = self._pipeline.config.to_dict()
+        known_keys = set(merged.keys())
+        overrides = {k: v for k, v in payload.items() if k in known_keys}
+        if overrides:
+            merged.update(overrides)
+            return EmgPipelineConfig.from_dict(merged)
+
+        return EmgPipelineConfig.from_emg_config(self._config.emg)
+
+    def handle_command(self, cmd: ControlCommand) -> bool:
+        """Process a single ControlCommand. Returns False when SHUTDOWN is processed."""
+        if cmd.command_type == ControlCommandType.PING:
+            self.emit_status(
+                StatusEventType.PONG,
+                correlation_id=cmd.command_id,
+                payload={
+                    "echo": cmd.payload,
+                    "source_kind": self._source.source_kind,
+                    "device_id": self._source.device_id,
+                    "is_connected": self._source.is_connected,
+                    "is_streaming": self._source.is_streaming,
+                },
+            )
+            return True
+
+        if cmd.command_type == ControlCommandType.START_SESSION:
+            try:
+                if not self._source.is_connected:
+                    self._source.connect()
+                if cmd.payload.get("reset_pipeline", False):
+                    self._pipeline.reset()
+                self._pipeline.sync_sample_rate(self._source.sample_rate_hz)
+                if not self._source.is_streaming:
+                    self._source.start_stream()
+                self._session_active = True
+                self._session_id = str(cmd.payload.get("session_id", "default"))
+                self.emit_status(
+                    StatusEventType.SESSION_STARTED,
+                    correlation_id=cmd.command_id,
+                    payload=self.build_telemetry_payload(),
+                )
+            except Exception as exc:
+                self._session_active = False
+                self.emit_status(
+                    StatusEventType.ERROR,
+                    correlation_id=cmd.command_id,
+                    payload={"error": f"Failed to start EMG session: {exc}"},
+                )
+            return True
+
+        if cmd.command_type == ControlCommandType.STOP_SESSION:
+            # Stop collection while keeping the device connection alive (cmd=5 persistent link)
+            try:
+                if self._source.is_streaming:
+                    self._source.stop_stream()
+            except Exception as exc:
+                self.emit_status(
+                    StatusEventType.ERROR,
+                    correlation_id=cmd.command_id,
+                    payload={"error": f"Error stopping EMG stream: {exc}"},
+                )
+            self._session_active = False
+            self.emit_status(
+                StatusEventType.SESSION_STOPPED,
+                correlation_id=cmd.command_id,
+                payload=self.build_telemetry_payload(),
+            )
+            return True
+
+        if cmd.command_type == ControlCommandType.UPDATE_CONFIG:
+            try:
+                target_cfg = self._resolve_pipeline_update_config(cmd.payload)
+                epoch_event: FilterEpochEvent = self._pipeline.update_config(target_cfg)
+                self.emit_status(
+                    StatusEventType.CONFIG_UPDATED,
+                    correlation_id=cmd.command_id,
+                    payload=self.build_telemetry_payload(
+                        latest_epoch=epoch_event.to_dict(),
+                    ),
+                )
+            except (ConfigValidationError, ValueError, TypeError) as exc:
+                self.emit_status(
+                    StatusEventType.ERROR,
+                    correlation_id=cmd.command_id,
+                    payload={"error": str(exc)},
+                )
+            return True
+
+        if cmd.command_type == ControlCommandType.SHUTDOWN:
+            try:
+                if self._source.is_streaming:
+                    self._source.stop_stream()
+                if self._source.is_connected:
+                    self._source.disconnect()
+            except Exception:
+                pass
+            self._session_active = False
+            self.emit_status(
+                StatusEventType.SHUTTING_DOWN,
+                correlation_id=cmd.command_id,
+                payload=self.build_telemetry_payload(),
+            )
+            return False
+
+        return True
+
+    def process_pending_commands(self, wait_timeout_s: float = 0.0) -> bool:
+        """Drain and handle pending control commands. Returns False if SHUTDOWN received."""
+        first = True
+        while True:
+            try:
+                if first and wait_timeout_s > 0.0:
+                    cmd = self._cmd_queue.get(timeout=wait_timeout_s)
+                else:
+                    cmd = self._cmd_queue.get_nowait()
+                first = False
+            except queue.Empty:
+                break
+
+            if isinstance(cmd, ControlCommand):
+                keep_running = self.handle_command(cmd)
+                if not keep_running:
+                    return False
+        return True
+
+    def maybe_emit_heartbeat(self, now_mono: float | None = None) -> bool:
+        """Emit periodic HEARTBEAT status event if heartbeat_interval_sec has elapsed."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if (now - self._last_heartbeat_mono) >= self._heartbeat_interval_sec:
+            self.emit_status(
+                StatusEventType.HEARTBEAT,
+                payload=self.build_telemetry_payload(),
+            )
+            self._last_heartbeat_mono = now
+            return True
+        return False
+
+    def run_forever(self) -> None:
+        """Execute the main P2 EMG worker event loop until SHUTDOWN command."""
+        logger = configure_process_logging(process_role=self._role.value)
+        with self._bundle.timer:
+            logger.info(
+                "P2 EMG worker started on platform=%s source_kind=%s sample_rate_hz=%d",
+                self._bundle.platform.value,
+                self._source.source_kind,
+                self._source.sample_rate_hz,
+            )
+            self.emit_status(
+                StatusEventType.READY,
+                payload=self.build_telemetry_payload(),
+            )
+            self._last_heartbeat_mono = time.monotonic()
+
+            while True:
+                self.maybe_emit_heartbeat()
+
+                if self._session_active and self._source.is_streaming:
+                    if not self.process_pending_commands(wait_timeout_s=0.0):
+                        logger.info("P2 EMG worker shutting down cleanly from active session")
+                        break
+                    if self._session_active and self._source.is_streaming:
+                        self.acquire_and_process_once(read_timeout_s=self._read_timeout_sec)
+                else:
+                    if not self.process_pending_commands(
+                        wait_timeout_s=self._idle_cmd_timeout_sec
+                    ):
+                        logger.info("P2 EMG worker shutting down cleanly from idle state")
+                        break
+
+
+def run_p2_emg_worker(
+    cmd_queue: Any,
+    status_queue: Any,
+    config_dict: dict[str, Any],
+    heartbeat_interval_sec: float = 0.5,
+    emg_data_queue: Any | None = None,
+    emg_gui_queue: Any | None = None,
+) -> None:
+    """Top-level picklable entrypoint for the spawned P2-EMG worker process."""
+    config = AppConfig.from_dict(config_dict)
+    runtime = P2EmgRuntime(
+        config=config,
+        cmd_queue=cmd_queue,
+        status_queue=status_queue,
+        emg_data_queue=emg_data_queue,
+        emg_gui_queue=emg_gui_queue,
+        heartbeat_interval_sec=heartbeat_interval_sec,
+    )
+    runtime.run_forever()
+
+
+__all__ = [
+    "BleConstants",
+    "P2EmgRuntime",
+    "build_emg_source_from_config",
+    "run_p2_emg_worker",
+]

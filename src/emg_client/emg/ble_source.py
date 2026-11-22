@@ -1,0 +1,1112 @@
+"""Cross-platform BleakEmgSource with 2-phase GATT handshake, persistent link, and watchdog."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import queue
+import threading
+import time
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field
+from enum import StrEnum
+from typing import Any
+
+import numpy as np
+
+from emg_client.emg.contracts import (
+    BleConstants,
+    BleDeviceConfig,
+    BleGattCommandBuilder,
+    EmgBatch,
+    EmgSourceKind,
+    EmgStreamDiagnostics,
+    validate_sample_rate_hz,
+)
+from emg_client.emg.parser import EmgPacketParser, SegmentInput, encode_fad3_packet
+from emg_client.emg.source import EmgDeviceSource
+from emg_client.platform_adapters.base import (
+    BleAdapter,
+    HostPlatform,
+    is_valid_ble_device_id,
+    normalize_ble_device_id,
+)
+from emg_client.platform_adapters.registry import get_platform_bundle
+
+
+class BleConnectionPhase(StrEnum):
+    """Lifecycle phases for the two-phase wristband2 BLE GATT protocol."""
+
+    IDLE = "idle"
+    SCANNING = "scanning"
+    CONNECTING = "connecting"
+    CONNECTED_PHASE1 = "connected_phase1"
+    STARTING_PHASE2 = "starting_phase2"
+    STREAMING = "streaming"
+    RECONNECTING = "reconnecting"
+    DISCONNECTING = "disconnecting"
+
+
+@dataclass(frozen=True, slots=True)
+class BleDiscoveredDevice:
+    """Platform-neutral BLE scan result compatible with MAC and macOS CoreBluetooth UUID."""
+
+    device_id: str
+    name: str
+    rssi: int | None = None
+    service_uuids: tuple[str, ...] = ()
+    matched_by_service: bool = False
+    raw_device: Any = None
+
+    def __post_init__(self) -> None:
+        normalized_id = normalize_ble_device_id(self.device_id)
+        normalized_uuids = tuple(
+            str(u).strip().lower() for u in self.service_uuids if str(u).strip()
+        )
+        has_target_svc = any(
+            u in (BleConstants.SERVICE_UUID_PRIMARY, BleConstants.SERVICE_UUID_ALTERNATE)
+            for u in normalized_uuids
+        )
+        object.__setattr__(self, "device_id", normalized_id)
+        object.__setattr__(self, "service_uuids", normalized_uuids)
+        object.__setattr__(
+            self,
+            "matched_by_service",
+            bool(self.matched_by_service or has_target_svc),
+        )
+
+
+@dataclass(slots=True)
+class BleLinkDiagnostics:
+    """Mutable diagnostics for BLE discovery, 2-phase handshake, heartbeats, and reconnects."""
+
+    phase: BleConnectionPhase = BleConnectionPhase.IDLE
+    connected: bool = False
+    phase1_ready: bool = False
+    phase2_streaming: bool = False
+    backend_name: str = "unknown"
+    active_service_uuid: str | None = None
+    requested_services: tuple[str, ...] = ()
+    negotiated_mtu: int = 23
+    battery_level: int | None = None
+    fad2_subscribed: bool = False
+    fad3_subscribed: bool = False
+    cmd8_config_sent_count: int = 0
+    cmd3_start_sent_count: int = 0
+    cmd4_heartbeat_sent_count: int = 0
+    cmd5_stop_sent_count: int = 0
+    cmd7_load_config_sent_count: int = 0
+    last_cmd8_sampling_rate: int | None = None
+    fad2_responses: list[str] = field(default_factory=list)
+    fad3_notification_count: int = 0
+    watchdog_trigger_count: int = 0
+    unexpected_disconnect_count: int = 0
+    reconnect_attempt_count: int = 0
+    reconnect_success_count: int = 0
+    reconnect_failure_count: int = 0
+    reconnect_backoff_delays_ms: list[int] = field(default_factory=list)
+    last_reconnect_delay_ms: int = 0
+    last_error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["phase"] = self.phase.value
+        return payload
+
+
+def calculate_reconnect_backoff_ms(
+    attempt: int,
+    *,
+    base_ms: int = 2_000,
+    max_ms: int = 30_000,
+) -> int:
+    """Compute exponential backoff delay (2s -> 4s -> 8s -> 16s -> 30s cap)."""
+    if attempt < 1:
+        raise ValueError(f"attempt must be >= 1, got {attempt}")
+    if base_ms <= 0:
+        raise ValueError(f"base_ms must be > 0, got {base_ms}")
+    if max_ms < base_ms:
+        raise ValueError(f"max_ms ({max_ms}) must be >= base_ms ({base_ms})")
+    exponent = min(attempt - 1, 16)
+    return min(int(max_ms), int(base_ms) * (1 << exponent))
+
+
+def filter_and_rank_discovered_devices(
+    candidates: Sequence[BleDiscoveredDevice],
+    *,
+    target_device_name: str = "wristband2",
+    ble_adapter: BleAdapter | None = None,
+) -> list[BleDiscoveredDevice]:
+    """Filter and prioritize BLE scan results by FADE > FADD > device_name (REQ-002 / Exp 01)."""
+    name_needle = target_device_name.strip().lower()
+    deduped: dict[str, BleDiscoveredDevice] = {}
+
+    for item in candidates:
+        norm_id = (
+            ble_adapter.normalize_device_id(item.device_id)
+            if ble_adapter is not None
+            else normalize_ble_device_id(item.device_id)
+        )
+        uuids = tuple(u.lower() for u in item.service_uuids)
+        has_primary = BleConstants.SERVICE_UUID_PRIMARY in uuids
+        has_alternate = BleConstants.SERVICE_UUID_ALTERNATE in uuids
+        matches_service = has_primary or has_alternate or item.matched_by_service
+        matches_name = bool(name_needle and name_needle in (item.name or "").lower())
+
+        if not (matches_service or matches_name):
+            continue
+
+        normalized_item = BleDiscoveredDevice(
+            device_id=norm_id,
+            name=item.name or target_device_name,
+            rssi=item.rssi,
+            service_uuids=uuids,
+            matched_by_service=matches_service,
+            raw_device=item.raw_device,
+        )
+        existing = deduped.get(norm_id)
+        if existing is None:
+            deduped[norm_id] = normalized_item
+        else:
+            merged_uuids = tuple(
+                dict.fromkeys((*existing.service_uuids, *normalized_item.service_uuids))
+            )
+            best_rssi = (
+                normalized_item.rssi
+                if existing.rssi is None
+                else (
+                    existing.rssi
+                    if normalized_item.rssi is None
+                    else max(existing.rssi, normalized_item.rssi)
+                )
+            )
+            matched_svc = existing.matched_by_service or normalized_item.matched_by_service
+            deduped[norm_id] = BleDiscoveredDevice(
+                device_id=norm_id,
+                name=normalized_item.name or existing.name,
+                rssi=best_rssi,
+                service_uuids=merged_uuids,
+                matched_by_service=matched_svc,
+                raw_device=normalized_item.raw_device or existing.raw_device,
+            )
+
+    def _sort_key(dev: BleDiscoveredDevice) -> tuple[int, int, str]:
+        if BleConstants.SERVICE_UUID_PRIMARY in dev.service_uuids:
+            priority = 0
+        elif BleConstants.SERVICE_UUID_ALTERNATE in dev.service_uuids or dev.matched_by_service:
+            priority = 1
+        else:
+            priority = 2
+        rssi_score = -(dev.rssi if dev.rssi is not None else -999)
+        return (priority, rssi_score, dev.device_id)
+
+    return sorted(deduped.values(), key=_sort_key)
+
+
+class BleGattTransport(ABC):
+    """Injectable GATT client transport interface for BleakEmgSource."""
+
+    @abstractmethod
+    def discover(self, timeout_s: float) -> list[BleDiscoveredDevice]:
+        """Scan for nearby BLE devices and return raw discovered descriptors."""
+
+    @abstractmethod
+    def connect(
+        self,
+        device_id: str,
+        *,
+        raw_device: Any = None,
+        timeout_s: float = 15.0,
+        services: Sequence[str] = (),
+        disconnect_cb: Callable[[], None] | None = None,
+    ) -> tuple[str, int]:
+        """Connect to device, validate FADE/FADD service, and return (active_service_uuid, mtu)."""
+
+    @abstractmethod
+    def disconnect(self) -> None:
+        """Close the underlying BLE GATT connection."""
+
+    @abstractmethod
+    def is_connected(self) -> bool:
+        """Return True if the GATT transport is currently connected."""
+
+    @abstractmethod
+    def subscribe_fad2(self, callback: Callable[[bytes], None]) -> None:
+        """Enable notifications on CHAR_RESP_NOTIFY (FAD2)."""
+
+    @abstractmethod
+    def unsubscribe_fad2(self) -> None:
+        """Disable notifications on CHAR_RESP_NOTIFY (FAD2)."""
+
+    @abstractmethod
+    def subscribe_fad3(self, callback: Callable[[bytes], None]) -> None:
+        """Enable notifications on CHAR_EMG_NOTIFY (FAD3)."""
+
+    @abstractmethod
+    def unsubscribe_fad3(self) -> None:
+        """Disable notifications on CHAR_EMG_NOTIFY (FAD3)."""
+
+    @abstractmethod
+    def write_fad1(self, payload: bytes, *, response: bool = False) -> None:
+        """Write UTF-8 JSON command bytes to CHAR_CMD_WRITE (FAD1)."""
+
+    @abstractmethod
+    def read_battery_level(self) -> int | None:
+        """Read optional battery level percentage (0..100) from CHAR_BATTERY_LEVEL (0x2a19)."""
+
+
+class BleakGattTransport(BleGattTransport):
+    """Real `bleak`-backed cross-platform GATT transport (BlueZ / WinRT / CoreBluetooth)."""
+
+    def __init__(self, ble_adapter: BleAdapter | None = None) -> None:
+        self._ble_adapter = ble_adapter or get_platform_bundle().ble
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread: threading.Thread | None = None
+        self._client: Any = None
+        self._lock = threading.Lock()
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is not None and self._loop.is_running():
+                return self._loop
+            loop = asyncio.new_event_loop()
+            thread = threading.Thread(
+                target=loop.run_forever,
+                name="bleak-gatt-loop",
+                daemon=True,
+            )
+            thread.start()
+            self._loop = loop
+            self._loop_thread = thread
+            return loop
+
+    def _run_coro(self, coro: Any, timeout_s: float = 20.0) -> Any:
+        loop = self._ensure_loop()
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        return future.result(timeout=max(1.0, timeout_s))
+
+    def discover(self, timeout_s: float) -> list[BleDiscoveredDevice]:
+        from bleak import BleakScanner
+
+        async def _scan() -> list[BleDiscoveredDevice]:
+            discovered_map = await BleakScanner.discover(
+                timeout=max(0.5, float(timeout_s)),
+                return_adv=True,
+            )
+            results: list[BleDiscoveredDevice] = []
+            for ble_dev, adv_data in discovered_map.values():
+                addr = getattr(ble_dev, "address", "") or ""
+                if not is_valid_ble_device_id(addr):
+                    continue
+                name = (
+                    getattr(adv_data, "local_name", None)
+                    or getattr(ble_dev, "name", None)
+                    or "unknown"
+                )
+                rssi = getattr(adv_data, "rssi", None)
+                service_uuids = tuple(
+                    str(u).lower() for u in (getattr(adv_data, "service_uuids", None) or ())
+                )
+                results.append(
+                    BleDiscoveredDevice(
+                        device_id=self._ble_adapter.normalize_device_id(addr),
+                        name=name,
+                        rssi=int(rssi) if rssi is not None else None,
+                        service_uuids=service_uuids,
+                        raw_device=ble_dev,
+                    )
+                )
+            return results
+
+        return self._run_coro(_scan(), timeout_s=timeout_s + 5.0)
+
+    def connect(
+        self,
+        device_id: str,
+        *,
+        raw_device: Any = None,
+        timeout_s: float = 15.0,
+        services: Sequence[str] = (),
+        disconnect_cb: Callable[[], None] | None = None,
+    ) -> tuple[str, int]:
+        from bleak import BleakClient
+
+        target = raw_device if raw_device is not None else device_id
+        requested_services = list(services) if services else [
+            BleConstants.SERVICE_UUID_PRIMARY,
+            BleConstants.SERVICE_UUID_ALTERNATE,
+        ]
+
+        def _on_disconnected(_client: Any) -> None:
+            if disconnect_cb is not None:
+                disconnect_cb()
+
+        async def _do_connect() -> tuple[str, int]:
+            kwargs: dict[str, Any] = {
+                "disconnected_callback": _on_disconnected,
+                "timeout": max(1.0, float(timeout_s)),
+            }
+            if self._ble_adapter.platform == HostPlatform.WINDOWS or requested_services:
+                kwargs["services"] = requested_services
+
+            client = BleakClient(target, **kwargs)
+            await client.connect()
+            self._client = client
+
+            # Resolve FADE primary vs FADD alternate service
+            active_service: str | None = None
+            gatt_services = getattr(client, "services", None)
+            if gatt_services is not None:
+                if gatt_services.get_service(BleConstants.SERVICE_UUID_PRIMARY) is not None:
+                    active_service = BleConstants.SERVICE_UUID_PRIMARY
+                elif gatt_services.get_service(BleConstants.SERVICE_UUID_ALTERNATE) is not None:
+                    active_service = BleConstants.SERVICE_UUID_ALTERNATE
+                else:
+                    await client.disconnect()
+                    self._client = None
+                    raise RuntimeError(
+                        f"Device {device_id} does not expose FADE or FADD wristband service"
+                    )
+            else:
+                active_service = BleConstants.SERVICE_UUID_PRIMARY
+
+            mtu = int(getattr(client, "mtu_size", BleConstants.REQUEST_MTU) or 23)
+            return active_service, mtu
+
+        return self._run_coro(_do_connect(), timeout_s=timeout_s + 5.0)
+
+    def disconnect(self) -> None:
+        client = self._client
+        self._client = None
+        if client is not None:
+            try:
+                self._run_coro(client.disconnect(), timeout_s=5.0)
+            except Exception:
+                pass
+
+    def is_connected(self) -> bool:
+        client = self._client
+        return bool(client is not None and getattr(client, "is_connected", False))
+
+    def subscribe_fad2(self, callback: Callable[[bytes], None]) -> None:
+        client = self._client
+        if client is None:
+            raise RuntimeError("GATT client is not connected")
+
+        def _handler(_sender: Any, data: bytearray) -> None:
+            callback(bytes(data))
+
+        async def _sub() -> None:
+            try:
+                await client.stop_notify(BleConstants.CHAR_RESP_NOTIFY)
+            except Exception:
+                pass
+            await client.start_notify(BleConstants.CHAR_RESP_NOTIFY, _handler)
+
+        self._run_coro(_sub(), timeout_s=10.0)
+
+    def unsubscribe_fad2(self) -> None:
+        client = self._client
+        if client is None:
+            return
+        try:
+            self._run_coro(client.stop_notify(BleConstants.CHAR_RESP_NOTIFY), timeout_s=5.0)
+        except Exception:
+            pass
+
+    def subscribe_fad3(self, callback: Callable[[bytes], None]) -> None:
+        client = self._client
+        if client is None:
+            raise RuntimeError("GATT client is not connected")
+
+        def _handler(_sender: Any, data: bytearray) -> None:
+            callback(bytes(data))
+
+        self._run_coro(
+            client.start_notify(BleConstants.CHAR_EMG_NOTIFY, _handler),
+            timeout_s=10.0,
+        )
+
+    def unsubscribe_fad3(self) -> None:
+        client = self._client
+        if client is None:
+            return
+        try:
+            self._run_coro(client.stop_notify(BleConstants.CHAR_EMG_NOTIFY), timeout_s=5.0)
+        except Exception:
+            pass
+
+    def write_fad1(self, payload: bytes, *, response: bool = False) -> None:
+        client = self._client
+        if client is None:
+            raise RuntimeError("GATT client is not connected")
+        self._run_coro(
+            client.write_gatt_char(BleConstants.CHAR_CMD_WRITE, payload, response=response),
+            timeout_s=10.0,
+        )
+
+    def read_battery_level(self) -> int | None:
+        client = self._client
+        if client is None:
+            return None
+        try:
+            raw = self._run_coro(
+                client.read_gatt_char(BleConstants.CHAR_BATTERY_LEVEL),
+                timeout_s=5.0,
+            )
+            if raw and len(raw) >= 1:
+                return int(raw[0]) & 0xFF
+        except Exception:
+            return None
+        return None
+
+
+class SimulatedBleGattTransport(BleGattTransport):
+    """Deterministic in-memory GATT transport for offline BLE state machine tests (DEC-012)."""
+
+    def __init__(
+        self,
+        *,
+        discovered_devices: Sequence[BleDiscoveredDevice] | None = None,
+        supported_service_uuid: str = BleConstants.SERVICE_UUID_PRIMARY,
+        negotiated_mtu: int = BleConstants.REQUEST_MTU,
+        battery_level: int | None = 88,
+        auto_ack_fad2: bool = True,
+        connect_failures_remaining: int = 0,
+    ) -> None:
+        if discovered_devices is not None:
+            self.discovered_devices: list[BleDiscoveredDevice] = list(discovered_devices)
+        else:
+            self.discovered_devices = [
+                BleDiscoveredDevice(
+                    device_id="AA:BB:CC:DD:EE:01",
+                    name="wristband2-primary",
+                    rssi=-52,
+                    service_uuids=(BleConstants.SERVICE_UUID_PRIMARY,),
+                ),
+                BleDiscoveredDevice(
+                    device_id="AA:BB:CC:DD:EE:02",
+                    name="wristband2-alt",
+                    rssi=-48,
+                    service_uuids=(BleConstants.SERVICE_UUID_ALTERNATE,),
+                ),
+                BleDiscoveredDevice(
+                    device_id="3F2504E0-4F89-11D3-9A0C-0305E82C3301",
+                    name="wristband2-macos",
+                    rssi=-60,
+                    service_uuids=(BleConstants.SERVICE_UUID_PRIMARY,),
+                ),
+            ]
+        self.supported_service_uuid = supported_service_uuid
+        self.negotiated_mtu = int(negotiated_mtu)
+        self.battery_level = battery_level
+        self.auto_ack_fad2 = bool(auto_ack_fad2)
+        self.connect_failures_remaining = int(connect_failures_remaining)
+
+        self._connected: bool = False
+        self._connected_device_id: str | None = None
+        self._last_requested_services: tuple[str, ...] = ()
+        self._last_raw_device: Any = None
+        self._disconnect_cb: Callable[[], None] | None = None
+        self._fad2_cb: Callable[[bytes], None] | None = None
+        self._fad3_cb: Callable[[bytes], None] | None = None
+
+        self.raw_written_payloads: list[bytes] = []
+        self.written_commands: list[dict[str, Any]] = []
+        self.connect_call_count: int = 0
+        self.disconnect_call_count: int = 0
+
+    @property
+    def connected_device_id(self) -> str | None:
+        return self._connected_device_id
+
+    @property
+    def last_requested_services(self) -> tuple[str, ...]:
+        return self._last_requested_services
+
+    @property
+    def fad2_subscribed(self) -> bool:
+        return self._fad2_cb is not None
+
+    @property
+    def fad3_subscribed(self) -> bool:
+        return self._fad3_cb is not None
+
+    def discover(self, timeout_s: float) -> list[BleDiscoveredDevice]:
+        _ = timeout_s
+        return list(self.discovered_devices)
+
+    def connect(
+        self,
+        device_id: str,
+        *,
+        raw_device: Any = None,
+        timeout_s: float = 15.0,
+        services: Sequence[str] = (),
+        disconnect_cb: Callable[[], None] | None = None,
+    ) -> tuple[str, int]:
+        _ = timeout_s
+        self.connect_call_count += 1
+        self._last_requested_services = tuple(services)
+        self._last_raw_device = raw_device
+
+        if self.connect_failures_remaining > 0:
+            self.connect_failures_remaining -= 1
+            raise ConnectionError(
+                f"Simulated BLE GATT connect failure (remaining={self.connect_failures_remaining})"
+            )
+
+        if self.supported_service_uuid not in (
+            BleConstants.SERVICE_UUID_PRIMARY,
+            BleConstants.SERVICE_UUID_ALTERNATE,
+        ):
+            raise RuntimeError(
+                f"Simulated device {device_id} does not support FADE or FADD service"
+            )
+
+        self._connected = True
+        self._connected_device_id = normalize_ble_device_id(device_id)
+        self._disconnect_cb = disconnect_cb
+        return self.supported_service_uuid, self.negotiated_mtu
+
+    def disconnect(self) -> None:
+        self.disconnect_call_count += 1
+        self._connected = False
+        self._fad2_cb = None
+        self._fad3_cb = None
+
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def subscribe_fad2(self, callback: Callable[[bytes], None]) -> None:
+        if not self._connected:
+            raise RuntimeError("Cannot subscribe FAD2 when disconnected")
+        self._fad2_cb = callback
+
+    def unsubscribe_fad2(self) -> None:
+        self._fad2_cb = None
+
+    def subscribe_fad3(self, callback: Callable[[bytes], None]) -> None:
+        if not self._connected:
+            raise RuntimeError("Cannot subscribe FAD3 when disconnected")
+        self._fad3_cb = callback
+
+    def unsubscribe_fad3(self) -> None:
+        self._fad3_cb = None
+
+    def write_fad1(self, payload: bytes, *, response: bool = False) -> None:
+        _ = response
+        if not self._connected:
+            raise RuntimeError("Cannot write FAD1 when disconnected")
+        raw = bytes(payload)
+        self.raw_written_payloads.append(raw)
+        parsed = json.loads(raw.decode("utf-8"))
+        self.written_commands.append(parsed)
+
+        if self.auto_ack_fad2 and self._fad2_cb is not None:
+            ack = {
+                "cmd": parsed.get("cmd"),
+                "req": parsed.get("req", -1),
+                "status": "ok",
+                "data": "{}",
+            }
+            self._fad2_cb(json.dumps(ack, separators=(",", ":")).encode("utf-8"))
+
+    def read_battery_level(self) -> int | None:
+        if not self._connected:
+            return None
+        return self.battery_level
+
+    def push_fad3_packet(self, packet: bytes) -> None:
+        """Push a raw FAD3 notification frame into the active FAD3 subscription callback."""
+        if not self._connected or self._fad3_cb is None:
+            raise RuntimeError("FAD3 notification pushed while not connected or not subscribed")
+        self._fad3_cb(bytes(packet))
+
+    def push_fad3_segments(self, segments: Sequence[SegmentInput]) -> bytes:
+        """Encode 1..N FAD3 segments and deliver the frame via FAD3 notification."""
+        packet = encode_fad3_packet(segments)
+        self.push_fad3_packet(packet)
+        return packet
+
+    def simulate_unexpected_disconnect(self) -> None:
+        """Simulate radio link loss and fire the transport disconnect callback."""
+        self._connected = False
+        self._fad2_cb = None
+        self._fad3_cb = None
+        if self._disconnect_cb is not None:
+            self._disconnect_cb()
+
+
+class BleakEmgSource(EmgDeviceSource):
+    """Cross-platform BLE EMG source implementing 2-phase GATT handshake and persistent link.
+
+    Fixes three Android 10.4.0 BLE defects:
+    1. FADE/FADD service UUID priority discovery + opaque device_id (MAC and macOS UUID);
+    2. Persistent Phase 1 connection across `stop_stream()` (`cmd=5` without GATT disconnect);
+    3. Watchdog stall detection & exponential backoff reconnect that automatically replays
+       Phase 2 (`cmd=8` -> `cmd=3` -> `FAD3`) when a disconnect occurs during active streaming.
+    """
+
+    def __init__(
+        self,
+        device_id: str = "AA:BB:CC:DD:EE:01",
+        *,
+        sample_rate_hz: int = BleConstants.DEFAULT_SAMPLE_RATE_HZ,
+        ble_config: BleDeviceConfig | None = None,
+        ble_adapter: BleAdapter | None = None,
+        transport: BleGattTransport | None = None,
+        load_config_on_connect: bool = True,
+        enable_auto_reconnect: bool = True,
+        max_reconnect_attempts: int = 5,
+        config_to_start_delay_s: float | None = None,
+        start_to_subscribe_delay_s: float | None = None,
+        max_packets_per_read: int = 32,
+        clock_fn: Callable[[], int] = time.monotonic_ns,
+        wall_clock_ms_fn: Callable[[], int] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        resolved_adapter = ble_adapter or get_platform_bundle().ble
+        resolved_sample_rate = (
+            ble_config.sampling_rate if ble_config is not None else sample_rate_hz
+        )
+        validate_sample_rate_hz(resolved_sample_rate)
+
+        super().__init__(
+            device_id=device_id,
+            sample_rate_hz=resolved_sample_rate,
+            ble_adapter=resolved_adapter,
+        )
+
+        if ble_config is not None and ble_config.sampling_rate != resolved_sample_rate:
+            self._ble_config = BleDeviceConfig(
+                device_name=ble_config.device_name,
+                sampling_rate=resolved_sample_rate,
+                config_u=ble_config.config_u,
+                config_m=ble_config.config_m,
+                config_d=ble_config.config_d,
+                enable_time_sync=ble_config.enable_time_sync,
+                time_sync_interval_ms=ble_config.time_sync_interval_ms,
+                time_sync_secret=ble_config.time_sync_secret,
+                scan_timeout_ms=ble_config.scan_timeout_ms,
+                connect_timeout_ms=ble_config.connect_timeout_ms,
+                handshake_timeout_ms=ble_config.handshake_timeout_ms,
+                stall_timeout_ms=ble_config.stall_timeout_ms,
+                reconnect_backoff_base_ms=ble_config.reconnect_backoff_base_ms,
+                reconnect_backoff_max_ms=ble_config.reconnect_backoff_max_ms,
+            )
+        else:
+            self._ble_config = ble_config or BleDeviceConfig(sampling_rate=resolved_sample_rate)
+
+        self._transport: BleGattTransport = (
+            transport if transport is not None else BleakGattTransport(resolved_adapter)
+        )
+        self._load_config_on_connect = bool(load_config_on_connect)
+        self._enable_auto_reconnect = bool(enable_auto_reconnect)
+        self._max_reconnect_attempts = max(1, int(max_reconnect_attempts))
+        self._config_to_start_delay_s = (
+            float(config_to_start_delay_s)
+            if config_to_start_delay_s is not None
+            else BleConstants.CONFIG_TO_START_DELAY_MS / 1000.0
+        )
+        self._start_to_subscribe_delay_s = (
+            float(start_to_subscribe_delay_s)
+            if start_to_subscribe_delay_s is not None
+            else BleConstants.START_TO_SUBSCRIBE_DELAY_MS / 1000.0
+        )
+        self._max_packets_per_read = max(1, int(max_packets_per_read))
+        self._clock_fn = clock_fn
+        self._wall_clock_ms_fn = (
+            wall_clock_ms_fn
+            if wall_clock_ms_fn is not None
+            else (lambda: int(time.time() * 1000))
+        )
+        self._sleep_fn = sleep_fn
+        self._uses_custom_sleep = sleep_fn is not time.sleep
+
+        self._parser = EmgPacketParser(
+            source_kind="ble",
+            device_id=self._device_id,
+            sample_rate_hz=self._sample_rate_hz,
+        )
+        self._link_diagnostics = BleLinkDiagnostics(
+            backend_name=resolved_adapter.backend_name(),
+        )
+        self._packet_queue: queue.Queue[tuple[int, bytes]] = queue.Queue(maxsize=16384)
+        self._discovered_cache: dict[str, BleDiscoveredDevice] = {}
+
+        self._manual_disconnect: bool = False
+        self._unexpected_disconnect_pending: bool = False
+        self._stream_start_mono_ns: int = 0
+        self._last_packet_mono_ns: int = 0
+        self._last_heartbeat_mono_ns: int = 0
+
+    @property
+    def source_kind(self) -> EmgSourceKind:
+        return "ble"
+
+    @property
+    def ble_config(self) -> BleDeviceConfig:
+        return self._ble_config
+
+    @property
+    def transport(self) -> BleGattTransport:
+        return self._transport
+
+    @property
+    def parser(self) -> EmgPacketParser:
+        return self._parser
+
+    @property
+    def diagnostics(self) -> EmgStreamDiagnostics:
+        return self._parser.diagnostics
+
+    @property
+    def link_diagnostics(self) -> BleLinkDiagnostics:
+        return self._link_diagnostics
+
+    @property
+    def phase(self) -> BleConnectionPhase:
+        return self._link_diagnostics.phase
+
+    def discover_devices(self, timeout_s: float | None = None) -> list[BleDiscoveredDevice]:
+        """Discover nearby BLE devices prioritizing FADE/FADD service UUIDs over name."""
+        prev_phase = self._link_diagnostics.phase
+        if prev_phase == BleConnectionPhase.IDLE:
+            self._link_diagnostics.phase = BleConnectionPhase.SCANNING
+
+        scan_timeout = (
+            float(timeout_s)
+            if timeout_s is not None
+            else (self._ble_config.scan_timeout_ms / 1000.0)
+        )
+        try:
+            raw_candidates = self._transport.discover(scan_timeout)
+            ranked = filter_and_rank_discovered_devices(
+                raw_candidates,
+                target_device_name=self._ble_config.device_name,
+                ble_adapter=self._ble_adapter,
+            )
+            for dev in ranked:
+                self._discovered_cache[dev.device_id] = dev
+            return ranked
+        finally:
+            if self._link_diagnostics.phase == BleConnectionPhase.SCANNING:
+                self._link_diagnostics.phase = prev_phase
+
+    def _on_fad2_notification(self, payload: bytes) -> None:
+        text = payload.decode("utf-8", errors="replace")
+        self._link_diagnostics.fad2_responses.append(text)
+
+    def _on_fad3_notification(self, payload: bytes) -> None:
+        now_ns = self._clock_fn()
+        self._last_packet_mono_ns = now_ns
+        self._link_diagnostics.fad3_notification_count += 1
+        try:
+            self._packet_queue.put_nowait((now_ns, bytes(payload)))
+        except queue.Full:
+            pass
+
+    def _on_transport_disconnected(self) -> None:
+        self._connected = False
+        self._link_diagnostics.connected = False
+        self._link_diagnostics.phase1_ready = False
+        self._link_diagnostics.fad2_subscribed = False
+        self._link_diagnostics.fad3_subscribed = False
+        if not self._manual_disconnect:
+            self._unexpected_disconnect_pending = True
+            self._link_diagnostics.unexpected_disconnect_count += 1
+
+    def _perform_phase1_connect(self) -> None:
+        """Execute Phase 1 GATT connection, FAD2 subscription, and optional battery/cmd=7."""
+        self._link_diagnostics.phase = BleConnectionPhase.CONNECTING
+        requested_services = (
+            BleConstants.SERVICE_UUID_PRIMARY,
+            BleConstants.SERVICE_UUID_ALTERNATE,
+        )
+        self._link_diagnostics.requested_services = requested_services
+
+        cached_dev = self._discovered_cache.get(self._device_id)
+        raw_dev = cached_dev.raw_device if cached_dev is not None else None
+
+        active_service, mtu = self._transport.connect(
+            self._device_id,
+            raw_device=raw_dev,
+            timeout_s=self._ble_config.connect_timeout_ms / 1000.0,
+            services=requested_services,
+            disconnect_cb=self._on_transport_disconnected,
+        )
+
+        self._transport.subscribe_fad2(self._on_fad2_notification)
+        self._link_diagnostics.fad2_subscribed = True
+        self._link_diagnostics.active_service_uuid = active_service
+        self._link_diagnostics.negotiated_mtu = int(mtu)
+
+        battery = self._transport.read_battery_level()
+        if battery is not None:
+            self._link_diagnostics.battery_level = int(battery)
+
+        if self._load_config_on_connect:
+            cmd7 = BleGattCommandBuilder.build_load_config_command()
+            self._transport.write_fad1(cmd7)
+            self._link_diagnostics.cmd7_load_config_sent_count += 1
+
+        self._connected = True
+        self._unexpected_disconnect_pending = False
+        self._link_diagnostics.connected = True
+        self._link_diagnostics.phase1_ready = True
+        self._link_diagnostics.phase = BleConnectionPhase.CONNECTED_PHASE1
+
+    def _perform_phase2_start(self) -> None:
+        """Execute Phase 2 acquisition handshake (cmd=8 -> delay -> cmd=3 -> delay -> FAD3)."""
+        if not self._connected or not self._transport.is_connected():
+            raise RuntimeError("Cannot start Phase 2 stream before Phase 1 connect()")
+
+        self._link_diagnostics.phase = BleConnectionPhase.STARTING_PHASE2
+
+        # Clear any stale notification frames from previous stream epoch
+        while True:
+            try:
+                self._packet_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        cmd8 = BleGattCommandBuilder.build_config_command(
+            sampling_rate=self._sample_rate_hz,
+            config_u=self._ble_config.config_u,
+            config_m=self._ble_config.config_m,
+            config_d=self._ble_config.config_d,
+        )
+        self._transport.write_fad1(cmd8)
+        self._link_diagnostics.cmd8_config_sent_count += 1
+        self._link_diagnostics.last_cmd8_sampling_rate = self._sample_rate_hz
+
+        if self._config_to_start_delay_s > 0.0:
+            self._sleep_fn(self._config_to_start_delay_s)
+
+        cmd3 = BleGattCommandBuilder.build_start_command()
+        self._transport.write_fad1(cmd3)
+        self._link_diagnostics.cmd3_start_sent_count += 1
+
+        if self._start_to_subscribe_delay_s > 0.0:
+            self._sleep_fn(self._start_to_subscribe_delay_s)
+
+        self._transport.subscribe_fad3(self._on_fad3_notification)
+        self._link_diagnostics.fad3_subscribed = True
+
+        now_ns = self._clock_fn()
+        self._stream_start_mono_ns = now_ns
+        self._last_packet_mono_ns = now_ns
+        self._last_heartbeat_mono_ns = now_ns
+
+        self._streaming = True
+        self._link_diagnostics.phase2_streaming = True
+        self._link_diagnostics.phase = BleConnectionPhase.STREAMING
+
+    def connect(self) -> None:
+        """Establish Phase 1 persistent BLE GATT connection."""
+        self._manual_disconnect = False
+        self._perform_phase1_connect()
+
+    def start_stream(self) -> None:
+        """Execute Phase 2 handshake (cmd=8 -> cmd=3 -> FAD3) on an active Phase 1 link."""
+        if not self._connected:
+            raise RuntimeError("Cannot start_stream() before connect()")
+        self._perform_phase2_start()
+
+    def stop_stream(self) -> None:
+        """Stop EMG streaming via cmd=5 while preserving Phase 1 BLE GATT connection."""
+        if not self._streaming:
+            return
+
+        if self._connected and self._transport.is_connected():
+            cmd5 = BleGattCommandBuilder.build_stop_command()
+            self._transport.write_fad1(cmd5)
+            self._link_diagnostics.cmd5_stop_sent_count += 1
+            self._transport.unsubscribe_fad3()
+
+        self._streaming = False
+        self._link_diagnostics.phase2_streaming = False
+        self._link_diagnostics.fad3_subscribed = False
+        if self._connected:
+            self._link_diagnostics.phase = BleConnectionPhase.CONNECTED_PHASE1
+        else:
+            self._link_diagnostics.phase = BleConnectionPhase.IDLE
+
+    def disconnect(self) -> None:
+        """Gracefully stop active streaming (if any) and close the BLE GATT connection."""
+        self._manual_disconnect = True
+        self._unexpected_disconnect_pending = False
+        if self._streaming:
+            try:
+                self.stop_stream()
+            except Exception:
+                self._streaming = False
+                self._link_diagnostics.phase2_streaming = False
+                self._link_diagnostics.fad3_subscribed = False
+
+        self._link_diagnostics.phase = BleConnectionPhase.DISCONNECTING
+        try:
+            self._transport.unsubscribe_fad2()
+        except Exception:
+            pass
+        self._transport.disconnect()
+
+        self._connected = False
+        self._link_diagnostics.connected = False
+        self._link_diagnostics.phase1_ready = False
+        self._link_diagnostics.fad2_subscribed = False
+        self._link_diagnostics.phase = BleConnectionPhase.IDLE
+
+    def _maybe_send_time_sync_heartbeat(self, now_ns: int) -> None:
+        if not self._ble_config.enable_time_sync:
+            return
+        if not self._connected or not self._streaming or not self._transport.is_connected():
+            return
+        interval_ns = int(self._ble_config.time_sync_interval_ms) * 1_000_000
+        if (now_ns - self._last_heartbeat_mono_ns) >= interval_ns:
+            cmd4 = BleGattCommandBuilder.build_time_sync_command(
+                secret=self._ble_config.time_sync_secret,
+                timestamp_ms=self._wall_clock_ms_fn(),
+            )
+            self._transport.write_fad1(cmd4)
+            self._link_diagnostics.cmd4_heartbeat_sent_count += 1
+            self._last_heartbeat_mono_ns = now_ns
+
+    def _attempt_auto_reconnect(self, *, recover_phase2: bool) -> bool:
+        """Run exponential backoff reconnection (2s..30s) and optionally recover Phase 2 stream."""
+        self._link_diagnostics.phase = BleConnectionPhase.RECONNECTING
+        try:
+            self._transport.disconnect()
+        except Exception:
+            pass
+        self._connected = False
+        self._link_diagnostics.connected = False
+        self._link_diagnostics.phase1_ready = False
+
+        for attempt in range(1, self._max_reconnect_attempts + 1):
+            delay_ms = calculate_reconnect_backoff_ms(
+                attempt,
+                base_ms=self._ble_config.reconnect_backoff_base_ms,
+                max_ms=self._ble_config.reconnect_backoff_max_ms,
+            )
+            self._link_diagnostics.reconnect_attempt_count += 1
+            self._link_diagnostics.last_reconnect_delay_ms = delay_ms
+            self._link_diagnostics.reconnect_backoff_delays_ms.append(delay_ms)
+
+            self._sleep_fn(delay_ms / 1000.0)
+
+            try:
+                self._perform_phase1_connect()
+                if recover_phase2:
+                    self._perform_phase2_start()
+                self._link_diagnostics.reconnect_success_count += 1
+                self._link_diagnostics.last_error = None
+                return True
+            except Exception as exc:
+                self._link_diagnostics.reconnect_failure_count += 1
+                self._link_diagnostics.last_error = str(exc)
+                self._connected = False
+                self._link_diagnostics.connected = False
+                self._link_diagnostics.phase1_ready = False
+
+        self._link_diagnostics.phase = BleConnectionPhase.IDLE
+        return False
+
+    @staticmethod
+    def _concat_batches(batches: list[EmgBatch]) -> EmgBatch:
+        if len(batches) == 1:
+            return batches[0]
+        first = batches[0]
+        return EmgBatch(
+            source_kind="ble",
+            device_id=first.device_id,
+            seq_start=first.seq_start,
+            t_host_mono_ns=np.concatenate([b.t_host_mono_ns for b in batches]),
+            t_device_s=np.concatenate([b.t_device_s for b in batches]),
+            raw_uv=np.vstack([b.raw_uv for b in batches]),
+            tick_ms=np.concatenate([b.tick_ms for b in batches if b.tick_ms is not None]),
+        )
+
+    def _drain_pending_packets(self, timeout_s: float) -> list[tuple[int, bytes]]:
+        packets: list[tuple[int, bytes]] = []
+        try:
+            first_item = self._packet_queue.get_nowait()
+            packets.append(first_item)
+        except queue.Empty:
+            if timeout_s > 0.0:
+                if self._uses_custom_sleep:
+                    self._sleep_fn(timeout_s)
+                    try:
+                        packets.append(self._packet_queue.get_nowait())
+                    except queue.Empty:
+                        return []
+                else:
+                    try:
+                        packets.append(self._packet_queue.get(timeout=timeout_s))
+                    except queue.Empty:
+                        return []
+            else:
+                return []
+
+        while len(packets) < self._max_packets_per_read:
+            try:
+                packets.append(self._packet_queue.get_nowait())
+            except queue.Empty:
+                break
+        return packets
+
+    def read_batch(self, timeout_s: float = 0.05) -> EmgBatch | None:
+        """Read next decoded EmgBatch while driving 5s cmd=4 heartbeat and stall watchdog."""
+        if not self._streaming:
+            raise RuntimeError("BleakEmgSource must be streaming before read_batch()")
+
+        # 1. Check for unexpected transport disconnect during active collection
+        if self._unexpected_disconnect_pending or not self._transport.is_connected():
+            self._unexpected_disconnect_pending = False
+            if self._enable_auto_reconnect and not self._manual_disconnect:
+                recovered = self._attempt_auto_reconnect(recover_phase2=True)
+                if not recovered:
+                    return None
+            else:
+                return None
+
+        # 2. Drive 5s cmd=4 time-sync heartbeat if due
+        now_ns = self._clock_fn()
+        self._maybe_send_time_sync_heartbeat(now_ns)
+
+        # 3. Drain available FAD3 notification packets
+        packets = self._drain_pending_packets(timeout_s)
+        if not packets:
+            # 4. Check watchdog stall condition
+            now_ns = self._clock_fn()
+            self._maybe_send_time_sync_heartbeat(now_ns)
+            anchor_ns = (
+                self._last_packet_mono_ns
+                if self._last_packet_mono_ns > 0
+                else self._stream_start_mono_ns
+            )
+            stall_timeout_ns = int(self._ble_config.stall_timeout_ms) * 1_000_000
+            if anchor_ns > 0 and (now_ns - anchor_ns) >= stall_timeout_ns:
+                self._link_diagnostics.watchdog_trigger_count += 1
+                if self._enable_auto_reconnect and not self._manual_disconnect:
+                    recovered = self._attempt_auto_reconnect(recover_phase2=True)
+                    if recovered:
+                        packets = self._drain_pending_packets(0.0)
+                else:
+                    self._transport.disconnect()
+                    self._connected = False
+                    self._link_diagnostics.connected = False
+            if not packets:
+                return None
+
+        batches: list[EmgBatch] = []
+        for pkt_ns, raw_bytes in packets:
+            batch = self._parser.parse_packet_to_batch(raw_bytes, t_host_mono_ns=pkt_ns)
+            if batch is not None:
+                batches.append(batch)
+
+        if not batches:
+            return None
+        return self._concat_batches(batches)

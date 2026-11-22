@@ -19,6 +19,7 @@ from emg_client.contracts.ipc import (
     StatusEvent,
     StatusEventType,
 )
+from emg_client.emg.contracts import EmgBatch
 from emg_client.processes.workers import worker_entrypoint
 
 WORKER_ROLES: tuple[ProcessRole, ...] = (
@@ -44,20 +45,29 @@ class ProcessSupervisor:
         self,
         config: AppConfig | None = None,
         status_queue_maxsize: int = 2048,
+        emg_data_queue_maxsize: int = 8192,
         heartbeat_interval_sec: float = 0.5,
     ) -> None:
         self.config = config or AppConfig()
         self.config.validate()
         self._ctx = mp.get_context("spawn")
         self._status_queue: Any = self._ctx.Queue(maxsize=status_queue_maxsize)
+        self._emg_data_queue: Any = self._ctx.Queue(maxsize=emg_data_queue_maxsize)
         self._workers: dict[ProcessRole, ManagedWorker] = {}
         self._heartbeat_interval_sec = heartbeat_interval_sec
         self.status_accounting = QueueAccounting(queue_name="P1.status_consumer")
+        self.emg_data_accounting = QueueAccounting(queue_name="P2-EMG->P4.emg_data")
+        self.emg_sample_accounting = QueueAccounting(queue_name="P2-EMG->P4.emg_samples")
         self.received_events: list[StatusEvent] = []
+        self.received_emg_batches: list[EmgBatch] = []
 
     @property
     def workers(self) -> dict[ProcessRole, ManagedWorker]:
         return self._workers
+
+    @property
+    def emg_data_queue(self) -> Any:
+        return self._emg_data_queue
 
     def drain_status_events(self, max_items: int = 500) -> list[StatusEvent]:
         """Drain pending status events from worker processes to prevent feeder-thread deadlock."""
@@ -71,6 +81,27 @@ class ProcessSupervisor:
                 self.status_accounting.record_get(1)
                 self.received_events.append(event)
                 drained.append(event)
+        return drained
+
+    def drain_emg_batches(
+        self,
+        max_items: int = 1000,
+        *,
+        retain: bool = False,
+    ) -> list[EmgBatch]:
+        """Drain pending EmgBatch items produced by P2-EMG from emg_data_queue."""
+        drained: list[EmgBatch] = []
+        for _ in range(max_items):
+            try:
+                batch = self._emg_data_queue.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(batch, EmgBatch):
+                self.emg_data_accounting.record_get(1)
+                self.emg_sample_accounting.record_get(batch.sample_count)
+                if retain:
+                    self.received_emg_batches.append(batch)
+                drained.append(batch)
         return drained
 
     def start_all(
@@ -92,6 +123,7 @@ class ProcessSupervisor:
                     self._status_queue,
                     cfg_dict,
                     self._heartbeat_interval_sec,
+                    self._emg_data_queue if role == ProcessRole.P2_EMG else None,
                 ),
                 name=role.value,
                 daemon=False,
@@ -173,6 +205,7 @@ class ProcessSupervisor:
         deadline = time.monotonic() + timeout_sec
         while time.monotonic() < deadline:
             self.drain_status_events()
+            self.drain_emg_batches(max_items=5000)
             if all(not w.process.is_alive() for w in self._workers.values()):
                 break
             time.sleep(0.01)
@@ -186,6 +219,7 @@ class ProcessSupervisor:
                 worker.process.kill()
                 worker.process.join(timeout=0.5)
             self.drain_status_events()
+            self.drain_emg_batches(max_items=5000)
             exit_codes[role] = (
                 worker.process.exitcode if worker.process.exitcode is not None else -1
             )
@@ -194,4 +228,6 @@ class ProcessSupervisor:
 
         self._status_queue.close()
         self._status_queue.cancel_join_thread()
+        self._emg_data_queue.close()
+        self._emg_data_queue.cancel_join_thread()
         return exit_codes

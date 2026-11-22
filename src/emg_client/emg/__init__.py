@@ -2,6 +2,17 @@
 
 from __future__ import annotations
 
+from emg_client.emg.ble_source import (
+    BleakEmgSource,
+    BleakGattTransport,
+    BleConnectionPhase,
+    BleDiscoveredDevice,
+    BleGattTransport,
+    BleLinkDiagnostics,
+    SimulatedBleGattTransport,
+    calculate_reconnect_backoff_ms,
+    filter_and_rank_discovered_devices,
+)
 from emg_client.emg.contracts import (
     VALID_SOURCE_KINDS,
     BleConstants,
@@ -68,9 +79,15 @@ __all__ = [
     "VALID_SOURCE_KINDS",
     "VALID_UPDATE_STRATEGIES",
     "BandpassStage",
+    "BleConnectionPhase",
     "BleConstants",
     "BleDeviceConfig",
+    "BleDiscoveredDevice",
     "BleGattCommandBuilder",
+    "BleGattTransport",
+    "BleLinkDiagnostics",
+    "BleakEmgSource",
+    "BleakGattTransport",
     "EmgBatch",
     "EmgDeviceSource",
     "EmgPacketParser",
@@ -92,9 +109,12 @@ __all__ = [
     "NotchWidthMode",
     "RectifyMode",
     "RectifyStage",
+    "SimulatedBleGattTransport",
     "SosFilterStage",
     "UpdateStrategy",
+    "calculate_reconnect_backoff_ms",
     "encode_fad3_packet",
+    "filter_and_rank_discovered_devices",
     "fuse_sos_stages",
     "raw_uint16_to_uv",
     "uv_to_raw_uint16",

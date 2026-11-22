@@ -18,6 +18,7 @@ from emg_client.contracts.ipc import (
 )
 from emg_client.logging_setup import configure_process_logging
 from emg_client.platform_adapters.registry import get_platform_bundle
+from emg_client.processes.p2_emg import run_p2_emg_worker
 
 
 def _emit_status(
@@ -59,9 +60,22 @@ def worker_entrypoint(
     status_queue: Any,
     config_dict: dict[str, Any],
     heartbeat_interval_sec: float = 0.5,
+    emg_data_queue: Any | None = None,
+    emg_gui_queue: Any | None = None,
 ) -> None:
     """Top-level picklable entrypoint for spawn worker processes (P2 / P3 / P4)."""
     role = ProcessRole(role_value)
+    if role == ProcessRole.P2_EMG:
+        run_p2_emg_worker(
+            cmd_queue=cmd_queue,
+            status_queue=status_queue,
+            config_dict=config_dict,
+            heartbeat_interval_sec=heartbeat_interval_sec,
+            emg_data_queue=emg_data_queue,
+            emg_gui_queue=emg_gui_queue,
+        )
+        return
+
     pid = os.getpid()
     logger = configure_process_logging(process_role=role.value)
     bundle = get_platform_bundle()
