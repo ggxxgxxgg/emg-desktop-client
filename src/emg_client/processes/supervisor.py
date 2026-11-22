@@ -157,9 +157,13 @@ class ProcessSupervisor:
                     self._status_queue,
                     cfg_dict,
                     self._heartbeat_interval_sec,
-                    self._emg_data_queue if role == ProcessRole.P2_EMG else None,
+                    self._emg_data_queue
+                    if role in (ProcessRole.P2_EMG, ProcessRole.P4_STORAGE)
+                    else None,
                     None,
-                    self._vision_data_queue if role == ProcessRole.P3_VISION else None,
+                    self._vision_data_queue
+                    if role in (ProcessRole.P3_VISION, ProcessRole.P4_STORAGE)
+                    else None,
                     None,
                 ),
                 name=role.value,

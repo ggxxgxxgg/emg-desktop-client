@@ -2,12 +2,78 @@
 
 from __future__ import annotations
 
-BUNDLE_SCHEMA_VERSION = "emg_session_bundle_v1"
-PRIMARY_FILTERED_EMG_FILENAME = "emg.csv"
-SIDECAR_RAW_EMG_FILENAME = "emg_raw.csv"
+from emg_client.storage.bundle_writer import (
+    BUNDLE_FILE_FORMAT,
+    BUNDLE_SCHEMA,
+    BUNDLE_SCHEMA_VERSION,
+    DEFAULT_PRODUCER,
+    DEFAULT_SOURCE,
+    DEFAULT_TIME_BASE,
+    EMG_CHANNEL_COUNT,
+    EMG_CSV_COLUMNS,
+    EVENTS_FILENAME,
+    FORBIDDEN_VIDEO_EXTENSIONS,
+    HAND_LANDMARKS_FILENAME,
+    MANIFEST_FILENAME,
+    PRIMARY_FILTERED_EMG_FILENAME,
+    QUALITY_FILENAME,
+    QUALITY_SCHEMA,
+    QUALITY_SCHEMA_VERSION,
+    SIDECAR_RAW_EMG_FILENAME,
+    VALID_COLLECTION_MODES,
+    BundleFileDescriptor,
+    BundleFinalizeSummary,
+    BundleManifest,
+    QualityReport,
+    SessionBundleWriter,
+    compute_file_sha256,
+)
+from emg_client.storage.garbage_collector import (
+    DAY_SECONDS,
+    DEFAULT_LOW_DISK_THRESHOLD_BYTES,
+    DEFAULT_QUOTA_WARNING_RATIO,
+    GIB_BYTES,
+    UPLOAD_REGISTRY_FILENAME,
+    GcSweepResult,
+    StorageGarbageCollector,
+    StorageUsageReport,
+)
+
+# Backward-compatible constant alias
+BUNDLE_FORMAT_VERSION = BUNDLE_FILE_FORMAT
 
 __all__ = [
+    "BUNDLE_FILE_FORMAT",
+    "BUNDLE_FORMAT_VERSION",
+    "BUNDLE_SCHEMA",
     "BUNDLE_SCHEMA_VERSION",
+    "BundleFileDescriptor",
+    "BundleFinalizeSummary",
+    "BundleManifest",
+    "DAY_SECONDS",
+    "DEFAULT_LOW_DISK_THRESHOLD_BYTES",
+    "DEFAULT_PRODUCER",
+    "DEFAULT_QUOTA_WARNING_RATIO",
+    "DEFAULT_SOURCE",
+    "DEFAULT_TIME_BASE",
+    "EMG_CHANNEL_COUNT",
+    "EMG_CSV_COLUMNS",
+    "EVENTS_FILENAME",
+    "FORBIDDEN_VIDEO_EXTENSIONS",
+    "GIB_BYTES",
+    "GcSweepResult",
+    "HAND_LANDMARKS_FILENAME",
+    "MANIFEST_FILENAME",
     "PRIMARY_FILTERED_EMG_FILENAME",
+    "QUALITY_FILENAME",
+    "QUALITY_SCHEMA",
+    "QUALITY_SCHEMA_VERSION",
+    "QualityReport",
     "SIDECAR_RAW_EMG_FILENAME",
+    "SessionBundleWriter",
+    "StorageGarbageCollector",
+    "StorageUsageReport",
+    "UPLOAD_REGISTRY_FILENAME",
+    "VALID_COLLECTION_MODES",
+    "compute_file_sha256",
 ]

@@ -422,9 +422,14 @@ class P3VisionRuntime:
                     self._discrete_state_machine.process_landmark_frame(frame)
                 )
                 if emitted_event is not None:
-                    if self._discrete_event_queue is not None:
+                    target_event_q = (
+                        self._discrete_event_queue
+                        if self._discrete_event_queue is not None
+                        else self._vision_data_queue
+                    )
+                    if target_event_q is not None:
                         try:
-                            self._discrete_event_queue.put_nowait(emitted_event)
+                            target_event_q.put_nowait(emitted_event)
                             self.discrete_event_accounting.record_put_success(1)
                         except queue.Full:
                             self.discrete_event_accounting.record_put_drop(1)

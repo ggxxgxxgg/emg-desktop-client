@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import multiprocessing as mp
 import time
+from pathlib import Path
 
 from emg_client.config import AppConfig
 from emg_client.contracts import (
@@ -45,8 +46,9 @@ def test_shared_memory_preview_header_pack_unpack() -> None:
     assert SharedMemoryPreviewHeader.total_buffer_size(1920, 1080, 3) > 2 * 1920 * 1080 * 3
 
 
-def test_spawn_four_process_supervisor_lifecycle_and_clean_shutdown() -> None:
-    supervisor = ProcessSupervisor(config=AppConfig(), heartbeat_interval_sec=0.1)
+def test_spawn_four_process_supervisor_lifecycle_and_clean_shutdown(tmp_path: Path) -> None:
+    cfg = AppConfig(data_root_dir=str(tmp_path / "sessions"))
+    supervisor = ProcessSupervisor(config=cfg, heartbeat_interval_sec=0.1)
     t0 = time.monotonic()
 
     ready_pids = supervisor.start_all(timeout_sec=10.0)

@@ -1,0 +1,683 @@
+"""Independent P4 output merger, constant-memory bundle writer, and GC runtime (REQ-006).
+
+Consumes `EmgBatch` items from P2 (`emg_data_queue`) and `HandLandmarkFrame` /
+`DiscreteGestureEvent` items from P3 (`vision_data_queue` / `discrete_event_queue`),
+registers `(t_host_mono_ns, t_device_s)` time anchors into `EmgTimeAnchorBuffer`,
+streams dual-EMG (`emg.csv` filtered + `emg_raw.csv` raw µV) and aligned vision/event rows
+into `<session_id>.partial/`, atomically finalizes flat `emg_session_bundle_v1` ZIPs on
+`STOP_SESSION`, and enforces DEC-009 local garbage collection rules.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from emg_client.config.models import (
+    AppConfig,
+    ConfigValidationError,
+    GarbageCollectionConfig,
+)
+from emg_client.contracts.ipc import (
+    ControlCommand,
+    ControlCommandType,
+    ProcessRole,
+    QueueAccounting,
+    StatusEvent,
+    StatusEventType,
+)
+from emg_client.emg.contracts import EmgBatch
+from emg_client.logging_setup import configure_process_logging
+from emg_client.platform_adapters.registry import get_platform_bundle
+from emg_client.storage.bundle_writer import (
+    DEFAULT_PRODUCER,
+    DEFAULT_SOURCE,
+    BundleFinalizeSummary,
+    SessionBundleWriter,
+)
+from emg_client.storage.garbage_collector import (
+    GcSweepResult,
+    StorageGarbageCollector,
+    StorageUsageReport,
+)
+from emg_client.vision.contracts import HandLandmarkFrame
+from emg_client.vision.discrete_gesture import DiscreteGestureEvent
+from emg_client.vision.time_alignment import EmgTimeAnchorBuffer
+
+
+class P4StorageRuntime:
+    """Core runtime for P4 output merging, constant-memory streaming disk I/O, and GC.
+
+    Can be driven directly in-process for deterministic 5-minute stress tests or executed
+    inside the spawned `P4-STORAGE` worker process.
+    """
+
+    def __init__(
+        self,
+        config: AppConfig,
+        cmd_queue: Any,
+        status_queue: Any,
+        *,
+        emg_data_queue: Any | None = None,
+        vision_data_queue: Any | None = None,
+        discrete_event_queue: Any | None = None,
+        garbage_collector: StorageGarbageCollector | None = None,
+        time_aligner: EmgTimeAnchorBuffer | None = None,
+        heartbeat_interval_sec: float = 0.5,
+        idle_cmd_timeout_sec: float = 0.02,
+        active_drain_batch_limit: int = 256,
+        buffer_rows: int = 2000,
+        vision_buffer_rows: int = 256,
+        flush_interval_sec: float = 0.5,
+        run_gc_on_startup: bool = True,
+        pid: int | None = None,
+    ) -> None:
+        self._config = config
+        self._config.validate()
+        self._cmd_queue = cmd_queue
+        self._status_queue = status_queue
+        self._emg_data_queue = emg_data_queue
+        self._vision_data_queue = vision_data_queue
+        self._discrete_event_queue = discrete_event_queue
+        self._heartbeat_interval_sec = float(heartbeat_interval_sec)
+        self._idle_cmd_timeout_sec = float(idle_cmd_timeout_sec)
+        self._active_drain_batch_limit = max(1, int(active_drain_batch_limit))
+        self._buffer_rows = max(1, int(buffer_rows))
+        self._vision_buffer_rows = max(1, int(vision_buffer_rows))
+        self._flush_interval_sec = float(flush_interval_sec)
+        self._run_gc_on_startup = bool(run_gc_on_startup)
+        self._pid = os.getpid() if pid is None else int(pid)
+        self._role = ProcessRole.P4_STORAGE
+        self._bundle = get_platform_bundle()
+
+        self._time_aligner: EmgTimeAnchorBuffer = (
+            time_aligner
+            if time_aligner is not None
+            else EmgTimeAnchorBuffer(max_anchors=65536)
+        )
+        self._gc: StorageGarbageCollector = (
+            garbage_collector
+            if garbage_collector is not None
+            else StorageGarbageCollector(
+                data_root_dir=self._config.data_root_dir,
+                config=self._config.gc,
+            )
+        )
+
+        self.status_accounting = QueueAccounting(queue_name="P4-STORAGE->P1.status")
+        self.emg_batch_accounting = QueueAccounting(queue_name="P4.emg_batches")
+        self.emg_sample_accounting = QueueAccounting(queue_name="P4.emg_samples")
+        self.vision_frame_accounting = QueueAccounting(queue_name="P4.vision_frames")
+        self.vision_tracked_accounting = QueueAccounting(queue_name="P4.tracked_landmarks")
+        self.discrete_event_accounting = QueueAccounting(queue_name="P4.discrete_events")
+
+        self._writer: SessionBundleWriter | None = None
+        self._session_active = False
+        self._session_id: str | None = None
+        self._collection_mode: str = "continuous"
+        self._last_finalize_summary: BundleFinalizeSummary | None = None
+        self._last_gc_result: GcSweepResult | None = None
+        self._last_usage_report: StorageUsageReport = self._gc.inspect_usage()
+        self._last_heartbeat_mono = time.monotonic()
+
+        if self._run_gc_on_startup:
+            self.run_startup_gc()
+
+    @property
+    def config(self) -> AppConfig:
+        return self._config
+
+    @property
+    def session_active(self) -> bool:
+        return self._session_active
+
+    @property
+    def session_id(self) -> str | None:
+        return self._session_id
+
+    @property
+    def collection_mode(self) -> str:
+        return self._collection_mode
+
+    @property
+    def writer(self) -> SessionBundleWriter | None:
+        return self._writer
+
+    @property
+    def garbage_collector(self) -> StorageGarbageCollector:
+        return self._gc
+
+    @property
+    def time_aligner(self) -> EmgTimeAnchorBuffer:
+        return self._time_aligner
+
+    @property
+    def last_finalize_summary(self) -> BundleFinalizeSummary | None:
+        return self._last_finalize_summary
+
+    @property
+    def last_gc_result(self) -> GcSweepResult | None:
+        return self._last_gc_result
+
+    @property
+    def last_usage_report(self) -> StorageUsageReport:
+        return self._last_usage_report
+
+    def run_startup_gc(self) -> GcSweepResult:
+        """Execute startup garbage collection sweep and refresh storage usage snapshot."""
+        active_ids = (self._session_id,) if self._session_active and self._session_id else ()
+        res = self._gc.run_startup_sweep(active_session_ids=active_ids)
+        self._last_gc_result = res
+        if res.usage_after is not None:
+            self._last_usage_report = res.usage_after
+        else:
+            self._last_usage_report = self._gc.inspect_usage()
+        return res
+
+    def _build_queue_accounting_snapshot(self) -> dict[str, dict[str, Any]]:
+        return {
+            "status_accounting": asdict(self.status_accounting),
+            "emg_batch_accounting": asdict(self.emg_batch_accounting),
+            "emg_sample_accounting": asdict(self.emg_sample_accounting),
+            "vision_frame_accounting": asdict(self.vision_frame_accounting),
+            "vision_tracked_accounting": asdict(self.vision_tracked_accounting),
+            "discrete_event_accounting": asdict(self.discrete_event_accounting),
+        }
+
+    def build_telemetry_payload(self, **extra: Any) -> dict[str, Any]:
+        writer = self._writer
+        payload: dict[str, Any] = {
+            "platform": self._bundle.platform.value,
+            "session_active": self._session_active,
+            "session_id": self._session_id,
+            "collection_mode": self._collection_mode,
+            "data_root_dir": str(self._gc.data_root_dir),
+            "emg_rows_written": writer.emg_rows_written if writer is not None else 0,
+            "emg_raw_rows_written": writer.emg_raw_rows_written if writer is not None else 0,
+            "hand_landmark_rows_written": (
+                writer.hand_landmark_rows_written if writer is not None else 0
+            ),
+            "event_rows_written": writer.event_rows_written if writer is not None else 0,
+            "time_anchor_count": self._time_aligner.anchor_count,
+            "queue_accounting": self._build_queue_accounting_snapshot(),
+            "storage_usage": self._last_usage_report.to_dict(),
+            "last_gc_result": (
+                self._last_gc_result.to_dict() if self._last_gc_result is not None else None
+            ),
+            "last_finalize_summary": (
+                self._last_finalize_summary.to_dict()
+                if self._last_finalize_summary is not None
+                else None
+            ),
+        }
+        payload.update(extra)
+        return payload
+
+    def emit_status(
+        self,
+        event_type: StatusEventType,
+        *,
+        correlation_id: str | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> StatusEvent:
+        """Emit a StatusEvent to P1 while maintaining strict status_accounting conservation."""
+        self.status_accounting.record_put_success(1)
+        snapshot = QueueAccounting(
+            queue_name=self.status_accounting.queue_name,
+            produced=self.status_accounting.produced,
+            enqueued=self.status_accounting.enqueued,
+            consumed=self.status_accounting.consumed,
+            drop_overflow=self.status_accounting.drop_overflow,
+        )
+        event = StatusEvent(
+            event_type=event_type,
+            source_role=self._role,
+            pid=self._pid,
+            correlation_id=correlation_id,
+            accounting=snapshot,
+            payload=payload if payload is not None else {},
+        )
+        try:
+            self._status_queue.put_nowait(event)
+        except queue.Full:
+            self.status_accounting.enqueued -= 1
+            self.status_accounting.drop_overflow += 1
+        return event
+
+    def ingest_emg_batch(self, batch: EmgBatch) -> int:
+        """Consume a single `EmgBatch`, record time anchors, and stream to active bundle writer."""
+        n = batch.sample_count
+        self.emg_batch_accounting.record_put_success(1)
+        self.emg_batch_accounting.record_get(1)
+        self.emg_sample_accounting.record_put_success(n)
+        self.emg_sample_accounting.record_get(n)
+
+        if n > 0:
+            self._time_aligner.record_anchor(
+                int(batch.t_host_mono_ns[0]),
+                float(batch.t_device_s[0]),
+            )
+            if n > 1 and int(batch.t_host_mono_ns[-1]) != int(batch.t_host_mono_ns[0]):
+                self._time_aligner.record_anchor(
+                    int(batch.t_host_mono_ns[-1]),
+                    float(batch.t_device_s[-1]),
+                )
+
+        if self._session_active and self._writer is not None and not self._writer.is_finalized:
+            return self._writer.write_emg_batch(batch)
+        return 0
+
+    def ingest_vision_item(self, item: Any) -> bool:
+        """Consume a `HandLandmarkFrame` or `DiscreteGestureEvent` and write to active bundle."""
+        if isinstance(item, HandLandmarkFrame):
+            self.vision_frame_accounting.record_put_success(1)
+            self.vision_frame_accounting.record_get(1)
+            if item.should_write_csv_row():
+                self.vision_tracked_accounting.record_put_success(1)
+                self.vision_tracked_accounting.record_get(1)
+            if (
+                self._session_active
+                and self._writer is not None
+                and not self._writer.is_finalized
+            ):
+                return self._writer.write_hand_landmark_frame(item)
+            return False
+
+        if isinstance(item, DiscreteGestureEvent):
+            self.discrete_event_accounting.record_put_success(1)
+            self.discrete_event_accounting.record_get(1)
+            if (
+                self._session_active
+                and self._writer is not None
+                and not self._writer.is_finalized
+            ):
+                return self._writer.write_discrete_event(item)
+            return False
+
+        return False
+
+    def drain_and_write_once(
+        self,
+        *,
+        max_emg_batches: int | None = None,
+        max_vision_items: int | None = None,
+    ) -> tuple[int, int]:
+        """Drain bounded batches from EMG and vision/discrete queues and stream to disk."""
+        emg_limit = (
+            self._active_drain_batch_limit
+            if max_emg_batches is None
+            else max(1, int(max_emg_batches))
+        )
+        vis_limit = (
+            self._active_drain_batch_limit
+            if max_vision_items is None
+            else max(1, int(max_vision_items))
+        )
+
+        emg_drained = 0
+        if self._emg_data_queue is not None:
+            for _ in range(emg_limit):
+                try:
+                    batch = self._emg_data_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(batch, EmgBatch):
+                    self.ingest_emg_batch(batch)
+                    emg_drained += 1
+
+        vis_drained = 0
+        if self._vision_data_queue is not None:
+            for _ in range(vis_limit):
+                try:
+                    item = self._vision_data_queue.get_nowait()
+                except queue.Empty:
+                    break
+                self.ingest_vision_item(item)
+                vis_drained += 1
+
+        if self._discrete_event_queue is not None:
+            for _ in range(vis_limit):
+                try:
+                    ev_item = self._discrete_event_queue.get_nowait()
+                except queue.Empty:
+                    break
+                self.ingest_vision_item(ev_item)
+                vis_drained += 1
+
+        if self._session_active and self._writer is not None and not self._writer.is_finalized:
+            self._writer.maybe_flush()
+
+        return emg_drained, vis_drained
+
+    def drain_all_queues(self, *, max_items_per_queue: int = 100_000) -> tuple[int, int]:
+        """Drain all queued EMG batches first (populating anchors), then all vision/event items."""
+        emg_drained = 0
+        if self._emg_data_queue is not None:
+            for _ in range(max_items_per_queue):
+                try:
+                    batch = self._emg_data_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(batch, EmgBatch):
+                    self.ingest_emg_batch(batch)
+                    emg_drained += 1
+
+        vis_drained = 0
+        if self._vision_data_queue is not None:
+            for _ in range(max_items_per_queue):
+                try:
+                    item = self._vision_data_queue.get_nowait()
+                except queue.Empty:
+                    break
+                self.ingest_vision_item(item)
+                vis_drained += 1
+
+        if self._discrete_event_queue is not None:
+            for _ in range(max_items_per_queue):
+                try:
+                    ev_item = self._discrete_event_queue.get_nowait()
+                except queue.Empty:
+                    break
+                self.ingest_vision_item(ev_item)
+                vis_drained += 1
+
+        return emg_drained, vis_drained
+
+    def _start_new_session(self, payload: dict[str, Any]) -> None:
+        if self._writer is not None and not self._writer.is_finalized:
+            try:
+                self._writer.finalize(queue_accounting=self._build_queue_accounting_snapshot())
+            except Exception:
+                self._writer.abort(clean_partial=True)
+            self._writer = None
+
+        session_id = str(payload.get("session_id", "default")).strip() or "default"
+        raw_mode = str(payload.get("mode", payload.get("collection_mode", "continuous"))).lower()
+        mode = "discrete" if raw_mode == "discrete" else "continuous"
+        sample_rate_hz = int(payload.get("sample_rate_hz", self._config.emg.sample_rate_hz))
+        rate_hint_fps = int(payload.get("rate_hint_fps", self._config.vision.target_fps))
+        data_root_dir = Path(str(payload.get("data_root_dir", self._config.data_root_dir)))
+        if data_root_dir != self._gc.data_root_dir:
+            self._gc = StorageGarbageCollector(
+                data_root_dir=data_root_dir,
+                config=self._config.gc,
+            )
+
+        start_ns = payload.get("start_host_mono_ns")
+        self._time_aligner.clear(
+            session_start_host_mono_ns=int(start_ns) if start_ns is not None else None
+        )
+        if "emg_anchors" in payload:
+            for t_ns, emg_s in payload["emg_anchors"]:
+                self._time_aligner.record_anchor(int(t_ns), float(emg_s))
+
+        self._writer = SessionBundleWriter(
+            data_root_dir=data_root_dir,
+            session_id=session_id,
+            mode=mode,
+            sample_rate_hz=sample_rate_hz,
+            rate_hint_fps=rate_hint_fps,
+            producer=str(payload.get("producer", DEFAULT_PRODUCER)),
+            source=str(payload.get("source", self._config.cloud.source or DEFAULT_SOURCE)),
+            subject_id=payload.get("subject_id"),
+            default_hand_side=str(payload.get("hand_side", "right")),
+            task=payload.get("task"),
+            notes=payload.get("notes"),
+            zip_filename=payload.get("zip_filename"),
+            buffer_rows=self._buffer_rows,
+            vision_buffer_rows=self._vision_buffer_rows,
+            flush_interval_s=self._flush_interval_sec,
+            time_aligner=self._time_aligner,
+        )
+        self._writer.start()
+        self._session_id = session_id
+        self._collection_mode = mode
+        self._session_active = True
+
+    def _stop_and_finalize_session(self, payload: dict[str, Any]) -> BundleFinalizeSummary | None:
+        self.drain_all_queues()
+        summary: BundleFinalizeSummary | None = None
+        if self._writer is not None and not self._writer.is_finalized:
+            if (
+                "backfilled_frames" in payload
+                and payload["backfilled_frames"] is not None
+                and self._collection_mode == "continuous"
+            ):
+                self._writer.replace_hand_landmarks(payload["backfilled_frames"])
+
+            summary = self._writer.finalize(
+                emg_quality_metrics=payload.get("emg_quality_metrics"),
+                filter_epochs=payload.get("filter_epochs"),
+                vision_diagnostics=payload.get("vision_diagnostics"),
+                queue_accounting=self._build_queue_accounting_snapshot(),
+                video_recording=payload.get("video_recording"),
+                offline_backfill=payload.get("offline_backfill"),
+            )
+            self._last_finalize_summary = summary
+
+        self._session_active = False
+        self._writer = None
+        self._last_usage_report = self._gc.inspect_usage()
+        return summary
+
+    def handle_command(self, cmd: ControlCommand) -> bool:
+        """Process a single ControlCommand. Returns False when SHUTDOWN is processed."""
+        if cmd.command_type == ControlCommandType.PING:
+            self.emit_status(
+                StatusEventType.PONG,
+                correlation_id=cmd.command_id,
+                payload={
+                    "echo": cmd.payload,
+                    "session_active": self._session_active,
+                    "session_id": self._session_id,
+                    "data_root_dir": str(self._gc.data_root_dir),
+                },
+            )
+            return True
+
+        if cmd.command_type == ControlCommandType.START_SESSION:
+            try:
+                self._start_new_session(cmd.payload)
+                self.emit_status(
+                    StatusEventType.SESSION_STARTED,
+                    correlation_id=cmd.command_id,
+                    payload=self.build_telemetry_payload(),
+                )
+            except Exception as exc:
+                self._session_active = False
+                self.emit_status(
+                    StatusEventType.ERROR,
+                    correlation_id=cmd.command_id,
+                    payload={"error": f"Failed to start P4 storage session: {exc}"},
+                )
+            return True
+
+        if cmd.command_type == ControlCommandType.STOP_SESSION:
+            try:
+                summary = self._stop_and_finalize_session(cmd.payload)
+                self.emit_status(
+                    StatusEventType.SESSION_STOPPED,
+                    correlation_id=cmd.command_id,
+                    payload=self.build_telemetry_payload(
+                        bundle_summary=summary.to_dict() if summary is not None else None,
+                    ),
+                )
+            except Exception as exc:
+                self._session_active = False
+                self.emit_status(
+                    StatusEventType.ERROR,
+                    correlation_id=cmd.command_id,
+                    payload={"error": f"Failed to finalize P4 storage session: {exc}"},
+                )
+            return True
+
+        if cmd.command_type == ControlCommandType.UPDATE_CONFIG:
+            try:
+                if "config" in cmd.payload:
+                    new_cfg = AppConfig.from_dict(cmd.payload["config"])
+                    self._config = new_cfg
+                    self._gc = StorageGarbageCollector(
+                        data_root_dir=new_cfg.data_root_dir,
+                        config=new_cfg.gc,
+                    )
+                elif "gc_config" in cmd.payload:
+                    raw_gc = cmd.payload["gc_config"]
+                    gc_cfg = (
+                        raw_gc
+                        if isinstance(raw_gc, GarbageCollectionConfig)
+                        else GarbageCollectionConfig(**raw_gc)
+                    )
+                    gc_cfg.validate()
+                    self._config.gc = gc_cfg
+                    self._gc.update_config(gc_cfg)
+
+                if "mark_uploaded_session_ids" in cmd.payload:
+                    for sid in cmd.payload["mark_uploaded_session_ids"]:
+                        self._gc.mark_session_uploaded(str(sid), uploaded=True)
+
+                if cmd.payload.get("run_gc_sweep"):
+                    active_ids = (
+                        (self._session_id,) if self._session_active and self._session_id else ()
+                    )
+                    self._last_gc_result = self._gc.run_policy_sweep(
+                        active_session_ids=active_ids,
+                        clean_partials=bool(cmd.payload.get("clean_partials", True)),
+                        clean_expired_logs=bool(cmd.payload.get("clean_expired_logs", True)),
+                        clean_uploaded_cache=cmd.payload.get("clean_uploaded_cache"),
+                        clean_raw_videos_older_than_days=cmd.payload.get(
+                            "clean_raw_videos_older_than_days"
+                        ),
+                        clean_all_raw_videos=bool(cmd.payload.get("clean_all_raw_videos", False)),
+                    )
+
+                self._last_usage_report = self._gc.inspect_usage()
+                self.emit_status(
+                    StatusEventType.CONFIG_UPDATED,
+                    correlation_id=cmd.command_id,
+                    payload=self.build_telemetry_payload(),
+                )
+            except (ConfigValidationError, ValueError, TypeError, KeyError) as exc:
+                self.emit_status(
+                    StatusEventType.ERROR,
+                    correlation_id=cmd.command_id,
+                    payload={"error": str(exc)},
+                )
+            return True
+
+        if cmd.command_type == ControlCommandType.SHUTDOWN:
+            try:
+                if self._session_active and self._writer is not None:
+                    if cmd.payload.get("abort_session", False):
+                        self._writer.abort(clean_partial=True)
+                        self._writer = None
+                        self._session_active = False
+                    else:
+                        self._stop_and_finalize_session(cmd.payload)
+            except Exception:
+                pass
+            self._session_active = False
+            self.emit_status(
+                StatusEventType.SHUTTING_DOWN,
+                correlation_id=cmd.command_id,
+                payload=self.build_telemetry_payload(),
+            )
+            return False
+
+        return True
+
+    def process_pending_commands(self, wait_timeout_s: float = 0.0) -> bool:
+        """Drain and handle pending control commands. Returns False if SHUTDOWN received."""
+        first = True
+        while True:
+            try:
+                if first and wait_timeout_s > 0.0:
+                    cmd = self._cmd_queue.get(timeout=wait_timeout_s)
+                else:
+                    cmd = self._cmd_queue.get_nowait()
+                first = False
+            except queue.Empty:
+                break
+
+            if isinstance(cmd, ControlCommand):
+                keep_running = self.handle_command(cmd)
+                if not keep_running:
+                    return False
+        return True
+
+    def maybe_emit_heartbeat(self, now_mono: float | None = None) -> bool:
+        """Emit periodic HEARTBEAT status event if heartbeat_interval_sec has elapsed."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if (now - self._last_heartbeat_mono) >= self._heartbeat_interval_sec:
+            self.emit_status(
+                StatusEventType.HEARTBEAT,
+                payload=self.build_telemetry_payload(),
+            )
+            self._last_heartbeat_mono = now
+            return True
+        return False
+
+    def run_forever(self) -> None:
+        """Execute the main P4 storage worker event loop until SHUTDOWN command."""
+        logger = configure_process_logging(process_role=self._role.value)
+        with self._bundle.timer:
+            logger.info(
+                "P4 storage worker started on platform=%s data_root_dir=%s",
+                self._bundle.platform.value,
+                self._gc.data_root_dir,
+            )
+            self.emit_status(
+                StatusEventType.READY,
+                payload=self.build_telemetry_payload(),
+            )
+            self._last_heartbeat_mono = time.monotonic()
+
+            while True:
+                self.maybe_emit_heartbeat()
+
+                if self._session_active:
+                    if not self.process_pending_commands(wait_timeout_s=0.0):
+                        logger.info("P4 storage worker shutting down cleanly from active session")
+                        break
+                    if self._session_active:
+                        emg_n, vis_n = self.drain_and_write_once()
+                        if emg_n == 0 and vis_n == 0:
+                            time.sleep(0.002)
+                else:
+                    if not self.process_pending_commands(
+                        wait_timeout_s=self._idle_cmd_timeout_sec
+                    ):
+                        logger.info("P4 storage worker shutting down cleanly from idle state")
+                        break
+
+
+def run_p4_storage_worker(
+    cmd_queue: Any,
+    status_queue: Any,
+    config_dict: dict[str, Any],
+    heartbeat_interval_sec: float = 0.5,
+    emg_data_queue: Any | None = None,
+    vision_data_queue: Any | None = None,
+    discrete_event_queue: Any | None = None,
+) -> None:
+    """Top-level picklable entrypoint for the spawned P4-STORAGE worker process."""
+    config = AppConfig.from_dict(config_dict)
+    runtime = P4StorageRuntime(
+        config=config,
+        cmd_queue=cmd_queue,
+        status_queue=status_queue,
+        emg_data_queue=emg_data_queue,
+        vision_data_queue=vision_data_queue,
+        discrete_event_queue=discrete_event_queue,
+        heartbeat_interval_sec=heartbeat_interval_sec,
+    )
+    runtime.run_forever()
+
+
+__all__ = [
+    "P4StorageRuntime",
+    "run_p4_storage_worker",
+]

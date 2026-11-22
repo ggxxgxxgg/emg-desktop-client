@@ -20,6 +20,7 @@ from emg_client.logging_setup import configure_process_logging
 from emg_client.platform_adapters.registry import get_platform_bundle
 from emg_client.processes.p2_emg import run_p2_emg_worker
 from emg_client.processes.p3_vision import run_p3_vision_worker
+from emg_client.processes.p4_storage import run_p4_storage_worker
 
 
 def _emit_status(
@@ -86,6 +87,16 @@ def worker_entrypoint(
             heartbeat_interval_sec=heartbeat_interval_sec,
             vision_data_queue=vision_data_queue,
             vision_gui_queue=vision_gui_queue,
+        )
+        return
+    if role == ProcessRole.P4_STORAGE:
+        run_p4_storage_worker(
+            cmd_queue=cmd_queue,
+            status_queue=status_queue,
+            config_dict=config_dict,
+            heartbeat_interval_sec=heartbeat_interval_sec,
+            emg_data_queue=emg_data_queue,
+            vision_data_queue=vision_data_queue,
         )
         return
 

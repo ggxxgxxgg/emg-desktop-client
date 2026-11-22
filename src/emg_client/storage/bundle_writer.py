@@ -1,0 +1,1086 @@
+"""Constant-memory streaming `.partial` session bundle writer and flat ZIP packager (REQ-006).
+
+Implements the DEC-011 dual-EMG contract (`emg.csv` for filtered waveform + `emg_raw.csv` for
+100% unfiltered raw µV waveform), continuous `hand_landmarks.csv` / discrete `events.csv`
+cross-stream EMG bracketed time alignment, offline full-frame MediaPipe backfill replacement,
+real configuration `manifest.json`, `quality.json` diagnostic sidecar, and atomic flat ZIP
+`emg_session_bundle_v1` finalization with SHA-256 verification.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import time
+import zipfile
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, BinaryIO, TextIO
+
+import numpy as np
+
+from emg_client.emg.contracts import BleConstants, EmgBatch
+from emg_client.vision.contracts import (
+    HAND_LANDMARK_COUNT,
+    HAND_LANDMARK_CSV_COLUMNS,
+    HandLandmarkFrame,
+)
+from emg_client.vision.discrete_gesture import (
+    DEFAULT_EVENT_KIND,
+    EVENT_CSV_COLUMNS,
+    DiscreteGestureEvent,
+)
+from emg_client.vision.offline_backfill import OfflineBackfillSummary
+from emg_client.vision.time_alignment import EmgTimeAnchorBuffer
+from emg_client.vision.video_recorder import VideoRecordingSummary
+
+BUNDLE_SCHEMA = "emg-session-bundle"
+BUNDLE_SCHEMA_VERSION = "1.0"
+BUNDLE_FILE_FORMAT = "emg_session_bundle_v1"
+QUALITY_SCHEMA = "emg-session-quality"
+QUALITY_SCHEMA_VERSION = "1.0"
+
+DEFAULT_PRODUCER = "EMGDesktopClient/1.0.0"
+DEFAULT_SOURCE = "desktop"
+DEFAULT_TIME_BASE = "seconds"
+
+MANIFEST_FILENAME = "manifest.json"
+PRIMARY_FILTERED_EMG_FILENAME = "emg.csv"
+SIDECAR_RAW_EMG_FILENAME = "emg_raw.csv"
+HAND_LANDMARKS_FILENAME = "hand_landmarks.csv"
+EVENTS_FILENAME = "events.csv"
+QUALITY_FILENAME = "quality.json"
+
+EMG_CHANNEL_COUNT = BleConstants.EMG_CHANNEL_COUNT
+EMG_CSV_COLUMNS: tuple[str, ...] = (
+    "timestamp",
+    *(f"emg_ch{idx}" for idx in range(EMG_CHANNEL_COUNT)),
+)
+
+VALID_COLLECTION_MODES = {"continuous", "discrete"}
+FORBIDDEN_VIDEO_EXTENSIONS = {".avi", ".mp4", ".mkv", ".mov", ".rawframes"}
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _fsync_file_safely(file_obj: TextIO | BinaryIO) -> None:
+    try:
+        file_obj.flush()
+        os.fsync(file_obj.fileno())
+    except OSError:
+        pass
+
+
+def _fsync_path_safely(path: Path) -> None:
+    if not path.exists():
+        return
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def compute_file_sha256(path: str | Path, *, chunk_size: int = 1024 * 1024) -> tuple[int, str]:
+    """Compute `(size_bytes, sha256_hex)` of a file with O(1) memory."""
+    file_path = Path(path)
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    with file_path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            hasher.update(chunk)
+    return total_bytes, hasher.hexdigest()
+
+
+def _format_hand_landmark_row(timestamp_s: float, world_landmarks_m: np.ndarray) -> str:
+    flat = np.asarray(world_landmarks_m, dtype=np.float64).reshape(-1)
+    parts = [f"{float(timestamp_s):.6f}"]
+    parts.extend(f"{float(v):.6f}" for v in flat)
+    return ",".join(parts)
+
+
+def _csv_escape(value: str) -> str:
+    if any(ch in value for ch in (",", '"', "\n", "\r")):
+        return '"' + value.replace('"', '""') + '"'
+    return value
+
+
+def _format_event_row(start_s: float, end_s: float, name: str, kind: str) -> str:
+    return (
+        f"{float(start_s):.6f},"
+        f"{float(end_s):.6f},"
+        f"{_csv_escape(name)},"
+        f"{_csv_escape(kind)}"
+    )
+
+
+@dataclass(slots=True)
+class BundleFileDescriptor:
+    """Per-file stream descriptor inside `manifest.json` (`files[]`)."""
+
+    stream: str
+    path: str
+    schema_version: str = BUNDLE_SCHEMA_VERSION
+    sample_rate_hz: int | None = None
+    channel_layout: str | None = None
+    signal_stage: str | None = None
+    rate_hint_fps: int | None = None
+    coord_frame: str | None = None
+    units: str | None = None
+    landmark_layout: str | None = None
+    n_landmarks: int | None = None
+    handedness: str | None = None
+    handedness_score: float | None = None
+    has_confidence: bool | None = None
+    kinds: list[str] | None = None
+    columns: list[str] | None = None
+    rows: int | None = None
+    size_bytes: int | None = None
+    sha256: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        raw = asdict(self)
+        return {k: v for k, v in raw.items() if v is not None}
+
+
+@dataclass(slots=True)
+class BundleManifest:
+    """Authoritative `manifest.json` contract for `emg_session_bundle_v1`."""
+
+    schema: str = BUNDLE_SCHEMA
+    schema_version: str = BUNDLE_SCHEMA_VERSION
+    file_format: str = BUNDLE_FILE_FORMAT
+    source: str = DEFAULT_SOURCE
+    producer: str = DEFAULT_PRODUCER
+    created_utc: str = field(default_factory=_utc_now_iso)
+    session_id: str = "default"
+    subject_id: str | None = None
+    hand_side: str = "right"
+    mode: str = "continuous"
+    task: str = "free"
+    time_base: str = DEFAULT_TIME_BASE
+    sync_offset_ms: float = 0.0
+    sample_rate_hz: int = 2000
+    rate_hint_fps: int = 60
+    files: list[BundleFileDescriptor] = field(default_factory=list)
+    notes: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema": self.schema,
+            "schema_version": self.schema_version,
+            "file_format": self.file_format,
+            "source": self.source,
+            "producer": self.producer,
+            "created_utc": self.created_utc,
+            "session_id": self.session_id,
+            "hand_side": self.hand_side,
+            "mode": self.mode,
+            "task": self.task,
+            "time_base": self.time_base,
+            "sync_offset_ms": self.sync_offset_ms,
+            "sample_rate_hz": self.sample_rate_hz,
+            "rate_hint_fps": self.rate_hint_fps,
+            "files": [fd.to_dict() for fd in self.files],
+        }
+        if self.subject_id is not None:
+            payload["subject_id"] = self.subject_id
+        if self.notes is not None:
+            payload["notes"] = self.notes
+        return payload
+
+
+@dataclass(slots=True)
+class QualityReport:
+    """Diagnostic sidecar `quality.json` capturing EMG/vision telemetry and queue conservation."""
+
+    schema: str = QUALITY_SCHEMA
+    schema_version: str = QUALITY_SCHEMA_VERSION
+    session_id: str = "default"
+    mode: str = "continuous"
+    created_utc: str = field(default_factory=_utc_now_iso)
+    source_kind: str = "mock"
+    is_mock_emg: bool = True
+    device_id: str = "mock:00"
+    sample_rate_hz: int = 2000
+    rate_hint_fps: int = 60
+    emg_rows_written: int = 0
+    emg_raw_rows_written: int = 0
+    emg_batches_written: int = 0
+    hand_landmark_rows_written: int = 0
+    vision_frames_received: int = 0
+    vision_no_hand_frames_skipped: int = 0
+    discrete_events_written: int = 0
+    discrete_events_received: int = 0
+    discrete_status_counts: dict[str, int] = field(default_factory=dict)
+    vision_quality_counts: dict[str, int] = field(default_factory=dict)
+    time_anchor_count: int = 0
+    offline_backfill_applied: bool = False
+    emg_quality_metrics: dict[str, Any] = field(default_factory=dict)
+    filter_epochs: list[dict[str, Any]] = field(default_factory=list)
+    vision_diagnostics: dict[str, Any] = field(default_factory=dict)
+    queue_accounting: dict[str, dict[str, Any]] = field(default_factory=dict)
+    video_recording: dict[str, Any] | None = None
+    offline_backfill: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class BundleFinalizeSummary:
+    """Immutable summary returned after atomic `.partial` -> `.zip` bundle finalization."""
+
+    session_id: str
+    mode: str
+    zip_path: str
+    zip_size_bytes: int
+    zip_sha256: str
+    emg_rows: int
+    emg_raw_rows: int
+    hand_landmark_rows: int
+    event_rows: int
+    sample_rate_hz: int
+    rate_hint_fps: int
+    hand_side: str
+    source_kind: str
+    offline_backfill_applied: bool
+    partial_dir_cleaned: bool
+    finalize_elapsed_ms: float
+    manifest: dict[str, Any]
+    quality: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class SessionBundleWriter:
+    """Constant-memory streaming writer for dual-EMG + vision/discrete events into `.partial/`.
+
+    During active collection:
+    - Streams filtered EMG rows to `<session_id>.partial/emg.csv` and 100% unfiltered raw µV rows
+      to `<session_id>.partial/emg_raw.csv` (DEC-011) via bounded batch buffers (`buffer_rows`);
+    - Records `(t_host_mono_ns, t_device_s)` time anchors into `EmgTimeAnchorBuffer`;
+    - In `continuous` mode, aligns tracked `HandLandmarkFrame` timestamps to the EMG time axis
+      and streams 1+63 columns to `hand_landmarks.csv` (skipping no-hand frames);
+    - In `discrete` mode, aligns `DiscreteGestureEvent` `(onset_host_mono_ns, offset_host_mono_ns)`
+      intervals to the EMG time axis and streams 4 columns to `events.csv`.
+
+    On `finalize()`:
+    - Flushes and `os.fsync`s all CSV files;
+    - Writes `quality.json` and real-configuration `manifest.json`;
+    - Packages a flat-root ZIP (`<zip_name>.zip.partial`) containing no nested directory and no
+      raw video files;
+    - Fsyncs, computes whole-bundle SHA-256, atomically replaces `<zip_name>.zip`, and removes
+      `<session_id>.partial/`.
+    """
+
+    def __init__(
+        self,
+        *,
+        data_root_dir: str | Path,
+        session_id: str,
+        mode: str = "continuous",
+        sample_rate_hz: int = 2000,
+        rate_hint_fps: int = 60,
+        producer: str = DEFAULT_PRODUCER,
+        source: str = DEFAULT_SOURCE,
+        subject_id: str | None = None,
+        default_hand_side: str = "right",
+        task: str | None = None,
+        notes: str | None = None,
+        zip_filename: str | None = None,
+        buffer_rows: int = 2000,
+        vision_buffer_rows: int = 256,
+        flush_interval_s: float = 0.5,
+        time_aligner: EmgTimeAnchorBuffer | None = None,
+        align_vision_to_emg: bool = True,
+        zip_compresslevel: int = 1,
+    ) -> None:
+        clean_session_id = str(session_id).strip()
+        if not clean_session_id:
+            raise ValueError("session_id must not be empty")
+        clean_mode = str(mode).strip().lower()
+        if clean_mode not in VALID_COLLECTION_MODES:
+            raise ValueError(
+                f"Invalid mode={mode!r}; expected one of {sorted(VALID_COLLECTION_MODES)}"
+            )
+        if sample_rate_hz <= 0:
+            raise ValueError(f"sample_rate_hz must be > 0, got {sample_rate_hz}")
+        if rate_hint_fps <= 0:
+            raise ValueError(f"rate_hint_fps must be > 0, got {rate_hint_fps}")
+        if buffer_rows < 1:
+            raise ValueError(f"buffer_rows must be >= 1, got {buffer_rows}")
+        if vision_buffer_rows < 1:
+            raise ValueError(f"vision_buffer_rows must be >= 1, got {vision_buffer_rows}")
+        if flush_interval_s <= 0.0:
+            raise ValueError(f"flush_interval_s must be > 0, got {flush_interval_s}")
+
+        self._data_root_dir = Path(data_root_dir)
+        self._session_id = clean_session_id
+        self._mode = clean_mode
+        self._sample_rate_hz = int(sample_rate_hz)
+        self._rate_hint_fps = int(rate_hint_fps)
+        self._producer = str(producer).strip() or DEFAULT_PRODUCER
+        self._source = str(source).strip() or DEFAULT_SOURCE
+        self._subject_id = subject_id
+        self._default_hand_side = str(default_hand_side).strip().lower() or "right"
+        self._task = (
+            str(task).strip()
+            if task is not None and str(task).strip()
+            else ("discrete_gestures" if clean_mode == "discrete" else "free")
+        )
+        self._notes = notes
+        self._buffer_rows = int(buffer_rows)
+        self._vision_buffer_rows = int(vision_buffer_rows)
+        self._flush_interval_s = float(flush_interval_s)
+        self._align_vision_to_emg = bool(align_vision_to_emg)
+        self._zip_compresslevel = int(zip_compresslevel)
+        self._created_utc = _utc_now_iso()
+
+        self._time_aligner: EmgTimeAnchorBuffer = (
+            time_aligner if time_aligner is not None else EmgTimeAnchorBuffer(max_anchors=65536)
+        )
+
+        resolved_zip_name = (
+            str(zip_filename).strip()
+            if zip_filename is not None and str(zip_filename).strip()
+            else f"{self._session_id}.zip"
+        )
+        if not resolved_zip_name.endswith(".zip"):
+            resolved_zip_name = f"{resolved_zip_name}.zip"
+
+        self._partial_dir = self._data_root_dir / f"{self._session_id}.partial"
+        self._temp_zip_path = self._data_root_dir / f"{resolved_zip_name}.partial"
+        self._final_zip_path = self._data_root_dir / resolved_zip_name
+
+        self._emg_filtered_fh: TextIO | None = None
+        self._emg_raw_fh: TextIO | None = None
+        self._hand_fh: TextIO | None = None
+        self._events_fh: TextIO | None = None
+
+        # Bounded pre-allocated staging matrices for O(1) memory EMG flushing
+        self._filtered_pending_chunks: list[np.ndarray] = []
+        self._raw_pending_chunks: list[np.ndarray] = []
+        self._pending_emg_rows = 0
+
+        self._pending_hand_rows: list[str] = []
+        self._pending_event_rows: list[str] = []
+
+        self._emg_rows_written = 0
+        self._emg_raw_rows_written = 0
+        self._emg_batches_written = 0
+        self._hand_rows_written = 0
+        self._vision_frames_received = 0
+        self._vision_no_hand_frames_skipped = 0
+        self._event_rows_written = 0
+        self._events_received = 0
+
+        self._source_kind: str = "mock"
+        self._device_id: str = "mock:00"
+        self._first_emg_ts: float | None = None
+        self._last_emg_ts: float | None = None
+        self._first_emg_host_ns: int | None = None
+        self._last_emg_host_ns: int | None = None
+
+        self._handedness_counts: dict[str, int] = {}
+        self._handedness_score_sum: float = 0.0
+        self._handedness_score_count: int = 0
+        self._vision_quality_counts: dict[str, int] = {}
+        self._discrete_status_counts: dict[str, int] = {}
+
+        self._offline_backfill_applied = False
+        self._started = False
+        self._finalized = False
+        self._last_summary: BundleFinalizeSummary | None = None
+        self._last_flush_mono = time.monotonic()
+
+    @property
+    def session_id(self) -> str:
+        return self._session_id
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    @property
+    def partial_dir(self) -> Path:
+        return self._partial_dir
+
+    @property
+    def final_zip_path(self) -> Path:
+        return self._final_zip_path
+
+    @property
+    def time_aligner(self) -> EmgTimeAnchorBuffer:
+        return self._time_aligner
+
+    @property
+    def is_started(self) -> bool:
+        return self._started
+
+    @property
+    def is_finalized(self) -> bool:
+        return self._finalized
+
+    @property
+    def emg_rows_written(self) -> int:
+        return self._emg_rows_written + self._pending_emg_rows
+
+    @property
+    def emg_raw_rows_written(self) -> int:
+        return self._emg_raw_rows_written + self._pending_emg_rows
+
+    @property
+    def hand_landmark_rows_written(self) -> int:
+        return self._hand_rows_written + len(self._pending_hand_rows)
+
+    @property
+    def event_rows_written(self) -> int:
+        return self._event_rows_written + len(self._pending_event_rows)
+
+    def start(self) -> None:
+        """Create `<session_id>.partial/` directory and open CSV streams with headers."""
+        if self._started:
+            return
+        if self._finalized:
+            raise RuntimeError("Cannot restart a finalized SessionBundleWriter")
+
+        self._data_root_dir.mkdir(parents=True, exist_ok=True)
+        if self._partial_dir.exists():
+            shutil.rmtree(self._partial_dir, ignore_errors=True)
+        self._partial_dir.mkdir(parents=True, exist_ok=True)
+
+        emg_header = ",".join(EMG_CSV_COLUMNS) + "\n"
+        self._emg_filtered_fh = (self._partial_dir / PRIMARY_FILTERED_EMG_FILENAME).open(
+            "w", encoding="utf-8", buffering=131072
+        )
+        self._emg_filtered_fh.write(emg_header)
+
+        self._emg_raw_fh = (self._partial_dir / SIDECAR_RAW_EMG_FILENAME).open(
+            "w", encoding="utf-8", buffering=131072
+        )
+        self._emg_raw_fh.write(emg_header)
+
+        if self._mode == "continuous":
+            hand_header = ",".join(HAND_LANDMARK_CSV_COLUMNS) + "\n"
+            self._hand_fh = (self._partial_dir / HAND_LANDMARKS_FILENAME).open(
+                "w", encoding="utf-8", buffering=65536
+            )
+            self._hand_fh.write(hand_header)
+        else:
+            event_header = ",".join(EVENT_CSV_COLUMNS) + "\n"
+            self._events_fh = (self._partial_dir / EVENTS_FILENAME).open(
+                "w", encoding="utf-8", buffering=32768
+            )
+            self._events_fh.write(event_header)
+
+        self._last_flush_mono = time.monotonic()
+        self._started = True
+
+    def _ensure_started(self) -> None:
+        if self._finalized:
+            raise RuntimeError("SessionBundleWriter is already finalized")
+        if not self._started:
+            self.start()
+
+    def write_emg_batch(self, batch: EmgBatch) -> int:
+        """Buffer an `EmgBatch` into both `emg.csv` (filtered) and `emg_raw.csv` (raw µV)."""
+        self._ensure_started()
+        n = batch.sample_count
+        if n == 0:
+            return 0
+
+        self._source_kind = batch.source_kind
+        self._device_id = batch.device_id
+        self._emg_batches_written += 1
+
+        t_dev = batch.t_device_s
+        t_host = batch.t_host_mono_ns
+        if self._first_emg_ts is None:
+            self._first_emg_ts = float(t_dev[0])
+            self._first_emg_host_ns = int(t_host[0])
+        self._last_emg_ts = float(t_dev[-1])
+        self._last_emg_host_ns = int(t_host[-1])
+
+        # Record time anchors for vision/discrete cross-stream bracketed alignment
+        self._time_aligner.record_anchor(int(t_host[0]), float(t_dev[0]))
+        if n > 1 and int(t_host[-1]) != int(t_host[0]):
+            self._time_aligner.record_anchor(int(t_host[-1]), float(t_dev[-1]))
+
+        raw_mat = np.empty((n, 1 + EMG_CHANNEL_COUNT), dtype=np.float64)
+        raw_mat[:, 0] = t_dev
+        raw_mat[:, 1:] = batch.raw_uv
+        self._raw_pending_chunks.append(raw_mat)
+
+        if batch.filtered_uv is not None:
+            filt_mat = np.empty((n, 1 + EMG_CHANNEL_COUNT), dtype=np.float64)
+            filt_mat[:, 0] = t_dev
+            filt_mat[:, 1:] = batch.filtered_uv
+            self._filtered_pending_chunks.append(filt_mat)
+        else:
+            self._filtered_pending_chunks.append(raw_mat)
+
+        self._pending_emg_rows += n
+        if self._pending_emg_rows >= self._buffer_rows:
+            self._flush_emg_buffers()
+        else:
+            self.maybe_flush()
+        return n
+
+    def _record_landmark_stats(self, frame: HandLandmarkFrame) -> None:
+        q_state = frame.quality.state.value
+        self._vision_quality_counts[q_state] = self._vision_quality_counts.get(q_state, 0) + 1
+        if frame.handedness:
+            side = frame.handedness.strip().lower()
+            if side in ("left", "right"):
+                self._handedness_counts[side] = self._handedness_counts.get(side, 0) + 1
+        if frame.handedness_score is not None:
+            self._handedness_score_sum += float(frame.handedness_score)
+            self._handedness_score_count += 1
+
+    def resolve_vision_timestamp_s(self, t_host_mono_ns: int, fallback_timestamp_s: float) -> float:
+        """Align a vision host monotonic timestamp (ns) to EMG seconds when anchors exist."""
+        if (
+            self._align_vision_to_emg
+            and self._time_aligner.anchor_count > 0
+            and int(t_host_mono_ns) > 0
+        ):
+            return self._time_aligner.map_host_ns_to_emg_s(int(t_host_mono_ns))
+        return float(fallback_timestamp_s)
+
+    def write_hand_landmark_frame(self, frame: HandLandmarkFrame) -> bool:
+        """Buffer a `HandLandmarkFrame` into `hand_landmarks.csv` (continuous mode)."""
+        self._ensure_started()
+        self._vision_frames_received += 1
+        self._record_landmark_stats(frame)
+
+        if not frame.should_write_csv_row() or frame.world_landmarks_m is None:
+            self._vision_no_hand_frames_skipped += 1
+            return False
+
+        if self._mode != "continuous" or self._hand_fh is None:
+            return False
+
+        aligned_ts = self.resolve_vision_timestamp_s(frame.t_host_mono_ns, frame.timestamp_s)
+        row = _format_hand_landmark_row(aligned_ts, frame.world_landmarks_m)
+        self._pending_hand_rows.append(row + "\n")
+        if len(self._pending_hand_rows) >= self._vision_buffer_rows:
+            self._flush_hand_buffer()
+        else:
+            self.maybe_flush()
+        return True
+
+    def write_discrete_event(
+        self,
+        event: DiscreteGestureEvent,
+        *,
+        include_no_motion: bool = False,
+    ) -> bool:
+        """Buffer a `DiscreteGestureEvent` into `events.csv` (discrete mode)."""
+        self._ensure_started()
+        self._events_received += 1
+        status_key = str(event.detection_status)
+        self._discrete_status_counts[status_key] = (
+            self._discrete_status_counts.get(status_key, 0) + 1
+        )
+
+        if not event.should_write_csv_row(include_no_motion=include_no_motion):
+            return False
+        if self._mode != "discrete" or self._events_fh is None:
+            return False
+
+        if (
+            self._align_vision_to_emg
+            and self._time_aligner.anchor_count > 0
+            and event.onset_host_mono_ns is not None
+            and event.offset_host_mono_ns is not None
+        ):
+            start_s, end_s = self._time_aligner.align_interval(
+                int(event.onset_host_mono_ns),
+                int(event.offset_host_mono_ns),
+            )
+        else:
+            start_s = float(event.start)
+            end_s = float(event.end)
+
+        row = _format_event_row(start_s, end_s, event.name, event.kind or DEFAULT_EVENT_KIND)
+        self._pending_event_rows.append(row + "\n")
+        self._flush_event_buffer()
+        return True
+
+    def replace_hand_landmarks(
+        self,
+        frames: Iterable[HandLandmarkFrame],
+        *,
+        align_to_emg: bool | None = None,
+    ) -> int:
+        """Replace `hand_landmarks.csv` with offline backfilled landmarks (S016/DEC-008)."""
+        self._ensure_started()
+        if self._mode != "continuous":
+            raise RuntimeError("replace_hand_landmarks is only valid in continuous mode")
+
+        self._pending_hand_rows.clear()
+        if self._hand_fh is not None:
+            try:
+                self._hand_fh.close()
+            except Exception:
+                pass
+            self._hand_fh = None
+
+        hand_path = self._partial_dir / HAND_LANDMARKS_FILENAME
+        self._hand_fh = hand_path.open("w", encoding="utf-8", buffering=65536)
+        self._hand_fh.write(",".join(HAND_LANDMARK_CSV_COLUMNS) + "\n")
+
+        self._hand_rows_written = 0
+        self._vision_frames_received = 0
+        self._vision_no_hand_frames_skipped = 0
+        self._handedness_counts.clear()
+        self._handedness_score_sum = 0.0
+        self._handedness_score_count = 0
+        self._vision_quality_counts.clear()
+
+        use_align = self._align_vision_to_emg if align_to_emg is None else bool(align_to_emg)
+        for frame in frames:
+            self._vision_frames_received += 1
+            self._record_landmark_stats(frame)
+            if not frame.should_write_csv_row() or frame.world_landmarks_m is None:
+                self._vision_no_hand_frames_skipped += 1
+                continue
+            if use_align and self._time_aligner.anchor_count > 0 and frame.t_host_mono_ns > 0:
+                ts = self._time_aligner.map_host_ns_to_emg_s(frame.t_host_mono_ns)
+            else:
+                ts = float(frame.timestamp_s)
+            row = _format_hand_landmark_row(ts, frame.world_landmarks_m)
+            self._pending_hand_rows.append(row + "\n")
+            if len(self._pending_hand_rows) >= self._vision_buffer_rows:
+                self._flush_hand_buffer()
+
+        self._flush_hand_buffer()
+        self._offline_backfill_applied = True
+        return self._hand_rows_written
+
+    def _flush_emg_buffers(self) -> None:
+        if self._pending_emg_rows <= 0:
+            return
+        if self._emg_filtered_fh is not None and self._filtered_pending_chunks:
+            filt_all = (
+                self._filtered_pending_chunks[0]
+                if len(self._filtered_pending_chunks) == 1
+                else np.vstack(self._filtered_pending_chunks)
+            )
+            np.savetxt(
+                self._emg_filtered_fh,
+                filt_all,
+                fmt="%.6f",
+                delimiter=",",
+                newline="\n",
+            )
+            self._emg_filtered_fh.flush()
+            self._emg_rows_written += int(filt_all.shape[0])
+
+        if self._emg_raw_fh is not None and self._raw_pending_chunks:
+            raw_all = (
+                self._raw_pending_chunks[0]
+                if len(self._raw_pending_chunks) == 1
+                else np.vstack(self._raw_pending_chunks)
+            )
+            np.savetxt(
+                self._emg_raw_fh,
+                raw_all,
+                fmt="%.6f",
+                delimiter=",",
+                newline="\n",
+            )
+            self._emg_raw_fh.flush()
+            self._emg_raw_rows_written += int(raw_all.shape[0])
+
+        self._filtered_pending_chunks.clear()
+        self._raw_pending_chunks.clear()
+        self._pending_emg_rows = 0
+        self._last_flush_mono = time.monotonic()
+
+    def _flush_hand_buffer(self) -> None:
+        if not self._pending_hand_rows or self._hand_fh is None:
+            return
+        self._hand_fh.writelines(self._pending_hand_rows)
+        self._hand_fh.flush()
+        self._hand_rows_written += len(self._pending_hand_rows)
+        self._pending_hand_rows.clear()
+        self._last_flush_mono = time.monotonic()
+
+    def _flush_event_buffer(self) -> None:
+        if not self._pending_event_rows or self._events_fh is None:
+            return
+        self._events_fh.writelines(self._pending_event_rows)
+        self._events_fh.flush()
+        self._event_rows_written += len(self._pending_event_rows)
+        self._pending_event_rows.clear()
+        self._last_flush_mono = time.monotonic()
+
+    def flush(self) -> None:
+        """Flush all pending in-memory row buffers to the `.partial/` files."""
+        self._flush_emg_buffers()
+        self._flush_hand_buffer()
+        self._flush_event_buffer()
+        self._last_flush_mono = time.monotonic()
+
+    def maybe_flush(self, now_mono: float | None = None) -> bool:
+        """Flush pending buffers if `flush_interval_s` has elapsed since last flush."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if (now - self._last_flush_mono) >= self._flush_interval_s:
+            self.flush()
+            return True
+        return False
+
+    def resolve_hand_side(self) -> str:
+        """Resolve majority handedness ('left' or 'right'), falling back to default_hand_side."""
+        if self._handedness_counts:
+            best_side = max(self._handedness_counts.items(), key=lambda kv: kv[1])[0]
+            if best_side in ("left", "right"):
+                return best_side
+        return self._default_hand_side
+
+    def _close_and_fsync_csv_streams(self) -> None:
+        self.flush()
+        for fh in (self._emg_filtered_fh, self._emg_raw_fh, self._hand_fh, self._events_fh):
+            if fh is not None:
+                _fsync_file_safely(fh)
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+        self._emg_filtered_fh = None
+        self._emg_raw_fh = None
+        self._hand_fh = None
+        self._events_fh = None
+
+    def _compute_effective_emg_metrics(
+        self,
+        provided_metrics: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        metrics: dict[str, Any] = dict(provided_metrics) if provided_metrics else {}
+        metrics.setdefault("source_kind", self._source_kind)
+        metrics.setdefault("device_id", self._device_id)
+        metrics.setdefault("nominal_sample_rate_hz", self._sample_rate_hz)
+        metrics.setdefault("valid_samples", self._emg_rows_written)
+        metrics.setdefault("valid_packets", self._emg_batches_written)
+        if "effective_hz" not in metrics or not metrics["effective_hz"]:
+            eff_hz = 0.0
+            if (
+                self._first_emg_ts is not None
+                and self._last_emg_ts is not None
+                and self._last_emg_ts > self._first_emg_ts
+                and self._emg_rows_written > 1
+            ):
+                eff_hz = (self._emg_rows_written - 1) / (self._last_emg_ts - self._first_emg_ts)
+            elif (
+                self._first_emg_host_ns is not None
+                and self._last_emg_host_ns is not None
+                and self._last_emg_host_ns > self._first_emg_host_ns
+                and self._emg_rows_written > 1
+            ):
+                span_s = (self._last_emg_host_ns - self._first_emg_host_ns) / 1_000_000_000.0
+                if span_s > 0.0:
+                    eff_hz = (self._emg_rows_written - 1) / span_s
+            metrics["effective_hz"] = round(eff_hz, 3)
+        return metrics
+
+    def finalize(
+        self,
+        *,
+        emg_quality_metrics: dict[str, Any] | None = None,
+        filter_epochs: list[dict[str, Any]] | None = None,
+        vision_diagnostics: dict[str, Any] | None = None,
+        queue_accounting: dict[str, dict[str, Any]] | None = None,
+        video_recording: VideoRecordingSummary | dict[str, Any] | None = None,
+        offline_backfill: OfflineBackfillSummary | dict[str, Any] | None = None,
+    ) -> BundleFinalizeSummary:
+        """Flush CSVs, write manifest/quality, build flat ZIP, verify SHA-256, clean `.partial`."""
+        if self._finalized and self._last_summary is not None:
+            return self._last_summary
+
+        t0 = time.perf_counter()
+        self._ensure_started()
+        self._close_and_fsync_csv_streams()
+
+        emg_path = self._partial_dir / PRIMARY_FILTERED_EMG_FILENAME
+        emg_raw_path = self._partial_dir / SIDECAR_RAW_EMG_FILENAME
+        emg_size, emg_sha = compute_file_sha256(emg_path)
+        emg_raw_size, emg_raw_sha = compute_file_sha256(emg_raw_path)
+
+        video_dict: dict[str, Any] | None = None
+        if isinstance(video_recording, VideoRecordingSummary):
+            video_dict = video_recording.to_dict()
+        elif isinstance(video_recording, dict):
+            video_dict = dict(video_recording)
+        if video_dict is not None:
+            video_dict["embedded_in_zip"] = False
+
+        backfill_dict: dict[str, Any] | None = None
+        if isinstance(offline_backfill, OfflineBackfillSummary):
+            backfill_dict = offline_backfill.to_dict()
+        elif isinstance(offline_backfill, dict):
+            backfill_dict = dict(offline_backfill)
+        if backfill_dict is not None and backfill_dict.get("completed"):
+            self._offline_backfill_applied = True
+
+        resolved_emg_metrics = self._compute_effective_emg_metrics(emg_quality_metrics)
+        quality_report = QualityReport(
+            session_id=self._session_id,
+            mode=self._mode,
+            created_utc=self._created_utc,
+            source_kind=self._source_kind,
+            is_mock_emg=(self._source_kind == "mock"),
+            device_id=self._device_id,
+            sample_rate_hz=self._sample_rate_hz,
+            rate_hint_fps=self._rate_hint_fps,
+            emg_rows_written=self._emg_rows_written,
+            emg_raw_rows_written=self._emg_raw_rows_written,
+            emg_batches_written=self._emg_batches_written,
+            hand_landmark_rows_written=self._hand_rows_written,
+            vision_frames_received=self._vision_frames_received,
+            vision_no_hand_frames_skipped=self._vision_no_hand_frames_skipped,
+            discrete_events_written=self._event_rows_written,
+            discrete_events_received=self._events_received,
+            discrete_status_counts=dict(self._discrete_status_counts),
+            vision_quality_counts=dict(self._vision_quality_counts),
+            time_anchor_count=self._time_aligner.anchor_count,
+            offline_backfill_applied=self._offline_backfill_applied,
+            emg_quality_metrics=resolved_emg_metrics,
+            filter_epochs=list(filter_epochs) if filter_epochs else [],
+            vision_diagnostics=dict(vision_diagnostics) if vision_diagnostics else {},
+            queue_accounting=dict(queue_accounting) if queue_accounting else {},
+            video_recording=video_dict,
+            offline_backfill=backfill_dict,
+        )
+        quality_path = self._partial_dir / QUALITY_FILENAME
+        quality_dict = quality_report.to_dict()
+        with quality_path.open("w", encoding="utf-8") as q_fh:
+            json.dump(quality_dict, q_fh, ensure_ascii=False, indent=2)
+            q_fh.write("\n")
+            _fsync_file_safely(q_fh)
+        quality_size, quality_sha = compute_file_sha256(quality_path)
+
+        hand_side = self.resolve_hand_side()
+        avg_hand_score = (
+            round(self._handedness_score_sum / self._handedness_score_count, 6)
+            if self._handedness_score_count > 0
+            else None
+        )
+
+        descriptors: list[BundleFileDescriptor] = [
+            BundleFileDescriptor(
+                stream="emg",
+                path=PRIMARY_FILTERED_EMG_FILENAME,
+                sample_rate_hz=self._sample_rate_hz,
+                channel_layout=f"emg_ch0..{EMG_CHANNEL_COUNT - 1}",
+                signal_stage="filtered",
+                columns=list(EMG_CSV_COLUMNS),
+                rows=self._emg_rows_written,
+                size_bytes=emg_size,
+                sha256=emg_sha,
+            ),
+            BundleFileDescriptor(
+                stream="emg_raw",
+                path=SIDECAR_RAW_EMG_FILENAME,
+                sample_rate_hz=self._sample_rate_hz,
+                channel_layout=f"emg_ch0..{EMG_CHANNEL_COUNT - 1}",
+                signal_stage="raw_unfiltered",
+                columns=list(EMG_CSV_COLUMNS),
+                rows=self._emg_raw_rows_written,
+                size_bytes=emg_raw_size,
+                sha256=emg_raw_sha,
+            ),
+        ]
+
+        if self._mode == "continuous":
+            hand_path = self._partial_dir / HAND_LANDMARKS_FILENAME
+            hand_size, hand_sha = compute_file_sha256(hand_path)
+            descriptors.append(
+                BundleFileDescriptor(
+                    stream="hand_landmarks",
+                    path=HAND_LANDMARKS_FILENAME,
+                    rate_hint_fps=self._rate_hint_fps,
+                    coord_frame="mediapipe_world",
+                    units="m",
+                    landmark_layout="mediapipe21",
+                    n_landmarks=HAND_LANDMARK_COUNT,
+                    handedness=hand_side if hand_side != "unknown" else None,
+                    handedness_score=avg_hand_score,
+                    has_confidence=False,
+                    columns=list(HAND_LANDMARK_CSV_COLUMNS),
+                    rows=self._hand_rows_written,
+                    size_bytes=hand_size,
+                    sha256=hand_sha,
+                )
+            )
+        else:
+            events_path = self._partial_dir / EVENTS_FILENAME
+            events_size, events_sha = compute_file_sha256(events_path)
+            descriptors.append(
+                BundleFileDescriptor(
+                    stream="events",
+                    path=EVENTS_FILENAME,
+                    kinds=[DEFAULT_EVENT_KIND],
+                    columns=list(EVENT_CSV_COLUMNS),
+                    rows=self._event_rows_written,
+                    size_bytes=events_size,
+                    sha256=events_sha,
+                )
+            )
+
+        descriptors.append(
+            BundleFileDescriptor(
+                stream="quality",
+                path=QUALITY_FILENAME,
+                size_bytes=quality_size,
+                sha256=quality_sha,
+            )
+        )
+
+        default_notes = (
+            "DEC-011 dual-EMG bundle: emg.csv contains real-time filtered 16-ch waveform; "
+            "emg_raw.csv contains 100% unfiltered raw uV waveform. Vision/event timestamps "
+            "are bracket-interpolated onto the EMG time axis."
+        )
+        manifest = BundleManifest(
+            source=self._source,
+            producer=self._producer,
+            created_utc=self._created_utc,
+            session_id=self._session_id,
+            subject_id=self._subject_id,
+            hand_side=hand_side,
+            mode=self._mode,
+            task=self._task,
+            time_base=DEFAULT_TIME_BASE,
+            sync_offset_ms=0.0,
+            sample_rate_hz=self._sample_rate_hz,
+            rate_hint_fps=self._rate_hint_fps,
+            files=descriptors,
+            notes=self._notes if self._notes is not None else default_notes,
+        )
+        manifest_path = self._partial_dir / MANIFEST_FILENAME
+        manifest_dict = manifest.to_dict()
+        with manifest_path.open("w", encoding="utf-8") as m_fh:
+            json.dump(manifest_dict, m_fh, ensure_ascii=False, indent=2)
+            m_fh.write("\n")
+            _fsync_file_safely(m_fh)
+
+        # Package flat-root ZIP into `<zip_name>.zip.partial`
+        if self._temp_zip_path.exists():
+            self._temp_zip_path.unlink()
+
+        files_to_pack = sorted(
+            (p for p in self._partial_dir.iterdir() if p.is_file()),
+            key=lambda p: p.name,
+        )
+        with zipfile.ZipFile(
+            self._temp_zip_path,
+            mode="w",
+            compression=zipfile.ZIP_DEFLATED,
+            compresslevel=self._zip_compresslevel,
+        ) as zf:
+            for file_path in files_to_pack:
+                if file_path.suffix.lower() in FORBIDDEN_VIDEO_EXTENSIONS:
+                    raise ValueError(
+                        f"Refusing to embed raw video file {file_path.name!r} "
+                        "inside session bundle ZIP"
+                    )
+                arcname = file_path.name
+                if "/" in arcname or "\\" in arcname:
+                    raise ValueError(f"Flat ZIP contract violation: nested entry {arcname!r}")
+                zf.write(file_path, arcname=arcname)
+
+        _fsync_path_safely(self._temp_zip_path)
+        zip_size, zip_sha256 = compute_file_sha256(self._temp_zip_path)
+        os.replace(self._temp_zip_path, self._final_zip_path)
+        _fsync_path_safely(self._data_root_dir)
+
+        shutil.rmtree(self._partial_dir, ignore_errors=True)
+        partial_cleaned = not self._partial_dir.exists()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        self._finalized = True
+        self._last_summary = BundleFinalizeSummary(
+            session_id=self._session_id,
+            mode=self._mode,
+            zip_path=str(self._final_zip_path),
+            zip_size_bytes=zip_size,
+            zip_sha256=zip_sha256,
+            emg_rows=self._emg_rows_written,
+            emg_raw_rows=self._emg_raw_rows_written,
+            hand_landmark_rows=self._hand_rows_written,
+            event_rows=self._event_rows_written,
+            sample_rate_hz=self._sample_rate_hz,
+            rate_hint_fps=self._rate_hint_fps,
+            hand_side=hand_side,
+            source_kind=self._source_kind,
+            offline_backfill_applied=self._offline_backfill_applied,
+            partial_dir_cleaned=partial_cleaned,
+            finalize_elapsed_ms=elapsed_ms,
+            manifest=manifest_dict,
+            quality=quality_dict,
+        )
+        return self._last_summary
+
+    def abort(self, *, clean_partial: bool = False) -> None:
+        """Close open file handles without finalizing into a `.zip`."""
+        for fh in (self._emg_filtered_fh, self._emg_raw_fh, self._hand_fh, self._events_fh):
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+        self._emg_filtered_fh = None
+        self._emg_raw_fh = None
+        self._hand_fh = None
+        self._events_fh = None
+        self._filtered_pending_chunks.clear()
+        self._raw_pending_chunks.clear()
+        self._pending_emg_rows = 0
+        self._pending_hand_rows.clear()
+        self._pending_event_rows.clear()
+        if clean_partial and self._partial_dir.exists():
+            shutil.rmtree(self._partial_dir, ignore_errors=True)
+
+
+__all__ = [
+    "BUNDLE_FILE_FORMAT",
+    "BUNDLE_SCHEMA",
+    "BUNDLE_SCHEMA_VERSION",
+    "BundleFileDescriptor",
+    "BundleFinalizeSummary",
+    "BundleManifest",
+    "DEFAULT_PRODUCER",
+    "DEFAULT_SOURCE",
+    "DEFAULT_TIME_BASE",
+    "EMG_CHANNEL_COUNT",
+    "EMG_CSV_COLUMNS",
+    "EVENTS_FILENAME",
+    "FORBIDDEN_VIDEO_EXTENSIONS",
+    "HAND_LANDMARKS_FILENAME",
+    "MANIFEST_FILENAME",
+    "PRIMARY_FILTERED_EMG_FILENAME",
+    "QUALITY_FILENAME",
+    "QUALITY_SCHEMA",
+    "QUALITY_SCHEMA_VERSION",
+    "QualityReport",
+    "SIDECAR_RAW_EMG_FILENAME",
+    "SessionBundleWriter",
+    "VALID_COLLECTION_MODES",
+    "compute_file_sha256",
+]
