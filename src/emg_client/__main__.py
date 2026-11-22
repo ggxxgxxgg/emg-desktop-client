@@ -1,0 +1,84 @@
+"""CLI entrypoint for EMG Desktop Client."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from emg_client import __version__
+from emg_client.config.models import AppConfig
+from emg_client.logging_setup import configure_process_logging
+from emg_client.platform_adapters.registry import get_platform_bundle
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="emg-desktop-client",
+        description="Cross-platform native desktop EMG & high-framerate vision data collector",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional path to JSON configuration file",
+    )
+    parser.add_argument(
+        "--headless-smoke",
+        action="store_true",
+        help="Run headless PySide6 and 4-process spawn smoke check and exit",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    logger = configure_process_logging(process_role="P1-GUI")
+
+    config = AppConfig.load_json(args.config) if args.config else AppConfig()
+    bundle = get_platform_bundle()
+    accel = bundle.accelerator.resolve(
+        preference=config.vision.accelerator_preference,
+        requested_workers=config.vision.mediapipe_workers,
+    )
+    logger.info(
+        "Platform=%s CameraBackend=%s BleBackend=%s Delegate=%s(workers=%d)",
+        bundle.platform.value,
+        bundle.camera.backend_name(),
+        bundle.ble.backend_name(),
+        accel.selected_delegate,
+        accel.recommended_cpu_workers,
+    )
+
+    if args.headless_smoke:
+        from emg_client.gui.app import run_offscreen_smoke
+        from emg_client.processes.supervisor import ProcessSupervisor
+
+        gui_result = run_offscreen_smoke(config=config)
+        supervisor = ProcessSupervisor(config=config)
+        ready_pids = supervisor.start_all()
+        pongs = supervisor.ping_all()
+        exit_codes = supervisor.shutdown_all()
+        logger.info(
+            "Headless smoke passed: gui=%s ready=%s pongs=%d exits=%s",
+            gui_result["platform_name"],
+            {k.value: v for k, v in ready_pids.items()},
+            len(pongs),
+            {k.value: v for k, v in exit_codes.items()},
+        )
+        return 0
+
+    from PySide6.QtWidgets import QApplication
+
+    from emg_client.gui.app import EmgMainWindow
+
+    app = QApplication(sys.argv)
+    window = EmgMainWindow(config=config)
+    window.show()
+    return int(app.exec())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

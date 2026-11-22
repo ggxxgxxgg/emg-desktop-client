@@ -1,0 +1,310 @@
+"""Strongly-typed configuration models and JSON serialization/validation."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+VALID_EMG_SOURCES = {"mock", "ble"}
+VALID_ACCELERATORS = {"auto", "gpu", "cpu"}
+VALID_DISCRETE_SUB_MODES = {"fast_transition", "fixed_window"}
+VALID_THEMES = {"light", "dark"}
+
+
+class ConfigValidationError(ValueError):
+    """Raised when configuration values violate domain constraints."""
+
+
+@dataclass(slots=True)
+class EmgConfig:
+    """Configuration for P2 EMG acquisition and real-time preprocessing."""
+
+    source_kind: str = "mock"
+    sample_rate_hz: int = 2000
+    channels: int = 16
+    target_device_id: str | None = None
+    bandpass_low_hz: float = 20.0
+    bandpass_high_hz: float = 450.0
+    bandpass_order: int = 4
+    notch_freq_hz: float = 50.0
+    notch_q: float = 30.0
+    enable_bandpass: bool = True
+    enable_notch: bool = True
+    enable_rectify: bool = False
+    enable_normalize: bool = False
+
+    def validate(self) -> None:
+        if self.source_kind not in VALID_EMG_SOURCES:
+            raise ConfigValidationError(
+                f"Invalid emg.source_kind={self.source_kind!r}; expected one of {VALID_EMG_SOURCES}"
+            )
+        if not (1000 <= self.sample_rate_hz <= 2000):
+            raise ConfigValidationError(
+                f"emg.sample_rate_hz must be between 1000 and 2000 Hz, got {self.sample_rate_hz}"
+            )
+        if self.channels != 16:
+            raise ConfigValidationError(f"emg.channels must be 16, got {self.channels}")
+        nyquist = self.sample_rate_hz / 2.0
+        if not (0.1 <= self.bandpass_low_hz < self.bandpass_high_hz < nyquist):
+            raise ConfigValidationError(
+                f"Invalid bandpass range ({self.bandpass_low_hz}, {self.bandpass_high_hz}) "
+                f"for Nyquist={nyquist} Hz"
+            )
+        if not (1 <= self.bandpass_order <= 10):
+            raise ConfigValidationError(
+                f"emg.bandpass_order must be between 1 and 10, got {self.bandpass_order}"
+            )
+        if not (1.0 <= self.notch_freq_hz < nyquist):
+            raise ConfigValidationError(
+                f"emg.notch_freq_hz must be in [1.0, {nyquist}), got {self.notch_freq_hz}"
+            )
+        if self.notch_q <= 0.0:
+            raise ConfigValidationError(f"emg.notch_q must be positive, got {self.notch_q}")
+
+
+@dataclass(slots=True)
+class VisionConfig:
+    """Configuration for P3 single-camera high-FPS capture and MediaPipe pipeline."""
+
+    camera_id: str = "cam0"
+    device_index: int = 0
+    width: int = 1920
+    height: int = 1080
+    target_fps: int = 60
+    prefer_mjpeg: bool = True
+    mediapipe_workers: int = 2
+    accelerator_preference: str = "auto"
+    record_raw_video: bool = False
+    offline_full_frame_backfill: bool = True
+    enable_augmentation_hook: bool = False
+
+    def validate(self) -> None:
+        if not self.camera_id.strip():
+            raise ConfigValidationError("vision.camera_id must not be empty")
+        if self.device_index < 0:
+            raise ConfigValidationError(
+                f"vision.device_index must be >= 0, got {self.device_index}"
+            )
+        if self.width <= 0 or self.height <= 0:
+            raise ConfigValidationError(
+                f"vision resolution must be positive, got {self.width}x{self.height}"
+            )
+        if not (30 <= self.target_fps <= 120):
+            raise ConfigValidationError(
+                f"vision.target_fps must be between 30 and 120 Hz, got {self.target_fps}"
+            )
+        if self.mediapipe_workers < 1:
+            raise ConfigValidationError(
+                f"vision.mediapipe_workers must be >= 1, got {self.mediapipe_workers}"
+            )
+        if self.accelerator_preference not in VALID_ACCELERATORS:
+            raise ConfigValidationError(
+                f"Invalid vision.accelerator_preference={self.accelerator_preference!r}"
+            )
+
+
+@dataclass(slots=True)
+class GestureLabelItem:
+    """Single discrete gesture label definition with optional local image/GIF asset."""
+
+    code: int
+    name: str
+    asset_path: str | None = None
+
+    def validate(self) -> None:
+        if self.code < 0:
+            raise ConfigValidationError(f"GestureLabelItem.code must be >= 0, got {self.code}")
+        if not self.name.strip():
+            raise ConfigValidationError("GestureLabelItem.name must not be empty")
+
+
+def _default_gesture_labels() -> list[GestureLabelItem]:
+    return [
+        GestureLabelItem(code=0, name="无"),
+        GestureLabelItem(code=1, name="左"),
+        GestureLabelItem(code=2, name="右"),
+        GestureLabelItem(code=3, name="前"),
+        GestureLabelItem(code=4, name="后"),
+    ]
+
+
+@dataclass(slots=True)
+class DiscreteCollectionConfig:
+    """Configuration for discrete gesture state machine (DEC-001) and session bounds (CTX-008)."""
+
+    sub_mode: str = "fast_transition"
+    start_pause_sec: float = 1.0
+    prepare_countdown_sec: float = 3.0
+    action_window_sec: float = 3.0
+    fast_transition_delay_sec: float = 0.5
+    max_actions_per_session: int = 20
+    max_session_duration_sec: int = 300
+    enable_augmentation_hook: bool = False
+    labels: list[GestureLabelItem] = field(default_factory=_default_gesture_labels)
+
+    def validate(self) -> None:
+        if self.sub_mode not in VALID_DISCRETE_SUB_MODES:
+            raise ConfigValidationError(
+                f"Invalid discrete.sub_mode={self.sub_mode!r}; "
+                f"expected one of {VALID_DISCRETE_SUB_MODES}"
+            )
+        if self.start_pause_sec <= 0 or self.prepare_countdown_sec <= 0:
+            raise ConfigValidationError("discrete pause and countdown durations must be > 0")
+        if self.action_window_sec <= 0 or self.fast_transition_delay_sec < 0:
+            raise ConfigValidationError("discrete action_window_sec must be > 0")
+        if not (1 <= self.max_actions_per_session <= 20):
+            raise ConfigValidationError(
+                f"discrete.max_actions_per_session must be in 1..20 (CTX-008), "
+                f"got {self.max_actions_per_session}"
+            )
+        if not (1 <= self.max_session_duration_sec <= 300):
+            raise ConfigValidationError(
+                f"discrete.max_session_duration_sec must be in 1..300s (CTX-008), "
+                f"got {self.max_session_duration_sec}"
+            )
+        if not self.labels:
+            raise ConfigValidationError("discrete.labels must contain at least one gesture label")
+        for item in self.labels:
+            item.validate()
+
+
+@dataclass(slots=True)
+class GarbageCollectionConfig:
+    """Configuration for local storage quota and garbage collection rules (DEC-009)."""
+
+    clean_partial_on_startup: bool = True
+    clean_expired_logs_on_startup: bool = True
+    log_retention_days: int = 7
+    storage_quota_gib: float = 50.0
+    auto_clean_uploaded_cache: bool = False
+    auto_clean_raw_video_days: int | None = None
+
+    def validate(self) -> None:
+        if self.log_retention_days < 1:
+            raise ConfigValidationError("gc.log_retention_days must be >= 1")
+        if self.storage_quota_gib <= 0:
+            raise ConfigValidationError("gc.storage_quota_gib must be > 0")
+        if self.auto_clean_raw_video_days is not None and self.auto_clean_raw_video_days < 1:
+            raise ConfigValidationError("gc.auto_clean_raw_video_days must be >= 1 when enabled")
+
+
+@dataclass(slots=True)
+class GuiConfig:
+    """Configuration for GUI theme (DEC-004) and monitoring refresh policy (DEC-007)."""
+
+    theme: str = "light"
+    waveform_refresh_hz: int = 60
+    preview_unthrottled: bool = True
+
+    def validate(self) -> None:
+        if self.theme not in VALID_THEMES:
+            raise ConfigValidationError(
+                f"Invalid gui.theme={self.theme!r}; expected one of {VALID_THEMES}"
+            )
+        if not (30 <= self.waveform_refresh_hz <= 120):
+            raise ConfigValidationError(
+                f"gui.waveform_refresh_hz must be in 30..120, got {self.waveform_refresh_hz}"
+            )
+        if not self.preview_unthrottled:
+            raise ConfigValidationError(
+                "gui.preview_unthrottled must remain True per DEC-007 zero-lag requirement"
+            )
+
+
+@dataclass(slots=True)
+class CloudPlatformConfig:
+    """Configuration for EMG Data Management Platform integration (DEC-003)."""
+
+    base_url: str = "http://127.0.0.1:8080/api/v1"
+    source: str = "desktop"
+    chunk_size_bytes: int = 5 * 1024 * 1024
+    freeze_upload_during_collection: bool = True
+    device_label: str = "desktop-client-01"
+
+    def validate(self) -> None:
+        if not self.base_url.startswith(("http://", "https://")):
+            raise ConfigValidationError(
+                f"cloud.base_url must start with http:// or https://, got {self.base_url!r}"
+            )
+        if self.source != "desktop":
+            raise ConfigValidationError(
+                f"cloud.source must be 'desktop' per DEC-003, got {self.source!r}"
+            )
+        if self.chunk_size_bytes < 64 * 1024:
+            raise ConfigValidationError("cloud.chunk_size_bytes must be >= 64 KiB")
+        if not self.device_label.strip():
+            raise ConfigValidationError("cloud.device_label must not be empty")
+
+
+@dataclass(slots=True)
+class AppConfig:
+    """Top-level application configuration across all 4 processes."""
+
+    emg: EmgConfig = field(default_factory=EmgConfig)
+    vision: VisionConfig = field(default_factory=VisionConfig)
+    discrete: DiscreteCollectionConfig = field(default_factory=DiscreteCollectionConfig)
+    gc: GarbageCollectionConfig = field(default_factory=GarbageCollectionConfig)
+    gui: GuiConfig = field(default_factory=GuiConfig)
+    cloud: CloudPlatformConfig = field(default_factory=CloudPlatformConfig)
+    data_root_dir: str = "sessions"
+
+    def validate(self) -> None:
+        self.emg.validate()
+        self.vision.validate()
+        self.discrete.validate()
+        self.gc.validate()
+        self.gui.validate()
+        self.cloud.validate()
+        if not self.data_root_dir.strip():
+            raise ConfigValidationError("data_root_dir must not be empty")
+
+    def to_dict(self) -> dict[str, Any]:
+        self.validate()
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> AppConfig:
+        emg = EmgConfig(**raw.get("emg", {}))
+        vision = VisionConfig(**raw.get("vision", {}))
+
+        discrete_raw = dict(raw.get("discrete", {}))
+        labels_raw = discrete_raw.pop("labels", None)
+        if labels_raw is not None:
+            labels = [
+                item if isinstance(item, GestureLabelItem) else GestureLabelItem(**item)
+                for item in labels_raw
+            ]
+            discrete = DiscreteCollectionConfig(labels=labels, **discrete_raw)
+        else:
+            discrete = DiscreteCollectionConfig(**discrete_raw)
+
+        gc = GarbageCollectionConfig(**raw.get("gc", {}))
+        gui = GuiConfig(**raw.get("gui", {}))
+        cloud = CloudPlatformConfig(**raw.get("cloud", {}))
+        data_root_dir = raw.get("data_root_dir", "sessions")
+
+        cfg = cls(
+            emg=emg,
+            vision=vision,
+            discrete=discrete,
+            gc=gc,
+            gui=gui,
+            cloud=cloud,
+            data_root_dir=data_root_dir,
+        )
+        cfg.validate()
+        return cfg
+
+    def save_json(self, path: Path) -> None:
+        payload = self.to_dict()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    @classmethod
+    def load_json(cls, path: Path) -> AppConfig:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ConfigValidationError("Configuration root JSON must be an object")
+        return cls.from_dict(raw)
