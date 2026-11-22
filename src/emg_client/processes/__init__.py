@@ -7,6 +7,11 @@ from emg_client.processes.p2_emg import (
     build_emg_source_from_config,
     run_p2_emg_worker,
 )
+from emg_client.processes.p3_vision import (
+    P3VisionRuntime,
+    build_detector_backend_from_config,
+    run_p3_vision_worker,
+)
 from emg_client.processes.supervisor import (
     WORKER_ROLES,
     ManagedWorker,
@@ -15,11 +20,14 @@ from emg_client.processes.supervisor import (
 from emg_client.processes.workers import worker_entrypoint
 
 __all__ = [
-    "WORKER_ROLES",
     "ManagedWorker",
     "P2EmgRuntime",
+    "P3VisionRuntime",
     "ProcessSupervisor",
+    "WORKER_ROLES",
+    "build_detector_backend_from_config",
     "build_emg_source_from_config",
     "run_p2_emg_worker",
+    "run_p3_vision_worker",
     "worker_entrypoint",
 ]

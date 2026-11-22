@@ -1,0 +1,153 @@
+"""Vision data contracts for camera negotiation, frames, 21-point landmarks, and telemetry."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+import numpy as np
+
+from emg_client.vision.quality import TOTAL_LANDMARKS, CaptureQuality, CaptureQualityState
+
+HAND_LANDMARK_COUNT = TOTAL_LANDMARKS
+
+HAND_LANDMARK_CSV_COLUMNS: tuple[str, ...] = (
+    "timestamp",
+    *(
+        f"lm{idx}_{axis}"
+        for idx in range(HAND_LANDMARK_COUNT)
+        for axis in ("x", "y", "z")
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CameraNegotiatedProfile:
+    """Requested vs negotiated camera hardware profile (REQ-004, DEC-005)."""
+
+    camera_id: str
+    device_index: int
+    device_path: str | None
+    backend_name: str
+    requested_width: int
+    requested_height: int
+    requested_fps: float
+    requested_fourcc: str
+    actual_width: int
+    actual_height: int
+    actual_fps: float
+    actual_fourcc: str
+    is_mjpeg: bool
+    open_count: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class VisionFramePacket:
+    """Single captured RGB camera frame stamped with host monotonic clock (never UVC PTS)."""
+
+    camera_id: str
+    seq_num: int
+    t_host_mono_ns: int
+    timestamp_s: float
+    frame_rgb: np.ndarray
+    width: int
+    height: int
+    synthetic_hand_present: bool | None = None
+
+
+@dataclass(slots=True)
+class HandLandmarkFrame:
+    """Continuous/discrete MediaPipe 21-point hand landmark frame (aligned with BundleWriter.kt)."""
+
+    camera_id: str
+    seq_num: int
+    t_host_mono_ns: int
+    timestamp_s: float
+    hand_detected: bool
+    world_landmarks_m: np.ndarray | None
+    norm_landmarks_xy: np.ndarray | None
+    handedness: str | None
+    handedness_score: float | None
+    inference_latency_ms: float
+    quality: CaptureQuality = field(default_factory=CaptureQuality.no_hand)
+    augmented: bool = False
+
+    def should_write_csv_row(self) -> bool:
+        """Continuous mode skips no-hand frames (no empty rows or forward-filling)."""
+        return (
+            self.hand_detected
+            and self.world_landmarks_m is not None
+            and self.world_landmarks_m.shape == (HAND_LANDMARK_COUNT, 3)
+        )
+
+    def to_csv_row(self) -> str | None:
+        """Format 1 timestamp + 63 mediapipe_world meter coordinates matching BundleWriter.kt."""
+        if not self.should_write_csv_row() or self.world_landmarks_m is None:
+            return None
+        flat = self.world_landmarks_m.reshape(-1)
+        parts = [f"{self.timestamp_s:.6f}"]
+        parts.extend(f"{float(val):.6f}" for val in flat)
+        return ",".join(parts)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "camera_id": self.camera_id,
+            "seq_num": self.seq_num,
+            "t_host_mono_ns": self.t_host_mono_ns,
+            "timestamp_s": self.timestamp_s,
+            "hand_detected": self.hand_detected,
+            "world_landmarks_m": (
+                self.world_landmarks_m.tolist() if self.world_landmarks_m is not None else None
+            ),
+            "norm_landmarks_xy": (
+                self.norm_landmarks_xy.tolist() if self.norm_landmarks_xy is not None else None
+            ),
+            "handedness": self.handedness,
+            "handedness_score": self.handedness_score,
+            "inference_latency_ms": self.inference_latency_ms,
+            "quality": self.quality.to_dict(),
+            "augmented": self.augmented,
+        }
+
+
+@dataclass(slots=True)
+class VisionStreamDiagnostics:
+    """In-flight decoupled pipeline counters and latency telemetry for P3 vision."""
+
+    camera_id: str = "cam0"
+    source_kind: str = "synthetic"
+    captured_frames: int = 0
+    preview_published_frames: int = 0
+    inferred_frames: int = 0
+    tracked_hand_frames: int = 0
+    no_hand_frames: int = 0
+    skipped_busy_frames: int = 0
+    capture_errors: int = 0
+    inference_errors: int = 0
+    session_start_count: int = 0
+    session_stop_count: int = 0
+    device_open_count: int = 0
+    capture_fps: float = 0.0
+    inference_fps: float = 0.0
+    last_inference_latency_ms: float = 0.0
+    p50_inference_latency_ms: float = 0.0
+    p95_inference_latency_ms: float = 0.0
+    max_inference_latency_ms: float = 0.0
+    active_delegate: str = "cpu"
+    latest_quality_state: str = CaptureQualityState.NO_HAND.value
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+__all__ = [
+    "HAND_LANDMARK_COUNT",
+    "HAND_LANDMARK_CSV_COLUMNS",
+    "CameraNegotiatedProfile",
+    "HandLandmarkFrame",
+    "VisionFramePacket",
+    "VisionStreamDiagnostics",
+]

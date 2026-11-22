@@ -1,0 +1,580 @@
+"""Independent P3 vision acquisition runtime and spawn worker loop (30-120Hz + SHM + MediaPipe)."""
+
+from __future__ import annotations
+
+import os
+import queue
+import threading
+import time
+from collections import deque
+from dataclasses import asdict
+from typing import Any
+
+from emg_client.config.models import AppConfig, ConfigValidationError, VisionConfig
+from emg_client.contracts.ipc import (
+    ControlCommand,
+    ControlCommandType,
+    ProcessRole,
+    QueueAccounting,
+    StatusEvent,
+    StatusEventType,
+)
+from emg_client.logging_setup import configure_process_logging
+from emg_client.platform_adapters.registry import get_platform_bundle
+from emg_client.vision.augmentation_hook import (
+    DataAugmentationHook,
+    NoOpAugmentationHook,
+)
+from emg_client.vision.capture import (
+    CameraFrameSource,
+    build_camera_source_from_config,
+)
+from emg_client.vision.contracts import (
+    CameraNegotiatedProfile,
+    HandLandmarkFrame,
+    VisionFramePacket,
+    VisionStreamDiagnostics,
+)
+from emg_client.vision.mediapipe_runner import (
+    LandmarkDetectorBackend,
+    MediaPipeHandRunner,
+    MediaPipeTasksBackend,
+    SimulatedDetectorBackend,
+)
+from emg_client.vision.shm_preview import SharedMemoryPreviewWriter
+
+
+def build_detector_backend_from_config(
+    vision_cfg: VisionConfig,
+    *,
+    use_real_mediapipe: bool = False,
+) -> LandmarkDetectorBackend:
+    """Instantiate MediaPipeTasksBackend or SimulatedDetectorBackend from VisionConfig."""
+    if vision_cfg.source_kind == "opencv" or use_real_mediapipe:
+        return MediaPipeTasksBackend(
+            model_asset_path=vision_cfg.model_asset_path,
+            accelerator_preference=vision_cfg.accelerator_preference,
+            mediapipe_workers=vision_cfg.mediapipe_workers,
+        )
+    return SimulatedDetectorBackend(
+        accelerator_preference=vision_cfg.accelerator_preference,
+        mediapipe_workers=vision_cfg.mediapipe_workers,
+    )
+
+
+class P3VisionRuntime:
+    """Core runtime for P3 camera capture, zero-lag shared_memory preview, and decoupled MediaPipe.
+
+    Can be driven directly in-process for deterministic 120Hz stress tests or executed
+    inside the spawned `P3-VISION` worker process.
+    """
+
+    def __init__(
+        self,
+        config: AppConfig,
+        cmd_queue: Any,
+        status_queue: Any,
+        *,
+        vision_data_queue: Any | None = None,
+        vision_gui_queue: Any | None = None,
+        source: CameraFrameSource | None = None,
+        detector_backend: LandmarkDetectorBackend | None = None,
+        augmentation_hook: DataAugmentationHook | None = None,
+        shm_preview_name: str | None = None,
+        enable_shm_preview: bool = True,
+        async_inference: bool = True,
+        use_real_mediapipe: bool = False,
+        heartbeat_interval_sec: float = 0.5,
+        idle_cmd_timeout_sec: float = 0.02,
+        realtime_synthetic_pacing: bool = True,
+        pid: int | None = None,
+    ) -> None:
+        self._config = config
+        self._config.validate()
+        self._cmd_queue = cmd_queue
+        self._status_queue = status_queue
+        self._vision_data_queue = vision_data_queue
+        self._vision_gui_queue = vision_gui_queue
+        self._enable_shm_preview = bool(enable_shm_preview)
+        self._shm_preview_name = shm_preview_name or self._config.vision.shm_preview_name
+        self._async_inference = bool(async_inference)
+        self._heartbeat_interval_sec = float(heartbeat_interval_sec)
+        self._idle_cmd_timeout_sec = float(idle_cmd_timeout_sec)
+        self._pid = os.getpid() if pid is None else int(pid)
+        self._role = ProcessRole.P3_VISION
+        self._bundle = get_platform_bundle()
+
+        self._source: CameraFrameSource = (
+            source
+            if source is not None
+            else build_camera_source_from_config(
+                self._config.vision,
+                camera_adapter=self._bundle.camera,
+                realtime_synthetic_pacing=realtime_synthetic_pacing,
+            )
+        )
+        backend: LandmarkDetectorBackend = (
+            detector_backend
+            if detector_backend is not None
+            else build_detector_backend_from_config(
+                self._config.vision,
+                use_real_mediapipe=use_real_mediapipe,
+            )
+        )
+        hook: DataAugmentationHook = (
+            augmentation_hook
+            if augmentation_hook is not None
+            else NoOpAugmentationHook(enabled=self._config.vision.enable_augmentation_hook)
+        )
+
+        self._queue_lock = threading.Lock()
+        self.status_accounting = QueueAccounting(queue_name="P3-VISION->P1.status")
+        self.data_accounting = QueueAccounting(queue_name="P3-VISION->P4.vision_data")
+        self.tracked_frame_accounting = QueueAccounting(
+            queue_name="P3-VISION->P4.tracked_landmarks"
+        )
+        self.gui_accounting = QueueAccounting(queue_name="P3-VISION->P1.vision_gui")
+
+        self._runner = MediaPipeHandRunner(
+            backend=backend,
+            augmentation_hook=hook,
+            on_result=self._on_landmark_result,
+        )
+        self._shm_writer: SharedMemoryPreviewWriter | None = None
+
+        self._session_active = False
+        self._session_id: str | None = None
+        self._last_heartbeat_mono = time.monotonic()
+
+        self._captured_frames = 0
+        self._preview_published_frames = 0
+        self._capture_errors = 0
+        self._capture_timestamps_s: deque[float] = deque(maxlen=256)
+        self._capture_fps = 0.0
+        self._closed = False
+
+    @property
+    def config(self) -> AppConfig:
+        return self._config
+
+    @property
+    def source(self) -> CameraFrameSource:
+        return self._source
+
+    @property
+    def runner(self) -> MediaPipeHandRunner:
+        return self._runner
+
+    @property
+    def shm_writer(self) -> SharedMemoryPreviewWriter | None:
+        return self._shm_writer
+
+    @property
+    def shm_preview_name(self) -> str:
+        return self._shm_preview_name
+
+    @property
+    def session_active(self) -> bool:
+        return self._session_active
+
+    @property
+    def session_id(self) -> str | None:
+        return self._session_id
+
+    @property
+    def captured_frames(self) -> int:
+        return self._captured_frames
+
+    @property
+    def preview_published_frames(self) -> int:
+        return self._preview_published_frames
+
+    def _ensure_shm_writer(self, profile: CameraNegotiatedProfile) -> None:
+        if not self._enable_shm_preview:
+            return
+        w = max(1, profile.actual_width)
+        h = max(1, profile.actual_height)
+        if (
+            self._shm_writer is not None
+            and not self._shm_writer.is_closed
+            and self._shm_writer.width == w
+            and self._shm_writer.height == h
+        ):
+            return
+        if self._shm_writer is not None:
+            self._shm_writer.close(unlink=True)
+        self._shm_writer = SharedMemoryPreviewWriter(
+            name=self._shm_preview_name,
+            width=w,
+            height=h,
+            channels=3,
+            unlink_existing=True,
+        )
+
+    def _on_landmark_result(self, frame: HandLandmarkFrame) -> None:
+        with self._queue_lock:
+            if self._vision_data_queue is not None:
+                try:
+                    self._vision_data_queue.put_nowait(frame)
+                    self.data_accounting.record_put_success(1)
+                    if frame.should_write_csv_row():
+                        self.tracked_frame_accounting.record_put_success(1)
+                except queue.Full:
+                    self.data_accounting.record_put_drop(1)
+                    if frame.should_write_csv_row():
+                        self.tracked_frame_accounting.record_put_drop(1)
+            else:
+                self.data_accounting.record_put_success(1)
+                if frame.should_write_csv_row():
+                    self.tracked_frame_accounting.record_put_success(1)
+
+            if self._vision_gui_queue is not None:
+                try:
+                    self._vision_gui_queue.put_nowait(frame)
+                    self.gui_accounting.record_put_success(1)
+                except queue.Full:
+                    self.gui_accounting.record_put_drop(1)
+
+    def build_diagnostics(self) -> VisionStreamDiagnostics:
+        p50_ms, p95_ms = self._runner.latency_percentiles_ms()
+        latest_q = self._runner.latest_quality
+        return VisionStreamDiagnostics(
+            camera_id=self._source.camera_id,
+            source_kind=self._source.source_kind,
+            captured_frames=self._captured_frames,
+            preview_published_frames=self._preview_published_frames,
+            inferred_frames=self._runner.inferred_frames,
+            tracked_hand_frames=self._runner.tracked_hand_frames,
+            no_hand_frames=self._runner.no_hand_frames,
+            skipped_busy_frames=self._runner.skipped_busy_frames,
+            capture_errors=self._capture_errors,
+            inference_errors=self._runner.inference_errors,
+            session_start_count=self._source.session_start_count,
+            session_stop_count=self._source.session_stop_count,
+            device_open_count=self._source.open_count,
+            capture_fps=self._capture_fps,
+            inference_fps=self._runner.inference_fps,
+            last_inference_latency_ms=self._runner.last_inference_latency_ms,
+            p50_inference_latency_ms=p50_ms,
+            p95_inference_latency_ms=p95_ms,
+            max_inference_latency_ms=self._runner.max_inference_latency_ms,
+            active_delegate=self._runner.backend.active_delegate,
+            latest_quality_state=latest_q.state.value,
+        )
+
+    def build_telemetry_payload(self, **extra: Any) -> dict[str, Any]:
+        diag = self.build_diagnostics()
+        profile = self._source.negotiated_profile
+        with self._queue_lock:
+            data_acc = asdict(self.data_accounting)
+            tracked_acc = asdict(self.tracked_frame_accounting)
+            gui_acc = asdict(self.gui_accounting)
+
+        payload: dict[str, Any] = {
+            "platform": self._bundle.platform.value,
+            "session_active": self._session_active,
+            "session_id": self._session_id,
+            "camera_id": self._source.camera_id,
+            "source_kind": self._source.source_kind,
+            "is_open": self._source.is_open,
+            "is_streaming": self._source.is_streaming,
+            "shm_preview_name": self._shm_preview_name if self._enable_shm_preview else None,
+            "negotiated_profile": profile.to_dict() if profile is not None else None,
+            "accelerator_decision": asdict(self._runner.backend.accelerator_decision),
+            "latest_quality": self._runner.latest_quality.to_dict(),
+            "diagnostics": diag.to_dict(),
+            "data_accounting": data_acc,
+            "tracked_frame_accounting": tracked_acc,
+            "gui_accounting": gui_acc,
+        }
+        payload.update(extra)
+        return payload
+
+    def emit_status(
+        self,
+        event_type: StatusEventType,
+        *,
+        correlation_id: str | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> StatusEvent:
+        """Emit a StatusEvent to P1 while maintaining strict status_accounting conservation."""
+        self.status_accounting.record_put_success(1)
+        snapshot = QueueAccounting(
+            queue_name=self.status_accounting.queue_name,
+            produced=self.status_accounting.produced,
+            enqueued=self.status_accounting.enqueued,
+            consumed=self.status_accounting.consumed,
+            drop_overflow=self.status_accounting.drop_overflow,
+        )
+        event = StatusEvent(
+            event_type=event_type,
+            source_role=self._role,
+            pid=self._pid,
+            correlation_id=correlation_id,
+            accounting=snapshot,
+            payload=payload if payload is not None else {},
+        )
+        try:
+            self._status_queue.put_nowait(event)
+        except queue.Full:
+            self.status_accounting.enqueued -= 1
+            self.status_accounting.drop_overflow += 1
+        return event
+
+    def capture_and_dispatch_once(self) -> VisionFramePacket | None:
+        """Grab one frame, immediately publish to zero-lag SHM preview, and submit to MediaPipe."""
+        if not self._session_active or not self._source.is_streaming:
+            return None
+
+        packet = self._source.read_frame()
+        if packet is None:
+            self._capture_errors += 1
+            return None
+
+        self._captured_frames += 1
+        now_s = packet.timestamp_s
+        self._capture_timestamps_s.append(now_s)
+        while (
+            len(self._capture_timestamps_s) > 2
+            and (now_s - self._capture_timestamps_s[0]) > 2.0
+        ):
+            self._capture_timestamps_s.popleft()
+        if len(self._capture_timestamps_s) >= 2:
+            span = self._capture_timestamps_s[-1] - self._capture_timestamps_s[0]
+            if span > 1e-6:
+                self._capture_fps = (len(self._capture_timestamps_s) - 1) / span
+
+        if self._shm_writer is not None and not self._shm_writer.is_closed:
+            self._shm_writer.publish_frame(
+                packet.frame_rgb,
+                seq_num=packet.seq_num,
+                timestamp_mono_ns=packet.t_host_mono_ns,
+            )
+            self._preview_published_frames += 1
+
+        if self._async_inference:
+            self._runner.submit_frame(packet)
+        else:
+            self._runner.infer_frame(packet)
+
+        return packet
+
+    def handle_command(self, cmd: ControlCommand) -> bool:
+        """Process a single ControlCommand. Returns False when SHUTDOWN is processed."""
+        if cmd.command_type == ControlCommandType.PING:
+            self.emit_status(
+                StatusEventType.PONG,
+                correlation_id=cmd.command_id,
+                payload={
+                    "echo": cmd.payload,
+                    "camera_id": self._source.camera_id,
+                    "source_kind": self._source.source_kind,
+                    "is_open": self._source.is_open,
+                    "is_streaming": self._source.is_streaming,
+                    "shm_preview_name": (
+                        self._shm_preview_name if self._enable_shm_preview else None
+                    ),
+                },
+            )
+            return True
+
+        if cmd.command_type == ControlCommandType.START_SESSION:
+            try:
+                profile = self._source.start_session()
+                self._ensure_shm_writer(profile)
+                if self._async_inference:
+                    self._runner.start()
+                self._session_active = True
+                self._session_id = str(cmd.payload.get("session_id", "default"))
+                self.emit_status(
+                    StatusEventType.SESSION_STARTED,
+                    correlation_id=cmd.command_id,
+                    payload=self.build_telemetry_payload(),
+                )
+            except Exception as exc:
+                self._session_active = False
+                self.emit_status(
+                    StatusEventType.ERROR,
+                    correlation_id=cmd.command_id,
+                    payload={"error": f"Failed to start P3 vision session: {exc}"},
+                )
+            return True
+
+        if cmd.command_type == ControlCommandType.STOP_SESSION:
+            # Stop session streaming while keeping camera handle open (cross-session keep-alive)
+            try:
+                if self._source.is_streaming:
+                    self._source.stop_session()
+                if self._async_inference:
+                    self._runner.wait_until_idle(timeout_s=0.5)
+            except Exception as exc:
+                self.emit_status(
+                    StatusEventType.ERROR,
+                    correlation_id=cmd.command_id,
+                    payload={"error": f"Error stopping P3 vision session: {exc}"},
+                )
+            self._session_active = False
+            self.emit_status(
+                StatusEventType.SESSION_STOPPED,
+                correlation_id=cmd.command_id,
+                payload=self.build_telemetry_payload(),
+            )
+            return True
+
+        if cmd.command_type == ControlCommandType.UPDATE_CONFIG:
+            try:
+                if "config" in cmd.payload:
+                    new_cfg = AppConfig.from_dict(cmd.payload["config"])
+                    self._config = new_cfg
+                elif "vision_config" in cmd.payload:
+                    raw_vis = cmd.payload["vision_config"]
+                    vis_cfg = (
+                        raw_vis if isinstance(raw_vis, VisionConfig) else VisionConfig(**raw_vis)
+                    )
+                    vis_cfg.validate()
+                    self._config.vision = vis_cfg
+                self.emit_status(
+                    StatusEventType.CONFIG_UPDATED,
+                    correlation_id=cmd.command_id,
+                    payload=self.build_telemetry_payload(),
+                )
+            except (ConfigValidationError, ValueError, TypeError) as exc:
+                self.emit_status(
+                    StatusEventType.ERROR,
+                    correlation_id=cmd.command_id,
+                    payload={"error": str(exc)},
+                )
+            return True
+
+        if cmd.command_type == ControlCommandType.SHUTDOWN:
+            self._session_active = False
+            self.close_resources()
+            self.emit_status(
+                StatusEventType.SHUTTING_DOWN,
+                correlation_id=cmd.command_id,
+                payload=self.build_telemetry_payload(),
+            )
+            return False
+
+        return True
+
+    def process_pending_commands(self, wait_timeout_s: float = 0.0) -> bool:
+        """Drain and handle pending control commands. Returns False if SHUTDOWN received."""
+        first = True
+        while True:
+            try:
+                if first and wait_timeout_s > 0.0:
+                    cmd = self._cmd_queue.get(timeout=wait_timeout_s)
+                else:
+                    cmd = self._cmd_queue.get_nowait()
+                first = False
+            except queue.Empty:
+                break
+
+            if isinstance(cmd, ControlCommand):
+                keep_running = self.handle_command(cmd)
+                if not keep_running:
+                    return False
+        return True
+
+    def maybe_emit_heartbeat(self, now_mono: float | None = None) -> bool:
+        """Emit periodic HEARTBEAT status event if heartbeat_interval_sec has elapsed."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if (now - self._last_heartbeat_mono) >= self._heartbeat_interval_sec:
+            self.emit_status(
+                StatusEventType.HEARTBEAT,
+                payload=self.build_telemetry_payload(),
+            )
+            self._last_heartbeat_mono = now
+            return True
+        return False
+
+    def close_resources(self) -> None:
+        """Idempotently stop inference runner, release camera handle, and unlink shared_memory."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._source.is_streaming:
+                self._source.stop_session()
+        except Exception:
+            pass
+        try:
+            self._runner.close()
+        except Exception:
+            pass
+        try:
+            self._source.close()
+        except Exception:
+            pass
+        if self._shm_writer is not None:
+            try:
+                self._shm_writer.close(unlink=True)
+            except Exception:
+                pass
+            self._shm_writer = None
+
+    def run_forever(self) -> None:
+        """Execute the main P3 vision worker event loop until SHUTDOWN command."""
+        logger = configure_process_logging(process_role=self._role.value)
+        try:
+            with self._bundle.timer:
+                logger.info(
+                    "P3 Vision worker started on platform=%s source_kind=%s camera_id=%s",
+                    self._bundle.platform.value,
+                    self._source.source_kind,
+                    self._source.camera_id,
+                )
+                self.emit_status(
+                    StatusEventType.READY,
+                    payload=self.build_telemetry_payload(),
+                )
+                self._last_heartbeat_mono = time.monotonic()
+
+                while True:
+                    self.maybe_emit_heartbeat()
+
+                    if self._session_active and self._source.is_streaming:
+                        if not self.process_pending_commands(wait_timeout_s=0.0):
+                            logger.info(
+                                "P3 Vision worker shutting down cleanly from active session"
+                            )
+                            break
+                        if self._session_active and self._source.is_streaming:
+                            self.capture_and_dispatch_once()
+                    else:
+                        if not self.process_pending_commands(
+                            wait_timeout_s=self._idle_cmd_timeout_sec
+                        ):
+                            logger.info("P3 Vision worker shutting down cleanly from idle state")
+                            break
+        finally:
+            self.close_resources()
+
+
+def run_p3_vision_worker(
+    cmd_queue: Any,
+    status_queue: Any,
+    config_dict: dict[str, Any],
+    heartbeat_interval_sec: float = 0.5,
+    vision_data_queue: Any | None = None,
+    vision_gui_queue: Any | None = None,
+) -> None:
+    """Top-level picklable entrypoint for the spawned P3-VISION worker process."""
+    config = AppConfig.from_dict(config_dict)
+    runtime = P3VisionRuntime(
+        config=config,
+        cmd_queue=cmd_queue,
+        status_queue=status_queue,
+        vision_data_queue=vision_data_queue,
+        vision_gui_queue=vision_gui_queue,
+        heartbeat_interval_sec=heartbeat_interval_sec,
+    )
+    runtime.run_forever()
+
+
+__all__ = [
+    "P3VisionRuntime",
+    "build_detector_backend_from_config",
+    "run_p3_vision_worker",
+]

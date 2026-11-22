@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 VALID_EMG_SOURCES = {"mock", "ble"}
+VALID_VISION_SOURCES = {"synthetic", "opencv"}
 VALID_ACCELERATORS = {"auto", "gpu", "cpu"}
 VALID_DISCRETE_SUB_MODES = {"fast_transition", "fixed_window"}
 VALID_THEMES = {"light", "dark"}
@@ -68,19 +69,28 @@ class EmgConfig:
 class VisionConfig:
     """Configuration for P3 single-camera high-FPS capture and MediaPipe pipeline."""
 
+    source_kind: str = "synthetic"
     camera_id: str = "cam0"
     device_index: int = 0
+    device_path: str | None = None
     width: int = 1920
     height: int = 1080
     target_fps: int = 60
     prefer_mjpeg: bool = True
     mediapipe_workers: int = 2
     accelerator_preference: str = "auto"
+    model_asset_path: str | None = None
+    shm_preview_name: str = "emg_vision_preview_v1"
     record_raw_video: bool = False
     offline_full_frame_backfill: bool = True
     enable_augmentation_hook: bool = False
 
     def validate(self) -> None:
+        if self.source_kind not in VALID_VISION_SOURCES:
+            raise ConfigValidationError(
+                f"Invalid vision.source_kind={self.source_kind!r}; "
+                f"expected one of {VALID_VISION_SOURCES}"
+            )
         if not self.camera_id.strip():
             raise ConfigValidationError("vision.camera_id must not be empty")
         if self.device_index < 0:
@@ -103,6 +113,8 @@ class VisionConfig:
             raise ConfigValidationError(
                 f"Invalid vision.accelerator_preference={self.accelerator_preference!r}"
             )
+        if not self.shm_preview_name.strip():
+            raise ConfigValidationError("vision.shm_preview_name must not be empty")
 
 
 @dataclass(slots=True)

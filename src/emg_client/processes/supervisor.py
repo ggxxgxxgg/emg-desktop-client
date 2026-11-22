@@ -21,6 +21,7 @@ from emg_client.contracts.ipc import (
 )
 from emg_client.emg.contracts import EmgBatch
 from emg_client.processes.workers import worker_entrypoint
+from emg_client.vision.contracts import HandLandmarkFrame
 
 WORKER_ROLES: tuple[ProcessRole, ...] = (
     ProcessRole.P2_EMG,
@@ -46,6 +47,7 @@ class ProcessSupervisor:
         config: AppConfig | None = None,
         status_queue_maxsize: int = 2048,
         emg_data_queue_maxsize: int = 8192,
+        vision_data_queue_maxsize: int = 2048,
         heartbeat_interval_sec: float = 0.5,
     ) -> None:
         self.config = config or AppConfig()
@@ -53,13 +55,19 @@ class ProcessSupervisor:
         self._ctx = mp.get_context("spawn")
         self._status_queue: Any = self._ctx.Queue(maxsize=status_queue_maxsize)
         self._emg_data_queue: Any = self._ctx.Queue(maxsize=emg_data_queue_maxsize)
+        self._vision_data_queue: Any = self._ctx.Queue(maxsize=vision_data_queue_maxsize)
         self._workers: dict[ProcessRole, ManagedWorker] = {}
         self._heartbeat_interval_sec = heartbeat_interval_sec
         self.status_accounting = QueueAccounting(queue_name="P1.status_consumer")
         self.emg_data_accounting = QueueAccounting(queue_name="P2-EMG->P4.emg_data")
         self.emg_sample_accounting = QueueAccounting(queue_name="P2-EMG->P4.emg_samples")
+        self.vision_data_accounting = QueueAccounting(queue_name="P3-VISION->P4.vision_data")
+        self.vision_tracked_accounting = QueueAccounting(
+            queue_name="P3-VISION->P4.tracked_landmarks"
+        )
         self.received_events: list[StatusEvent] = []
         self.received_emg_batches: list[EmgBatch] = []
+        self.received_vision_frames: list[HandLandmarkFrame] = []
 
     @property
     def workers(self) -> dict[ProcessRole, ManagedWorker]:
@@ -68,6 +76,10 @@ class ProcessSupervisor:
     @property
     def emg_data_queue(self) -> Any:
         return self._emg_data_queue
+
+    @property
+    def vision_data_queue(self) -> Any:
+        return self._vision_data_queue
 
     def drain_status_events(self, max_items: int = 500) -> list[StatusEvent]:
         """Drain pending status events from worker processes to prevent feeder-thread deadlock."""
@@ -104,6 +116,28 @@ class ProcessSupervisor:
                 drained.append(batch)
         return drained
 
+    def drain_vision_frames(
+        self,
+        max_items: int = 1000,
+        *,
+        retain: bool = False,
+    ) -> list[HandLandmarkFrame]:
+        """Drain pending HandLandmarkFrame items produced by P3-VISION from vision_data_queue."""
+        drained: list[HandLandmarkFrame] = []
+        for _ in range(max_items):
+            try:
+                frame = self._vision_data_queue.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(frame, HandLandmarkFrame):
+                self.vision_data_accounting.record_get(1)
+                if frame.should_write_csv_row():
+                    self.vision_tracked_accounting.record_get(1)
+                if retain:
+                    self.received_vision_frames.append(frame)
+                drained.append(frame)
+        return drained
+
     def start_all(
         self,
         roles: tuple[ProcessRole, ...] = WORKER_ROLES,
@@ -124,6 +158,9 @@ class ProcessSupervisor:
                     cfg_dict,
                     self._heartbeat_interval_sec,
                     self._emg_data_queue if role == ProcessRole.P2_EMG else None,
+                    None,
+                    self._vision_data_queue if role == ProcessRole.P3_VISION else None,
+                    None,
                 ),
                 name=role.value,
                 daemon=False,
@@ -206,6 +243,7 @@ class ProcessSupervisor:
         while time.monotonic() < deadline:
             self.drain_status_events()
             self.drain_emg_batches(max_items=5000)
+            self.drain_vision_frames(max_items=5000)
             if all(not w.process.is_alive() for w in self._workers.values()):
                 break
             time.sleep(0.01)
@@ -220,6 +258,7 @@ class ProcessSupervisor:
                 worker.process.join(timeout=0.5)
             self.drain_status_events()
             self.drain_emg_batches(max_items=5000)
+            self.drain_vision_frames(max_items=5000)
             exit_codes[role] = (
                 worker.process.exitcode if worker.process.exitcode is not None else -1
             )
@@ -230,4 +269,6 @@ class ProcessSupervisor:
         self._status_queue.cancel_join_thread()
         self._emg_data_queue.close()
         self._emg_data_queue.cancel_join_thread()
+        self._vision_data_queue.close()
+        self._vision_data_queue.cancel_join_thread()
         return exit_codes
