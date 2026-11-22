@@ -11,7 +11,12 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from emg_client.config.models import AppConfig, ConfigValidationError, VisionConfig
+from emg_client.config.models import (
+    AppConfig,
+    ConfigValidationError,
+    DiscreteCollectionConfig,
+    VisionConfig,
+)
 from emg_client.contracts.ipc import (
     ControlCommand,
     ControlCommandType,
@@ -36,6 +41,11 @@ from emg_client.vision.contracts import (
     VisionFramePacket,
     VisionStreamDiagnostics,
 )
+from emg_client.vision.discrete_gesture import DiscreteGestureEvent, DiscreteTrialPlan
+from emg_client.vision.gesture_state_machine import (
+    DiscreteGestureStateMachine,
+    DiscreteUiSnapshot,
+)
 from emg_client.vision.mediapipe_runner import (
     LandmarkDetectorBackend,
     MediaPipeHandRunner,
@@ -47,6 +57,7 @@ from emg_client.vision.offline_backfill import (
     OfflineLandmarkBackfiller,
 )
 from emg_client.vision.shm_preview import SharedMemoryPreviewWriter
+from emg_client.vision.time_alignment import EmgTimeAnchorBuffer
 from emg_client.vision.video_recorder import (
     StreamingVideoRecorder,
     VideoRecordingSummary,
@@ -86,10 +97,13 @@ class P3VisionRuntime:
         *,
         vision_data_queue: Any | None = None,
         vision_gui_queue: Any | None = None,
+        discrete_event_queue: Any | None = None,
         source: CameraFrameSource | None = None,
         detector_backend: LandmarkDetectorBackend | None = None,
         offline_backfill_backend: LandmarkDetectorBackend | None = None,
         augmentation_hook: DataAugmentationHook | None = None,
+        discrete_state_machine: DiscreteGestureStateMachine | None = None,
+        time_aligner: EmgTimeAnchorBuffer | None = None,
         shm_preview_name: str | None = None,
         enable_shm_preview: bool = True,
         async_inference: bool = True,
@@ -108,6 +122,7 @@ class P3VisionRuntime:
         self._status_queue = status_queue
         self._vision_data_queue = vision_data_queue
         self._vision_gui_queue = vision_gui_queue
+        self._discrete_event_queue = discrete_event_queue
         self._enable_shm_preview = bool(enable_shm_preview)
         self._shm_preview_name = shm_preview_name or self._config.vision.shm_preview_name
         self._async_inference = bool(async_inference)
@@ -143,7 +158,12 @@ class P3VisionRuntime:
         hook: DataAugmentationHook = (
             augmentation_hook
             if augmentation_hook is not None
-            else NoOpAugmentationHook(enabled=self._config.vision.enable_augmentation_hook)
+            else NoOpAugmentationHook(
+                enabled=bool(
+                    self._config.vision.enable_augmentation_hook
+                    or self._config.discrete.enable_augmentation_hook
+                )
+            )
         )
 
         self._queue_lock = threading.Lock()
@@ -153,6 +173,23 @@ class P3VisionRuntime:
             queue_name="P3-VISION->P4.tracked_landmarks"
         )
         self.gui_accounting = QueueAccounting(queue_name="P3-VISION->P1.vision_gui")
+        self.discrete_event_accounting = QueueAccounting(
+            queue_name="P3-VISION->P4.discrete_events"
+        )
+
+        self._time_aligner: EmgTimeAnchorBuffer = (
+            time_aligner if time_aligner is not None else EmgTimeAnchorBuffer()
+        )
+        self._discrete_state_machine: DiscreteGestureStateMachine = (
+            discrete_state_machine
+            if discrete_state_machine is not None
+            else DiscreteGestureStateMachine(
+                config=self._config.discrete,
+                time_aligner=self._time_aligner,
+                augmentation_hook=hook,
+            )
+        )
+        self._collection_mode: str = "continuous"
 
         self._runner = MediaPipeHandRunner(
             backend=backend,
@@ -227,6 +264,41 @@ class P3VisionRuntime:
     @property
     def preview_published_frames(self) -> int:
         return self._preview_published_frames
+
+    @property
+    def collection_mode(self) -> str:
+        return self._collection_mode
+
+    @property
+    def time_aligner(self) -> EmgTimeAnchorBuffer:
+        return self._time_aligner
+
+    @property
+    def discrete_state_machine(self) -> DiscreteGestureStateMachine:
+        return self._discrete_state_machine
+
+    @property
+    def discrete_events(self) -> list[DiscreteGestureEvent]:
+        return self._discrete_state_machine.events
+
+    def record_emg_time_anchor(
+        self,
+        t_host_mono_ns: int,
+        emg_timestamp_s: float,
+    ) -> None:
+        """Record a `(t_host_mono_ns, emg_timestamp_s)` time anchor for discrete event alignment."""
+        self._time_aligner.record_anchor(t_host_mono_ns, emg_timestamp_s)
+
+    def start_discrete_collection(
+        self,
+        now_host_mono_ns: int | None = None,
+        *,
+        trial_plan: DiscreteTrialPlan | None = None,
+    ) -> DiscreteUiSnapshot:
+        """Switch P3 runtime to discrete mode and start the discrete gesture state machine."""
+        self._collection_mode = "discrete"
+        now_ns = time.monotonic_ns() if now_host_mono_ns is None else int(now_host_mono_ns)
+        return self._discrete_state_machine.start(now_ns, trial_plan=trial_plan)
 
     def _ensure_shm_writer(self, profile: CameraNegotiatedProfile) -> None:
         if not self._enable_shm_preview:
@@ -345,6 +417,20 @@ class P3VisionRuntime:
                 except queue.Full:
                     self.gui_accounting.record_put_drop(1)
 
+            if self._collection_mode == "discrete" and self._discrete_state_machine.is_active:
+                _snap, _sample, emitted_event = (
+                    self._discrete_state_machine.process_landmark_frame(frame)
+                )
+                if emitted_event is not None:
+                    if self._discrete_event_queue is not None:
+                        try:
+                            self._discrete_event_queue.put_nowait(emitted_event)
+                            self.discrete_event_accounting.record_put_success(1)
+                        except queue.Full:
+                            self.discrete_event_accounting.record_put_drop(1)
+                    else:
+                        self.discrete_event_accounting.record_put_success(1)
+
     def build_diagnostics(self) -> VisionStreamDiagnostics:
         p50_ms, p95_ms = self._runner.latency_percentiles_ms()
         latest_q = self._runner.latest_quality
@@ -409,11 +495,13 @@ class P3VisionRuntime:
             data_acc = asdict(self.data_accounting)
             tracked_acc = asdict(self.tracked_frame_accounting)
             gui_acc = asdict(self.gui_accounting)
+            disc_acc = asdict(self.discrete_event_accounting)
 
         payload: dict[str, Any] = {
             "platform": self._bundle.platform.value,
             "session_active": self._session_active,
             "session_id": self._session_id,
+            "collection_mode": self._collection_mode,
             "camera_id": self._source.camera_id,
             "source_kind": self._source.source_kind,
             "is_open": self._source.is_open,
@@ -426,6 +514,8 @@ class P3VisionRuntime:
             "data_accounting": data_acc,
             "tracked_frame_accounting": tracked_acc,
             "gui_accounting": gui_acc,
+            "discrete_event_accounting": disc_acc,
+            "discrete_snapshot": self._discrete_state_machine.snapshot().to_dict(),
             "video_recording_enabled": bool(self._config.vision.record_raw_video),
             "offline_backfill_enabled": bool(
                 self._config.vision.offline_full_frame_backfill
@@ -536,6 +626,20 @@ class P3VisionRuntime:
                 profile = self._source.start_session()
                 self._ensure_shm_writer(profile)
                 self._session_id = str(cmd.payload.get("session_id", "default"))
+                req_mode = str(
+                    cmd.payload.get("mode", cmd.payload.get("collection_mode", "continuous"))
+                ).lower()
+                self._collection_mode = "discrete" if req_mode == "discrete" else "continuous"
+                if "emg_anchors" in cmd.payload:
+                    for t_ns, emg_s in cmd.payload["emg_anchors"]:
+                        self._time_aligner.record_anchor(int(t_ns), float(emg_s))
+                if self._collection_mode == "discrete" and bool(
+                    cmd.payload.get("auto_start_discrete", True)
+                ):
+                    start_ns = int(
+                        cmd.payload.get("start_host_mono_ns", time.monotonic_ns())
+                    )
+                    self._discrete_state_machine.start(start_ns)
                 self._last_recording_summary = None
                 self._last_backfill_summary = None
                 self._last_backfilled_frames = []
@@ -574,6 +678,8 @@ class P3VisionRuntime:
                     self._source.stop_session()
                 if self._async_inference:
                     self._runner.wait_until_idle(timeout_s=0.5)
+                if self._discrete_state_machine.is_active:
+                    self._discrete_state_machine.reset_to_idle(time.monotonic_ns())
                 if self._video_recorder is not None:
                     rec_summary = self._video_recorder.stop_and_finalize()
                     self._last_recording_summary = rec_summary
@@ -621,12 +727,28 @@ class P3VisionRuntime:
                     )
                     vis_cfg.validate()
                     self._config.vision = vis_cfg
+                elif "discrete_config" in cmd.payload:
+                    raw_disc = cmd.payload["discrete_config"]
+                    disc_cfg = (
+                        raw_disc
+                        if isinstance(raw_disc, DiscreteCollectionConfig)
+                        else DiscreteCollectionConfig(**raw_disc)
+                    )
+                    disc_cfg.validate()
+                    self._config.discrete = disc_cfg
+                    self._discrete_state_machine.set_sub_mode(disc_cfg.sub_mode)
+                if "emg_anchor" in cmd.payload:
+                    anchor = cmd.payload["emg_anchor"]
+                    self._time_aligner.record_anchor(
+                        int(anchor["t_host_mono_ns"]),
+                        float(anchor["emg_timestamp_s"]),
+                    )
                 self.emit_status(
                     StatusEventType.CONFIG_UPDATED,
                     correlation_id=cmd.command_id,
                     payload=self.build_telemetry_payload(),
                 )
-            except (ConfigValidationError, ValueError, TypeError) as exc:
+            except (ConfigValidationError, ValueError, TypeError, KeyError) as exc:
                 self.emit_status(
                     StatusEventType.ERROR,
                     correlation_id=cmd.command_id,
