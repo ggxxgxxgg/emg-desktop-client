@@ -138,6 +138,12 @@ class VisionStreamDiagnostics:
     max_inference_latency_ms: float = 0.0
     active_delegate: str = "cpu"
     latest_quality_state: str = CaptureQualityState.NO_HAND.value
+    video_submitted_frames: int = 0
+    video_written_frames: int = 0
+    video_dropped_frames: int = 0
+    video_write_errors: int = 0
+    offline_backfilled_frames: int = 0
+    offline_backfilled_tracked_frames: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -8,6 +8,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 from emg_client.config.models import AppConfig, ConfigValidationError, VisionConfig
@@ -41,7 +42,15 @@ from emg_client.vision.mediapipe_runner import (
     MediaPipeTasksBackend,
     SimulatedDetectorBackend,
 )
+from emg_client.vision.offline_backfill import (
+    OfflineBackfillSummary,
+    OfflineLandmarkBackfiller,
+)
 from emg_client.vision.shm_preview import SharedMemoryPreviewWriter
+from emg_client.vision.video_recorder import (
+    StreamingVideoRecorder,
+    VideoRecordingSummary,
+)
 
 
 def build_detector_backend_from_config(
@@ -79,6 +88,7 @@ class P3VisionRuntime:
         vision_gui_queue: Any | None = None,
         source: CameraFrameSource | None = None,
         detector_backend: LandmarkDetectorBackend | None = None,
+        offline_backfill_backend: LandmarkDetectorBackend | None = None,
         augmentation_hook: DataAugmentationHook | None = None,
         shm_preview_name: str | None = None,
         enable_shm_preview: bool = True,
@@ -87,6 +97,9 @@ class P3VisionRuntime:
         heartbeat_interval_sec: float = 0.5,
         idle_cmd_timeout_sec: float = 0.02,
         realtime_synthetic_pacing: bool = True,
+        recorder_queue_capacity: int = 64,
+        recorder_block_timeout_s: float = 0.5,
+        collect_backfill_frames_in_memory: bool = True,
         pid: int | None = None,
     ) -> None:
         self._config = config
@@ -100,6 +113,9 @@ class P3VisionRuntime:
         self._async_inference = bool(async_inference)
         self._heartbeat_interval_sec = float(heartbeat_interval_sec)
         self._idle_cmd_timeout_sec = float(idle_cmd_timeout_sec)
+        self._recorder_queue_capacity = int(recorder_queue_capacity)
+        self._recorder_block_timeout_s = float(recorder_block_timeout_s)
+        self._collect_backfill_frames_in_memory = bool(collect_backfill_frames_in_memory)
         self._pid = os.getpid() if pid is None else int(pid)
         self._role = ProcessRole.P3_VISION
         self._bundle = get_platform_bundle()
@@ -121,6 +137,9 @@ class P3VisionRuntime:
                 use_real_mediapipe=use_real_mediapipe,
             )
         )
+        self._offline_backfill_backend: LandmarkDetectorBackend | None = (
+            offline_backfill_backend
+        )
         hook: DataAugmentationHook = (
             augmentation_hook
             if augmentation_hook is not None
@@ -141,6 +160,10 @@ class P3VisionRuntime:
             on_result=self._on_landmark_result,
         )
         self._shm_writer: SharedMemoryPreviewWriter | None = None
+        self._video_recorder: StreamingVideoRecorder | None = None
+        self._last_recording_summary: VideoRecordingSummary | None = None
+        self._last_backfill_summary: OfflineBackfillSummary | None = None
+        self._last_backfilled_frames: list[HandLandmarkFrame] = []
 
         self._session_active = False
         self._session_id: str | None = None
@@ -172,6 +195,22 @@ class P3VisionRuntime:
     @property
     def shm_preview_name(self) -> str:
         return self._shm_preview_name
+
+    @property
+    def video_recorder(self) -> StreamingVideoRecorder | None:
+        return self._video_recorder
+
+    @property
+    def last_recording_summary(self) -> VideoRecordingSummary | None:
+        return self._last_recording_summary
+
+    @property
+    def last_backfill_summary(self) -> OfflineBackfillSummary | None:
+        return self._last_backfill_summary
+
+    @property
+    def last_backfilled_frames(self) -> list[HandLandmarkFrame]:
+        return self._last_backfilled_frames
 
     @property
     def session_active(self) -> bool:
@@ -211,6 +250,77 @@ class P3VisionRuntime:
             unlink_existing=True,
         )
 
+    def _start_video_recorder_if_enabled(
+        self,
+        profile: CameraNegotiatedProfile,
+        *,
+        session_id: str,
+        cmd_payload: dict[str, Any],
+    ) -> None:
+        if self._video_recorder is not None:
+            self._last_recording_summary = self._video_recorder.stop_and_finalize()
+            self._video_recorder = None
+
+        record_raw_video = bool(
+            cmd_payload.get("record_raw_video", self._config.vision.record_raw_video)
+        )
+        if not record_raw_video:
+            return
+
+        data_root_dir = Path(str(cmd_payload.get("data_root_dir", self._config.data_root_dir)))
+        target_fps = float(profile.actual_fps or self._config.vision.target_fps)
+        self._video_recorder = StreamingVideoRecorder(
+            data_root_dir=data_root_dir,
+            session_id=session_id,
+            camera_id=self._source.camera_id,
+            width=max(1, profile.actual_width),
+            height=max(1, profile.actual_height),
+            target_fps=max(1.0, target_fps),
+            queue_capacity=self._recorder_queue_capacity,
+            block_timeout_s=self._recorder_block_timeout_s,
+        )
+        self._video_recorder.start()
+
+    def run_offline_backfill(
+        self,
+        *,
+        recording_summary: VideoRecordingSummary | None = None,
+        output_csv_path: str | Path | None = None,
+        collect_frames: bool | None = None,
+    ) -> tuple[OfflineBackfillSummary, list[HandLandmarkFrame]]:
+        """Run full-frame offline MediaPipe backfill on the recorded video of the session."""
+        rec_summary = (
+            recording_summary
+            if recording_summary is not None
+            else self._last_recording_summary
+        )
+        if rec_summary is None:
+            raise RuntimeError("No finalized VideoRecordingSummary available for offline backfill")
+
+        backend = (
+            self._offline_backfill_backend
+            if self._offline_backfill_backend is not None
+            else self._runner.backend
+        )
+        backfiller = OfflineLandmarkBackfiller(
+            detector_backend=backend,
+            augmentation_hook=self._runner.augmentation_hook,
+            reset_backend_before_run=True,
+        )
+        should_collect = (
+            self._collect_backfill_frames_in_memory
+            if collect_frames is None
+            else bool(collect_frames)
+        )
+        summary, frames = backfiller.backfill_from_recording_summary(
+            rec_summary,
+            output_csv_path=output_csv_path,
+            collect_frames=should_collect,
+        )
+        self._last_backfill_summary = summary
+        self._last_backfilled_frames = frames
+        return summary, frames
+
     def _on_landmark_result(self, frame: HandLandmarkFrame) -> None:
         with self._queue_lock:
             if self._vision_data_queue is not None:
@@ -238,6 +348,12 @@ class P3VisionRuntime:
     def build_diagnostics(self) -> VisionStreamDiagnostics:
         p50_ms, p95_ms = self._runner.latency_percentiles_ms()
         latest_q = self._runner.latest_quality
+        rec_summary = (
+            self._video_recorder.snapshot_summary()
+            if self._video_recorder is not None
+            else self._last_recording_summary
+        )
+        bf_summary = self._last_backfill_summary
         return VisionStreamDiagnostics(
             camera_id=self._source.camera_id,
             source_kind=self._source.source_kind,
@@ -260,11 +376,35 @@ class P3VisionRuntime:
             max_inference_latency_ms=self._runner.max_inference_latency_ms,
             active_delegate=self._runner.backend.active_delegate,
             latest_quality_state=latest_q.state.value,
+            video_submitted_frames=(
+                rec_summary.submitted_frames if rec_summary is not None else 0
+            ),
+            video_written_frames=(
+                rec_summary.written_frames if rec_summary is not None else 0
+            ),
+            video_dropped_frames=(
+                rec_summary.dropped_frames if rec_summary is not None else 0
+            ),
+            video_write_errors=(
+                rec_summary.write_errors if rec_summary is not None else 0
+            ),
+            offline_backfilled_frames=(
+                bf_summary.inferred_frames if bf_summary is not None else 0
+            ),
+            offline_backfilled_tracked_frames=(
+                bf_summary.tracked_hand_frames if bf_summary is not None else 0
+            ),
         )
 
     def build_telemetry_payload(self, **extra: Any) -> dict[str, Any]:
         diag = self.build_diagnostics()
         profile = self._source.negotiated_profile
+        rec_summary = (
+            self._video_recorder.snapshot_summary()
+            if self._video_recorder is not None
+            else self._last_recording_summary
+        )
+        bf_summary = self._last_backfill_summary
         with self._queue_lock:
             data_acc = asdict(self.data_accounting)
             tracked_acc = asdict(self.tracked_frame_accounting)
@@ -286,6 +426,16 @@ class P3VisionRuntime:
             "data_accounting": data_acc,
             "tracked_frame_accounting": tracked_acc,
             "gui_accounting": gui_acc,
+            "video_recording_enabled": bool(self._config.vision.record_raw_video),
+            "offline_backfill_enabled": bool(
+                self._config.vision.offline_full_frame_backfill
+            ),
+            "video_recording": (
+                rec_summary.to_dict() if rec_summary is not None else None
+            ),
+            "offline_backfill": (
+                bf_summary.to_dict() if bf_summary is not None else None
+            ),
         }
         payload.update(extra)
         return payload
@@ -322,7 +472,7 @@ class P3VisionRuntime:
         return event
 
     def capture_and_dispatch_once(self) -> VisionFramePacket | None:
-        """Grab one frame, immediately publish to zero-lag SHM preview, and submit to MediaPipe."""
+        """Grab one frame, publish to SHM preview, stream to recorder, and submit to MediaPipe."""
         if not self._session_active or not self._source.is_streaming:
             return None
 
@@ -351,6 +501,9 @@ class P3VisionRuntime:
                 timestamp_mono_ns=packet.t_host_mono_ns,
             )
             self._preview_published_frames += 1
+
+        if self._video_recorder is not None and self._video_recorder.is_recording:
+            self._video_recorder.submit_frame(packet)
 
         if self._async_inference:
             self._runner.submit_frame(packet)
@@ -382,10 +535,18 @@ class P3VisionRuntime:
             try:
                 profile = self._source.start_session()
                 self._ensure_shm_writer(profile)
+                self._session_id = str(cmd.payload.get("session_id", "default"))
+                self._last_recording_summary = None
+                self._last_backfill_summary = None
+                self._last_backfilled_frames = []
+                self._start_video_recorder_if_enabled(
+                    profile,
+                    session_id=self._session_id,
+                    cmd_payload=cmd.payload,
+                )
                 if self._async_inference:
                     self._runner.start()
                 self._session_active = True
-                self._session_id = str(cmd.payload.get("session_id", "default"))
                 self.emit_status(
                     StatusEventType.SESSION_STARTED,
                     correlation_id=cmd.command_id,
@@ -393,6 +554,12 @@ class P3VisionRuntime:
                 )
             except Exception as exc:
                 self._session_active = False
+                if self._video_recorder is not None:
+                    try:
+                        self._video_recorder.close()
+                    except Exception:
+                        pass
+                    self._video_recorder = None
                 self.emit_status(
                     StatusEventType.ERROR,
                     correlation_id=cmd.command_id,
@@ -407,6 +574,27 @@ class P3VisionRuntime:
                     self._source.stop_session()
                 if self._async_inference:
                     self._runner.wait_until_idle(timeout_s=0.5)
+                if self._video_recorder is not None:
+                    rec_summary = self._video_recorder.stop_and_finalize()
+                    self._last_recording_summary = rec_summary
+                    self._video_recorder = None
+                    run_backfill = bool(
+                        cmd.payload.get(
+                            "offline_full_frame_backfill",
+                            self._config.vision.offline_full_frame_backfill,
+                        )
+                    )
+                    if (
+                        run_backfill
+                        and rec_summary.written_frames > 0
+                        and rec_summary.video_path
+                        and rec_summary.frames_csv_path
+                    ):
+                        custom_csv = cmd.payload.get("backfill_output_csv_path")
+                        self.run_offline_backfill(
+                            recording_summary=rec_summary,
+                            output_csv_path=custom_csv,
+                        )
             except Exception as exc:
                 self.emit_status(
                     StatusEventType.ERROR,
@@ -490,10 +678,16 @@ class P3VisionRuntime:
         return False
 
     def close_resources(self) -> None:
-        """Idempotently stop inference runner, release camera handle, and unlink shared_memory."""
+        """Idempotently stop recorder, inference runner, camera handle, and shared_memory."""
         if self._closed:
             return
         self._closed = True
+        if self._video_recorder is not None:
+            try:
+                self._last_recording_summary = self._video_recorder.stop_and_finalize()
+            except Exception:
+                pass
+            self._video_recorder = None
         try:
             if self._source.is_streaming:
                 self._source.stop_session()
@@ -503,6 +697,14 @@ class P3VisionRuntime:
             self._runner.close()
         except Exception:
             pass
+        if (
+            self._offline_backfill_backend is not None
+            and self._offline_backfill_backend is not self._runner.backend
+        ):
+            try:
+                self._offline_backfill_backend.close()
+            except Exception:
+                pass
         try:
             self._source.close()
         except Exception:

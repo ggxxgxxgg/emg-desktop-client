@@ -1,4 +1,4 @@
-"""Vision domain package (30-120Hz camera capture, zero-lag SHM preview, MediaPipe tasks)."""
+"""Vision domain package (30-120Hz capture, zero-lag SHM preview, MediaPipe, video & backfill)."""
 
 from __future__ import annotations
 
@@ -34,6 +34,11 @@ from emg_client.vision.mediapipe_runner import (
     load_hand_landmarker_model_bytes,
     resolve_hand_landmarker_model_path,
 )
+from emg_client.vision.offline_backfill import (
+    OfflineBackfillSummary,
+    OfflineLandmarkBackfiller,
+    iter_recorded_video_frames,
+)
 from emg_client.vision.quality import (
     EDGE_MARGIN,
     FINGER_GROUPS,
@@ -49,6 +54,17 @@ from emg_client.vision.shm_preview import (
     SharedMemoryPreviewReader,
     SharedMemoryPreviewWriter,
 )
+from emg_client.vision.video_recorder import (
+    DEFAULT_CODEC_CANDIDATES,
+    FRAME_INDEX_CSV_COLUMNS,
+    RAW_FALLBACK_HEADER_STRUCT,
+    RAW_FALLBACK_MAGIC,
+    FrameTimestampRecord,
+    StreamingVideoRecorder,
+    VideoRecordingSummary,
+    iter_frame_timestamp_records,
+    load_frame_timestamp_records,
+)
 
 __all__ = [
     "CallableAugmentationHook",
@@ -56,11 +72,14 @@ __all__ = [
     "CameraNegotiatedProfile",
     "CaptureQuality",
     "CaptureQualityState",
+    "DEFAULT_CODEC_CANDIDATES",
     "DEFAULT_SHM_PREVIEW_NAME",
     "DataAugmentationHook",
     "EDGE_MARGIN",
     "EXPECTED_HAND_LANDMARKER_SHA256",
     "FINGER_GROUPS",
+    "FRAME_INDEX_CSV_COLUMNS",
+    "FrameTimestampRecord",
     "HAND_LANDMARK_COUNT",
     "HAND_LANDMARK_CSV_COLUMNS",
     "HandLandmarkFrame",
@@ -69,13 +88,19 @@ __all__ = [
     "MediaPipeHandRunner",
     "MediaPipeTasksBackend",
     "NoOpAugmentationHook",
+    "OfflineBackfillSummary",
+    "OfflineLandmarkBackfiller",
     "OpenCvCameraSource",
+    "RAW_FALLBACK_HEADER_STRUCT",
+    "RAW_FALLBACK_MAGIC",
     "RawHandDetection",
     "SharedMemoryPreviewReader",
     "SharedMemoryPreviewWriter",
     "SimulatedDetectorBackend",
+    "StreamingVideoRecorder",
     "SyntheticCameraSource",
     "TOTAL_LANDMARKS",
+    "VideoRecordingSummary",
     "VisionFramePacket",
     "VisionStreamDiagnostics",
     "WEAK_SCORE_THRESHOLD",
@@ -84,6 +109,9 @@ __all__ = [
     "build_camera_source_from_config",
     "decode_fourcc",
     "is_edge_point",
+    "iter_frame_timestamp_records",
+    "iter_recorded_video_frames",
+    "load_frame_timestamp_records",
     "load_hand_landmarker_model_bytes",
     "resolve_hand_landmarker_model_path",
 ]

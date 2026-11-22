@@ -129,6 +129,10 @@ class LandmarkDetectorBackend(ABC):
     def detect(self, frame: VisionFramePacket, timestamp_ms: int) -> RawHandDetection:
         """Run single-frame hand landmark inference."""
 
+    def reset_temporal_state(self) -> None:
+        """Reset any per-session temporal tracking state before offline video backfill."""
+        return None
+
     @abstractmethod
     def close(self) -> None:
         """Release underlying native detector resources."""
@@ -292,6 +296,16 @@ class MediaPipeTasksBackend(LandmarkDetectorBackend):
             handedness_score=handedness_score,
         )
 
+    def reset_temporal_state(self) -> None:
+        with self._lock:
+            if self._landmarker is not None:
+                try:
+                    self._landmarker.close()
+                except Exception:
+                    pass
+            self._last_timestamp_ms = 0
+            self._landmarker = self._create_landmarker_with_fallback()
+
     def close(self) -> None:
         with self._lock:
             if self._landmarker is not None:
@@ -436,6 +450,10 @@ class MediaPipeHandRunner:
         return self._backend
 
     @property
+    def augmentation_hook(self) -> DataAugmentationHook:
+        return self._augmentation_hook
+
+    @property
     def submitted_frames(self) -> int:
         with self._stats_lock:
             return self._submitted_frames
@@ -528,7 +546,12 @@ class MediaPipeHandRunner:
 
         return not overwrote_pending
 
-    def infer_frame(self, frame: VisionFramePacket) -> HandLandmarkFrame:
+    def infer_frame(
+        self,
+        frame: VisionFramePacket,
+        *,
+        notify_listener: bool = True,
+    ) -> HandLandmarkFrame:
         """Synchronously infer a single VisionFramePacket and evaluate CaptureQuality."""
         t0 = time.perf_counter()
         timestamp_ms = max(1, int(frame.t_host_mono_ns // 1_000_000))
@@ -584,7 +607,7 @@ class MediaPipeHandRunner:
         )
         landmark_frame = apply_continuous_hook_if_enabled(landmark_frame, self._augmentation_hook)
 
-        if self._on_result is not None:
+        if notify_listener and self._on_result is not None:
             self._on_result(landmark_frame)
 
         return landmark_frame
