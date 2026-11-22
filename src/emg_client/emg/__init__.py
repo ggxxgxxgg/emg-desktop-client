@@ -2,8 +2,57 @@
 
 from __future__ import annotations
 
-EMG_CHANNEL_COUNT = 16
-EMG_RAW_MIDPOINT = 32768
-EMG_UV_SCALE = 0.195
+from emg_client.emg.contracts import (
+    VALID_SOURCE_KINDS,
+    BleConstants,
+    BleDeviceConfig,
+    BleGattCommandBuilder,
+    EmgBatch,
+    EmgQualityMetrics,
+    EmgSample,
+    EmgSourceKind,
+    EmgStreamDiagnostics,
+    validate_sample_rate_hz,
+)
+from emg_client.emg.mock_source import (
+    DEFAULT_MOCK_DEVICE_ID,
+    MockEmgSource,
+    MockWaveformConfig,
+)
+from emg_client.emg.parser import (
+    EmgPacketParser,
+    Fad3Segment,
+    encode_fad3_packet,
+    raw_uint16_to_uv,
+    uv_to_raw_uint16,
+)
+from emg_client.emg.source import EmgDeviceSource
 
-__all__ = ["EMG_CHANNEL_COUNT", "EMG_RAW_MIDPOINT", "EMG_UV_SCALE"]
+EMG_CHANNEL_COUNT = BleConstants.EMG_CHANNEL_COUNT
+EMG_RAW_MIDPOINT = BleConstants.EMG_RAW_MIDPOINT
+EMG_UV_SCALE = BleConstants.EMG_UV_SCALE
+
+__all__ = [
+    "DEFAULT_MOCK_DEVICE_ID",
+    "EMG_CHANNEL_COUNT",
+    "EMG_RAW_MIDPOINT",
+    "EMG_UV_SCALE",
+    "VALID_SOURCE_KINDS",
+    "BleConstants",
+    "BleDeviceConfig",
+    "BleGattCommandBuilder",
+    "EmgBatch",
+    "EmgDeviceSource",
+    "EmgPacketParser",
+    "EmgQualityMetrics",
+    "EmgSample",
+    "EmgSourceKind",
+    "EmgStreamDiagnostics",
+    "Fad3Segment",
+    "MockEmgSource",
+    "MockWaveformConfig",
+    "encode_fad3_packet",
+    "raw_uint16_to_uv",
+    "uv_to_raw_uint16",
+    "validate_sample_rate_hz",
+]

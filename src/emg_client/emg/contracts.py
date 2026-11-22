@@ -1,0 +1,476 @@
+"""EMG BLE GATT constants, command builders, sample/batch data contracts, and stream diagnostics."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Literal
+
+import numpy as np
+
+from emg_client.platform_adapters.base import is_valid_ble_device_id, normalize_ble_device_id
+
+EmgSourceKind = Literal["mock", "ble"]
+VALID_SOURCE_KINDS: tuple[EmgSourceKind, ...] = ("mock", "ble")
+
+
+class BleConstants:
+    """BLE protocol constants aligned bit-for-bit with Android BleConstants.kt."""
+
+    PACKET_HEADER: int = 0x02
+    EMG_CHANNEL_COUNT: int = 16
+    EMG_RAW_MIDPOINT: int = 32768
+    EMG_UV_SCALE: float = 0.195
+    EMG_SCALE_UV: float = 0.195
+    MAX_SEGMENT_CHANNELS: int = 64
+
+    FAD3_SEGMENT_HEADER_BYTES: int = 10
+    FAD3_SEGMENT_BYTES: int = 42  # 8B uint64 tick_ms + 2B uint16 ch_count + 16 * 2B uint16 raw
+
+    MIN_SAMPLE_RATE_HZ: int = 1000
+    MAX_SAMPLE_RATE_HZ: int = 2000
+    DEFAULT_SAMPLE_RATE_HZ: int = 1000
+
+    REQUEST_MTU: int = 502
+
+    CONFIG_REQUEST_ID: int = 100
+    START_REQUEST_ID: int = 201
+    STOP_REQUEST_ID: int = 202
+    LOAD_CONFIG_REQUEST_ID: int = 300
+
+    CONFIG_TO_START_DELAY_MS: int = 800
+    START_TO_SUBSCRIBE_DELAY_MS: int = 300
+
+    SERVICE_UUID_PRIMARY: str = "0000fade-0000-1000-8000-00805f9b34fb"
+    SERVICE_UUID_ALTERNATE: str = "0000fadd-0000-1000-8000-00805f9b34fb"
+    CHAR_CMD_WRITE: str = "0000fad1-0000-1000-8000-00805f9b34fb"
+    CHAR_RESP_NOTIFY: str = "0000fad2-0000-1000-8000-00805f9b34fb"
+    CHAR_EMG_NOTIFY: str = "0000fad3-0000-1000-8000-00805f9b34fb"
+
+    SERVICE_UUID_BATTERY: str = "0000180f-0000-1000-8000-00805f9b34fb"
+    CHAR_BATTERY_LEVEL: str = "00002a19-0000-1000-8000-00805f9b34fb"
+
+    @staticmethod
+    def build_config_command(
+        sampling_rate: int = DEFAULT_SAMPLE_RATE_HZ,
+        *,
+        config_u: bool = True,
+        config_m: bool = True,
+        config_d: bool = False,
+        req_id: int = CONFIG_REQUEST_ID,
+    ) -> bytes:
+        return BleGattCommandBuilder.build_config_command(
+            sampling_rate=sampling_rate,
+            config_u=config_u,
+            config_m=config_m,
+            config_d=config_d,
+            req_id=req_id,
+        )
+
+    @staticmethod
+    def build_start_command(req_id: int = START_REQUEST_ID) -> bytes:
+        return BleGattCommandBuilder.build_start_command(req_id=req_id)
+
+    @staticmethod
+    def build_time_sync_command(secret: str, timestamp_ms: int) -> bytes:
+        return BleGattCommandBuilder.build_time_sync_command(
+            secret=secret,
+            timestamp_ms=timestamp_ms,
+        )
+
+    @staticmethod
+    def build_stop_command(req_id: int = STOP_REQUEST_ID) -> bytes:
+        return BleGattCommandBuilder.build_stop_command(req_id=req_id)
+
+    @staticmethod
+    def build_load_config_command(req_id: int = LOAD_CONFIG_REQUEST_ID) -> bytes:
+        return BleGattCommandBuilder.build_load_config_command(req_id=req_id)
+
+
+def validate_sample_rate_hz(sample_rate_hz: int) -> int:
+    """Validate that EMG sample rate is an integer within 1000..2000 Hz (CTX-010)."""
+    if isinstance(sample_rate_hz, bool) or not isinstance(sample_rate_hz, int):
+        raise ValueError(f"sample_rate_hz must be an integer, got {sample_rate_hz!r}")
+    if not (BleConstants.MIN_SAMPLE_RATE_HZ <= sample_rate_hz <= BleConstants.MAX_SAMPLE_RATE_HZ):
+        raise ValueError(
+            f"sample_rate_hz must be between {BleConstants.MIN_SAMPLE_RATE_HZ} and "
+            f"{BleConstants.MAX_SAMPLE_RATE_HZ} Hz, got {sample_rate_hz}"
+        )
+    return sample_rate_hz
+
+
+@dataclass(frozen=True, slots=True)
+class BleDeviceConfig:
+    """BLE wristband configuration aligned with Android AppConfig.BleConfig and CTX-010."""
+
+    device_name: str = "wristband2"
+    sampling_rate: int = BleConstants.DEFAULT_SAMPLE_RATE_HZ
+    config_u: bool = True
+    config_m: bool = True
+    config_d: bool = False
+    enable_time_sync: bool = True
+    time_sync_interval_ms: int = 5_000
+    time_sync_secret: str = "emg"
+    scan_timeout_ms: int = 20_000
+    connect_timeout_ms: int = 15_000
+    handshake_timeout_ms: int = 10_000
+    stall_timeout_ms: int = 15_000
+    reconnect_backoff_base_ms: int = 2_000
+    reconnect_backoff_max_ms: int = 30_000
+
+    def __post_init__(self) -> None:
+        validate_sample_rate_hz(self.sampling_rate)
+
+
+class BleGattCommandBuilder:
+    """UTF-8 JSON GATT command builder for wristband FAD1 characteristic (cmd=8/3/4/5/7)."""
+
+    @staticmethod
+    def build_config_command(
+        sampling_rate: int = BleConstants.DEFAULT_SAMPLE_RATE_HZ,
+        *,
+        config_u: bool = True,
+        config_m: bool = True,
+        config_d: bool = False,
+        req_id: int = BleConstants.CONFIG_REQUEST_ID,
+    ) -> bytes:
+        validate_sample_rate_hz(sampling_rate)
+        payload = {
+            "cmd": 8,
+            "req": int(req_id),
+            "sr": int(sampling_rate),
+            "u": bool(config_u),
+            "m": bool(config_m),
+            "d": bool(config_d),
+        }
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def build_config_command_from_config(
+        config: BleDeviceConfig,
+        *,
+        req_id: int = BleConstants.CONFIG_REQUEST_ID,
+    ) -> bytes:
+        return BleGattCommandBuilder.build_config_command(
+            sampling_rate=config.sampling_rate,
+            config_u=config.config_u,
+            config_m=config.config_m,
+            config_d=config.config_d,
+            req_id=req_id,
+        )
+
+    @staticmethod
+    def build_start_command(req_id: int = BleConstants.START_REQUEST_ID) -> bytes:
+        payload = {"cmd": 3, "req": int(req_id)}
+        return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+    @staticmethod
+    def build_time_sync_command(secret: str, timestamp_ms: int) -> bytes:
+        if not secret:
+            raise ValueError("secret must not be empty for cmd=4 time sync")
+        payload = {"cmd": 4, "secret": str(secret), "ts": int(timestamp_ms)}
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def build_stop_command(req_id: int = BleConstants.STOP_REQUEST_ID) -> bytes:
+        payload = {"cmd": 5, "req": int(req_id)}
+        return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+    @staticmethod
+    def build_load_config_command(req_id: int = BleConstants.LOAD_CONFIG_REQUEST_ID) -> bytes:
+        payload = {"cmd": 7, "req": int(req_id)}
+        return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
+@dataclass(slots=True)
+class EmgSample:
+    """Single 16-channel EMG sample bound to (t_host_mono_ns, t_device_s) and source_kind."""
+
+    source_kind: EmgSourceKind
+    device_id: str
+    seq_num: int
+    t_host_mono_ns: int
+    t_device_s: float
+    tick_ms: int
+    channels_uv: np.ndarray
+
+    def __post_init__(self) -> None:
+        if self.source_kind not in VALID_SOURCE_KINDS:
+            raise ValueError(
+                f"Invalid source_kind {self.source_kind!r}; expected one of {VALID_SOURCE_KINDS}"
+            )
+        if not is_valid_ble_device_id(self.device_id):
+            raise ValueError(f"Invalid device_id {self.device_id!r}")
+        arr = np.asarray(self.channels_uv, dtype=np.float64)
+        if arr.shape != (BleConstants.EMG_CHANNEL_COUNT,):
+            raise ValueError(
+                f"channels_uv must have shape ({BleConstants.EMG_CHANNEL_COUNT},), got {arr.shape}"
+            )
+        self.channels_uv = arr
+
+
+@dataclass(slots=True)
+class EmgBatch:
+    """Batch of 16-channel EMG samples with explicit source_kind isolation (D-08 / DEC-012)."""
+
+    source_kind: EmgSourceKind
+    device_id: str
+    seq_start: int
+    t_host_mono_ns: np.ndarray
+    t_device_s: np.ndarray
+    raw_uv: np.ndarray
+    tick_ms: np.ndarray | None = None
+    filtered_uv: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.source_kind not in VALID_SOURCE_KINDS:
+            raise ValueError(
+                f"Invalid source_kind {self.source_kind!r}; expected one of {VALID_SOURCE_KINDS}"
+            )
+        self.device_id = normalize_ble_device_id(self.device_id)
+        if self.seq_start < 0:
+            raise ValueError(f"seq_start must be >= 0, got {self.seq_start}")
+
+        self.t_host_mono_ns = np.asarray(self.t_host_mono_ns, dtype=np.int64)
+        self.t_device_s = np.asarray(self.t_device_s, dtype=np.float64)
+        self.raw_uv = np.asarray(self.raw_uv, dtype=np.float64)
+
+        if self.raw_uv.ndim != 2 or self.raw_uv.shape[1] != BleConstants.EMG_CHANNEL_COUNT:
+            raise ValueError(
+                f"raw_uv must have shape (N, {BleConstants.EMG_CHANNEL_COUNT}), "
+                f"got {self.raw_uv.shape}"
+            )
+        n_samples = self.raw_uv.shape[0]
+        if self.t_host_mono_ns.shape != (n_samples,):
+            raise ValueError(
+                f"t_host_mono_ns shape {self.t_host_mono_ns.shape} != ({n_samples},)"
+            )
+        if self.t_device_s.shape != (n_samples,):
+            raise ValueError(f"t_device_s shape {self.t_device_s.shape} != ({n_samples},)")
+
+        if self.tick_ms is None:
+            self.tick_ms = np.rint(self.t_device_s * 1000.0).astype(np.int64)
+        else:
+            self.tick_ms = np.asarray(self.tick_ms, dtype=np.int64)
+            if self.tick_ms.shape != (n_samples,):
+                raise ValueError(f"tick_ms shape {self.tick_ms.shape} != ({n_samples},)")
+
+        if self.filtered_uv is not None:
+            self.filtered_uv = np.asarray(self.filtered_uv, dtype=np.float64)
+            if self.filtered_uv.shape != (n_samples, BleConstants.EMG_CHANNEL_COUNT):
+                raise ValueError(
+                    f"filtered_uv shape {self.filtered_uv.shape} != "
+                    f"({n_samples}, {BleConstants.EMG_CHANNEL_COUNT})"
+                )
+
+    @property
+    def sample_count(self) -> int:
+        return int(self.raw_uv.shape[0])
+
+    @property
+    def seq_end(self) -> int:
+        return self.seq_start + self.sample_count
+
+    @property
+    def is_mock(self) -> bool:
+        return self.source_kind == "mock"
+
+    def to_samples(self) -> list[EmgSample]:
+        assert self.tick_ms is not None
+        return [
+            EmgSample(
+                source_kind=self.source_kind,
+                device_id=self.device_id,
+                seq_num=self.seq_start + idx,
+                t_host_mono_ns=int(self.t_host_mono_ns[idx]),
+                t_device_s=float(self.t_device_s[idx]),
+                tick_ms=int(self.tick_ms[idx]),
+                channels_uv=self.raw_uv[idx].copy(),
+            )
+            for idx in range(self.sample_count)
+        ]
+
+    @classmethod
+    def from_samples(
+        cls,
+        samples: Sequence[EmgSample],
+        *,
+        source_kind: EmgSourceKind | None = None,
+        device_id: str | None = None,
+        seq_start: int | None = None,
+    ) -> EmgBatch:
+        if not samples:
+            resolved_kind: EmgSourceKind = source_kind if source_kind is not None else "mock"
+            resolved_device = device_id if device_id is not None else "mock:empty"
+            resolved_seq = seq_start if seq_start is not None else 0
+            return cls(
+                source_kind=resolved_kind,
+                device_id=resolved_device,
+                seq_start=resolved_seq,
+                t_host_mono_ns=np.empty((0,), dtype=np.int64),
+                t_device_s=np.empty((0,), dtype=np.float64),
+                raw_uv=np.empty((0, BleConstants.EMG_CHANNEL_COUNT), dtype=np.float64),
+                tick_ms=np.empty((0,), dtype=np.int64),
+            )
+        first = samples[0]
+        resolved_kind = source_kind if source_kind is not None else first.source_kind
+        resolved_device = device_id if device_id is not None else first.device_id
+        resolved_seq = seq_start if seq_start is not None else first.seq_num
+        return cls(
+            source_kind=resolved_kind,
+            device_id=resolved_device,
+            seq_start=resolved_seq,
+            t_host_mono_ns=np.array([s.t_host_mono_ns for s in samples], dtype=np.int64),
+            t_device_s=np.array([s.t_device_s for s in samples], dtype=np.float64),
+            raw_uv=np.vstack([s.channels_uv for s in samples]).astype(np.float64, copy=False),
+            tick_ms=np.array([s.tick_ms for s in samples], dtype=np.int64),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class EmgQualityMetrics:
+    """Immutable EMG stream quality and anomaly snapshot for GUI telemetry and quality.json."""
+
+    source_kind: EmgSourceKind
+    device_id: str
+    nominal_sample_rate_hz: int
+    effective_hz: float
+    total_packets: int
+    valid_packets: int
+    malformed_packets: int
+    empty_packets: int
+    valid_samples: int
+    invalid_header_count: int
+    truncated_segment_count: int
+    channel_mismatch_count: int
+    non_positive_tick_count: int
+    regression_tick_count: int
+    duplicate_tick_count: int
+    tick_jump_count: int
+    estimated_missing_samples: int
+    max_gap_ms: float
+    max_host_gap_ms: float
+    first_tick_ms: int | None
+    last_tick_ms: int | None
+    first_host_mono_ns: int | None
+    last_host_mono_ns: int | None
+    captured_mono_ns: int = field(default_factory=time.monotonic_ns)
+
+    @property
+    def is_mock(self) -> bool:
+        return self.source_kind == "mock"
+
+    @property
+    def has_tick_anomalies(self) -> bool:
+        return (self.non_positive_tick_count + self.regression_tick_count) > 0
+
+
+@dataclass(slots=True)
+class EmgStreamDiagnostics:
+    """Mutable FAD3 parser and stream arrival diagnostics accumulator."""
+
+    nominal_sample_rate_hz: int = BleConstants.DEFAULT_SAMPLE_RATE_HZ
+    total_packets: int = 0
+    valid_packets: int = 0
+    malformed_packets: int = 0
+    empty_packets: int = 0
+    valid_samples: int = 0
+    invalid_header_count: int = 0
+    truncated_segment_count: int = 0
+    channel_mismatch_count: int = 0
+    non_positive_tick_count: int = 0
+    regression_tick_count: int = 0
+    duplicate_tick_count: int = 0
+    tick_jump_count: int = 0
+    estimated_missing_samples: int = 0
+    max_gap_ms: float = 0.0
+    max_host_gap_ms: float = 0.0
+    first_host_mono_ns: int | None = None
+    last_host_mono_ns: int | None = None
+    first_packet_samples: int = 0
+    first_tick_ms: int | None = None
+    last_tick_ms: int | None = None
+    effective_hz: float = 0.0
+
+    def reset(self) -> None:
+        self.total_packets = 0
+        self.valid_packets = 0
+        self.malformed_packets = 0
+        self.empty_packets = 0
+        self.valid_samples = 0
+        self.invalid_header_count = 0
+        self.truncated_segment_count = 0
+        self.channel_mismatch_count = 0
+        self.non_positive_tick_count = 0
+        self.regression_tick_count = 0
+        self.duplicate_tick_count = 0
+        self.tick_jump_count = 0
+        self.estimated_missing_samples = 0
+        self.max_gap_ms = 0.0
+        self.max_host_gap_ms = 0.0
+        self.first_host_mono_ns = None
+        self.last_host_mono_ns = None
+        self.first_packet_samples = 0
+        self.first_tick_ms = None
+        self.last_tick_ms = None
+        self.effective_hz = 0.0
+
+    def update_effective_hz(self) -> float:
+        """Recompute real-time effective arrival rate (Hz) from host or device tick span."""
+        if (
+            self.first_host_mono_ns is not None
+            and self.last_host_mono_ns is not None
+            and self.last_host_mono_ns > self.first_host_mono_ns
+        ):
+            elapsed_s = (self.last_host_mono_ns - self.first_host_mono_ns) / 1_000_000_000.0
+            samples_after_first = self.valid_samples - self.first_packet_samples
+            if elapsed_s > 0.0 and samples_after_first > 0:
+                self.effective_hz = samples_after_first / elapsed_s
+                return self.effective_hz
+
+        if (
+            self.first_tick_ms is not None
+            and self.last_tick_ms is not None
+            and self.last_tick_ms > self.first_tick_ms
+            and self.valid_samples > 1
+        ):
+            device_elapsed_s = (self.last_tick_ms - self.first_tick_ms) / 1000.0
+            if device_elapsed_s > 0.0:
+                self.effective_hz = (self.valid_samples - 1) / device_elapsed_s
+                return self.effective_hz
+
+        return self.effective_hz
+
+    def to_quality_metrics(
+        self,
+        *,
+        source_kind: EmgSourceKind,
+        device_id: str,
+    ) -> EmgQualityMetrics:
+        return EmgQualityMetrics(
+            source_kind=source_kind,
+            device_id=normalize_ble_device_id(device_id),
+            nominal_sample_rate_hz=self.nominal_sample_rate_hz,
+            effective_hz=self.effective_hz,
+            total_packets=self.total_packets,
+            valid_packets=self.valid_packets,
+            malformed_packets=self.malformed_packets,
+            empty_packets=self.empty_packets,
+            valid_samples=self.valid_samples,
+            invalid_header_count=self.invalid_header_count,
+            truncated_segment_count=self.truncated_segment_count,
+            channel_mismatch_count=self.channel_mismatch_count,
+            non_positive_tick_count=self.non_positive_tick_count,
+            regression_tick_count=self.regression_tick_count,
+            duplicate_tick_count=self.duplicate_tick_count,
+            tick_jump_count=self.tick_jump_count,
+            estimated_missing_samples=self.estimated_missing_samples,
+            max_gap_ms=self.max_gap_ms,
+            max_host_gap_ms=self.max_host_gap_ms,
+            first_tick_ms=self.first_tick_ms,
+            last_tick_ms=self.last_tick_ms,
+            first_host_mono_ns=self.first_host_mono_ns,
+            last_host_mono_ns=self.last_host_mono_ns,
+        )
