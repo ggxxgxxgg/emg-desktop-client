@@ -187,6 +187,31 @@ def test_s011_workbench_mode_matrix_hot_reload_and_clean_shutdown(tmp_path: Path
         assert modes.count("continuous") == 2
         assert modes.count("discrete") == 2
         assert video_bundles == 1
+
+        p3_stops = [
+            status.payload
+            for status in observed
+            if status.source_role == ProcessRole.P3_VISION
+            and status.event_type == StatusEventType.SESSION_STOPPED
+        ]
+        p4_stops = [
+            status.payload
+            for status in observed
+            if status.source_role == ProcessRole.P4_STORAGE
+            and status.event_type == StatusEventType.SESSION_STOPPED
+        ]
+        assert len(p3_stops) == 4
+        assert len(p4_stops) == 4
+        final_summary = p4_stops[-1]["bundle_summary"]
+        with ZipFile(final_summary["zip_path"]) as final_bundle:
+            final_quality = json.loads(final_bundle.read("quality.json"))
+        final_p3_data = p3_stops[-1]["data_accounting"]
+        final_p4_data = final_quality["queue_accounting"]["vision_frame_accounting"]
+        assert final_p3_data["produced"] == (
+            final_p3_data["enqueued"] + final_p3_data["drop_overflow"]
+        )
+        assert final_p3_data["produced"] == final_p4_data["produced"]
+        assert final_p4_data["produced"] == final_p4_data["consumed"]
     finally:
         window.close()
         _wait(lambda: not window.isVisible(), timeout=20)
