@@ -219,8 +219,19 @@ class P2EmgRuntime:
             self.sample_accounting.record_put_success(n_samples)
 
         if self._emg_gui_queue is not None:
+            epoch = max(
+                (
+                    item for item in self._pipeline.epoch_history
+                    if item.sample_seq_at_change <= batch.seq_start
+                ),
+                key=lambda item: item.sample_seq_at_change,
+            )
+            warmup_samples = min(
+                batch.sample_count,
+                max(0, epoch.sample_seq_at_change + epoch.warmup_samples - batch.seq_start),
+            )
             try:
-                self._emg_gui_queue.put_nowait(batch)
+                self._emg_gui_queue.put_nowait((batch, warmup_samples))
                 self.gui_accounting.record_put_success(1)
             except queue.Full:
                 self.gui_accounting.record_put_drop(1)

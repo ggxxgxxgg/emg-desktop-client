@@ -21,12 +21,14 @@ from PySide6.QtWidgets import (
 
 from emg_client import __version__
 from emg_client.config.models import AppConfig, ConfigValidationError
+from emg_client.gui.camera_monitor import CameraMonitor
 from emg_client.gui.components import MetricBadge, StatusPill
 from emg_client.gui.panels.camera_vision import CameraVisionPanel
 from emg_client.gui.panels.collection import CollectionTaskPanel
 from emg_client.gui.panels.devices import BleDevicePanel
 from emg_client.gui.panels.emg_processing import EmgProcessingPanel
 from emg_client.gui.theme import apply_widget_theme
+from emg_client.gui.waveform import EmgWaveformMonitor
 
 
 def _label(text: str, role: str) -> QLabel:
@@ -149,7 +151,11 @@ class EmgMainWindow(QMainWindow):
         self.monitor_splitter.setChildrenCollapsible(False)
         self.monitor_splitter.setHandleWidth(5)
         self.waveform_slot = self._add_monitor("EMG 波形", "16 通道")
+        self.waveform_monitor = EmgWaveformMonitor(sample_rate_hz=self.config.emg.sample_rate_hz)
+        self.waveform_slot.addWidget(self.waveform_monitor, 1)
         self.camera_slot = self._add_monitor("摄像头监视", "预览")
+        self.camera_monitor = CameraMonitor()
+        self.camera_slot.addWidget(self.camera_monitor, 1)
         self.monitor_splitter.setStretchFactor(0, 3)
         self.monitor_splitter.setStretchFactor(1, 2)
         layout.addWidget(self.monitor_splitter, 1)
@@ -211,6 +217,8 @@ class EmgMainWindow(QMainWindow):
             raise ConfigValidationError(f"Unknown GUI theme {theme!r}")
         self.config.gui.theme = theme
         apply_widget_theme(self, theme)
+        self.camera_monitor.update()
+        self.waveform_monitor.update()
         self.theme_button.setText("深色主题" if theme == "light" else "浅色主题")
 
     def closeEvent(self, event: QCloseEvent) -> None:

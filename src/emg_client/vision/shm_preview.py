@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import mmap
+import os
 import struct
+import sys
 import time
-from multiprocessing import resource_tracker, shared_memory
+from multiprocessing import shared_memory
 
 import cv2
 import numpy as np
@@ -17,9 +20,28 @@ from emg_client.contracts.ipc import (
 )
 
 _HEADER_STRUCT = struct.Struct("<4sHHQQIIII")
-_OWNED_SHM_INTERNAL_NAMES: set[str] = set()
-
 DEFAULT_SHM_PREVIEW_NAME = "emg_vision_preview_v1"
+_PREVIEW_WRITE_IN_PROGRESS = 1 << 63
+_PREVIEW_SEQUENCE_MASK = _PREVIEW_WRITE_IN_PROGRESS - 1
+
+
+class _UntrackedPosixReader:
+    """Attach without changing the writer's shared resource-tracker entry."""
+
+    def __init__(self, name: str) -> None:
+        import _posixshmem
+
+        actual_name = name if name.startswith("/") else f"/{name}"
+        fd = _posixshmem.shm_open(actual_name, os.O_RDONLY, mode=0o600)
+        try:
+            self._mmap = mmap.mmap(fd, os.fstat(fd).st_size, access=mmap.ACCESS_READ)
+        finally:
+            os.close(fd)
+        self.buf = memoryview(self._mmap)
+
+    def close(self) -> None:
+        self.buf.release()
+        self._mmap.close()
 
 
 def _pack_header_into(buf: memoryview, header: SharedMemoryPreviewHeader) -> None:
@@ -97,9 +119,6 @@ class SharedMemoryPreviewWriter:
             create=True,
             size=self._total_size,
         )
-        internal_name = getattr(self._shm, "_name", self._shm.name)
-        _OWNED_SHM_INTERNAL_NAMES.add(internal_name)
-
         self._active_slot = 0
         self._seq_num = 0
         self._published_count = 0
@@ -120,11 +139,19 @@ class SharedMemoryPreviewWriter:
 
     @staticmethod
     def _cleanup_stale_segment(name: str) -> None:
+        if os.name != "nt":
+            import _posixshmem
+
+            actual_name = name if name.startswith("/") else f"/{name}"
+            try:
+                _posixshmem.shm_unlink(actual_name)
+            except FileNotFoundError:
+                pass
+            return
         try:
             stale = shared_memory.SharedMemory(name=name, create=False)
         except FileNotFoundError:
             return
-        internal_name = getattr(stale, "_name", stale.name)
         try:
             stale.close()
         finally:
@@ -132,7 +159,6 @@ class SharedMemoryPreviewWriter:
                 stale.unlink()
             except FileNotFoundError:
                 pass
-            _OWNED_SHM_INTERNAL_NAMES.discard(internal_name)
 
     @property
     def name(self) -> str:
@@ -194,6 +220,15 @@ class SharedMemoryPreviewWriter:
         next_slot = 0 if self._published_count == 0 else (1 - self._active_slot)
         slot_offset = SHM_HEADER_SIZE + next_slot * self._slot_bytes
 
+        next_seq = (self._seq_num + 1) if seq_num is None else int(seq_num)
+        if not 0 < next_seq <= _PREVIEW_SEQUENCE_MASK:
+            raise ValueError("preview sequence number is outside the supported range")
+        ts_ns = time.monotonic_ns() if timestamp_mono_ns is None else int(timestamp_mono_ns)
+
+        # Mark the segment before writing the inactive slot. A reader copying that
+        # slot after its next reuse can then reject the torn snapshot.
+        struct.pack_into("<Q", self._shm.buf, 8, next_seq | _PREVIEW_WRITE_IN_PROGRESS)
+
         slot_view = np.ndarray(
             shape=(self._height, self._width, self._channels),
             dtype=np.uint8,
@@ -202,9 +237,6 @@ class SharedMemoryPreviewWriter:
         )
         np.copyto(slot_view, src)
         del slot_view
-
-        next_seq = (self._seq_num + 1) if seq_num is None else int(seq_num)
-        ts_ns = time.monotonic_ns() if timestamp_mono_ns is None else int(timestamp_mono_ns)
 
         header = SharedMemoryPreviewHeader(
             active_slot=next_slot,
@@ -216,7 +248,9 @@ class SharedMemoryPreviewWriter:
             slot_stride_bytes=self._slot_bytes,
             version=SHM_PREVIEW_VERSION,
         )
-        _pack_header_into(self._shm.buf, header)
+        struct.pack_into("<H", self._shm.buf, 6, next_slot)
+        struct.pack_into("<Q", self._shm.buf, 16, ts_ns)
+        struct.pack_into("<Q", self._shm.buf, 8, next_seq)
 
         self._active_slot = next_slot
         self._seq_num = next_seq
@@ -231,13 +265,11 @@ class SharedMemoryPreviewWriter:
     def unlink(self) -> None:
         if self._unlinked:
             return
-        internal_name = getattr(self._shm, "_name", self._shm.name)
         try:
             self._shm.unlink()
         except FileNotFoundError:
             pass
         finally:
-            _OWNED_SHM_INTERNAL_NAMES.discard(internal_name)
             self._unlinked = True
 
     def close(self, *, unlink: bool = True) -> None:
@@ -259,13 +291,12 @@ class SharedMemoryPreviewReader:
 
     def __init__(self, name: str = DEFAULT_SHM_PREVIEW_NAME) -> None:
         self._name = name
-        self._shm = shared_memory.SharedMemory(name=name, create=False)
-        internal_name = getattr(self._shm, "_name", self._shm.name)
-        if internal_name not in _OWNED_SHM_INTERNAL_NAMES:
-            try:
-                resource_tracker.unregister(internal_name, "shared_memory")
-            except Exception:
-                pass
+        if os.name == "nt":
+            self._shm = shared_memory.SharedMemory(name=name, create=False)
+        elif sys.version_info >= (3, 13):
+            self._shm = shared_memory.SharedMemory(name=name, create=False, track=False)
+        else:
+            self._shm = _UntrackedPosixReader(name)
         self._last_seq_num = 0
         self._closed = False
 
@@ -307,21 +338,30 @@ class SharedMemoryPreviewReader:
         if self._closed:
             raise RuntimeError("SharedMemoryPreviewReader is closed")
 
-        header1 = self.read_header()
-        if header1.seq_num == 0:
-            return None
-        if only_if_new and header1.seq_num <= self._last_seq_num:
-            return None
+        # A double buffer can wrap to the same active slot while a large frame is
+        # being copied. Compare the full publication sequence, not just the slot,
+        # so a 60/120Hz writer cannot expose a torn frame to a slower reader.
+        for _ in range(3):
+            header = self.read_header()
+            if header.seq_num & _PREVIEW_WRITE_IN_PROGRESS:
+                continue
+            if header.seq_num == 0:
+                return None
+            if only_if_new and header.seq_num <= self._last_seq_num:
+                return None
 
-        frame = self._copy_slot_frame(header1)
-        header2 = self.read_header()
-        if header2.active_slot != header1.active_slot and header2.seq_num > header1.seq_num:
-            # Writer flipped active_slot while we copied; read the newer slot
-            frame = self._copy_slot_frame(header2)
-            header1 = header2
+            frame = self._copy_slot_frame(header)
+            confirmed = self.read_header()
+            if (
+                confirmed.seq_num == header.seq_num
+                and confirmed.active_slot == header.active_slot
+            ):
+                self._last_seq_num = header.seq_num
+                return header, frame
 
-        self._last_seq_num = header1.seq_num
-        return header1, frame
+        # The producer kept replacing frames throughout each copy. The next
+        # readiness notification will retry directly against its latest slot.
+        return None
 
     def close(self) -> None:
         if not self._closed:

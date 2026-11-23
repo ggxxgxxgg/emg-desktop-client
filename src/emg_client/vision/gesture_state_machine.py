@@ -66,6 +66,7 @@ class DiscreteUiSnapshot:
     last_detection_status: str | None
     asset_path: str | None
     t_host_mono_ns: int
+    phase_duration_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -474,7 +475,7 @@ class DiscreteGestureStateMachine:
         point = self._motion_detector.extract_point_from_frame(frame)
         return self.update(point, int(frame.t_host_mono_ns))
 
-    def _compute_remaining_and_progress(self, now_ns: int) -> tuple[int, float]:
+    def _compute_remaining_and_progress(self, now_ns: int) -> tuple[int, float, float]:
         if self._phase == DiscretePhase.START_PAUSE:
             total_ns = self._start_pause_duration_ns()
             elapsed_ns = max(0, now_ns - self._phase_start_ns)
@@ -488,20 +489,20 @@ class DiscreteGestureStateMachine:
             total_ns = self._fast_hold_duration_ns()
             elapsed_ns = max(0, now_ns - self._phase_start_ns)
         else:
-            return (0, 0.0)
+            return (0, 0.0, 0.0)
 
         if total_ns <= 0:
-            return (0, 1.0)
+            return (0, 1.0, 0.0)
         rem_ns = max(0, total_ns - elapsed_ns)
         rem_ms = int(round(rem_ns / 1_000_000.0))
         ratio = min(1.0, max(0.0, elapsed_ns / float(total_ns)))
-        return (rem_ms, ratio)
+        return (rem_ms, ratio, total_ns / 1_000_000.0)
 
     def snapshot(self, now_host_mono_ns: int | None = None) -> DiscreteUiSnapshot:
         """Build an immutable UI snapshot for camera overlay and control panel rendering."""
         now_ns = self._last_update_ns if now_host_mono_ns is None else int(now_host_mono_ns)
         trial = self.get_current_trial()
-        rem_ms, phase_ratio = self._compute_remaining_and_progress(now_ns)
+        rem_ms, phase_ratio, duration_ms = self._compute_remaining_and_progress(now_ns)
 
         if self._phase == DiscretePhase.IDLE:
             title = "已完成全部手势 · 待采集" if self._session_completed else "待采集"
@@ -556,6 +557,7 @@ class DiscreteGestureStateMachine:
             last_detection_status=self._last_detection_status,
             asset_path=trial.asset_path if trial is not None else None,
             t_host_mono_ns=now_ns,
+            phase_duration_ms=duration_ms,
         )
 
     def export_events_csv_lines(self, *, include_no_motion: bool = False) -> list[str]:

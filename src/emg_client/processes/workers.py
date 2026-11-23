@@ -66,6 +66,7 @@ def worker_entrypoint(
     emg_gui_queue: Any | None = None,
     vision_data_queue: Any | None = None,
     vision_gui_queue: Any | None = None,
+    preview_ready_event: Any | None = None,
 ) -> None:
     """Top-level picklable entrypoint for spawn worker processes (P2 / P3 / P4)."""
     role = ProcessRole(role_value)
@@ -87,6 +88,7 @@ def worker_entrypoint(
             heartbeat_interval_sec=heartbeat_interval_sec,
             vision_data_queue=vision_data_queue,
             vision_gui_queue=vision_gui_queue,
+            preview_ready_event=preview_ready_event,
         )
         return
     if role == ProcessRole.P4_STORAGE:

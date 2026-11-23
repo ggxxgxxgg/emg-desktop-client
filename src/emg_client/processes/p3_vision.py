@@ -111,6 +111,7 @@ class P3VisionRuntime:
         *,
         vision_data_queue: Any | None = None,
         vision_gui_queue: Any | None = None,
+        preview_ready_event: Any | None = None,
         discrete_event_queue: Any | None = None,
         source: CameraFrameSource | None = None,
         detector_backend: LandmarkDetectorBackend | None = None,
@@ -136,6 +137,7 @@ class P3VisionRuntime:
         self._status_queue = status_queue
         self._vision_data_queue = vision_data_queue
         self._vision_gui_queue = vision_gui_queue
+        self._preview_ready_event = preview_ready_event
         self._discrete_event_queue = discrete_event_queue
         self._enable_shm_preview = bool(enable_shm_preview)
         self._shm_preview_override = shm_preview_name
@@ -439,6 +441,8 @@ class P3VisionRuntime:
             channels=3,
             unlink_existing=True,
         )
+        if self._preview_ready_event is not None:
+            self._preview_ready_event.clear()
 
     def _start_video_recorder_if_enabled(
         self,
@@ -562,13 +566,6 @@ class P3VisionRuntime:
                 if frame.should_write_csv_row():
                     self.tracked_frame_accounting.record_put_success(1)
 
-            if self._vision_gui_queue is not None:
-                try:
-                    self._vision_gui_queue.put_nowait(frame)
-                    self.gui_accounting.record_put_success(1)
-                except queue.Full:
-                    self.gui_accounting.record_put_drop(1)
-
             if self._collection_mode == "discrete" and self._discrete_state_machine.is_active:
                 _snap, _sample, emitted_event = (
                     self._discrete_state_machine.process_landmark_frame(frame)
@@ -587,6 +584,33 @@ class P3VisionRuntime:
                             self.discrete_event_accounting.record_put_drop(1)
                     else:
                         self.discrete_event_accounting.record_put_success(1)
+
+            if self._vision_gui_queue is not None:
+                self._enqueue_latest_gui_update({
+                    "landmark_frame": frame,
+                    "discrete_snapshot": self._discrete_state_machine.snapshot().to_dict(),
+                })
+
+    def _enqueue_latest_gui_update(self, update: dict[str, Any]) -> None:
+        """Replace stale render results when the GUI briefly falls behind inference."""
+        try:
+            self._vision_gui_queue.put_nowait(update)
+        except queue.Full:
+            dropped = 0
+            while True:
+                try:
+                    self._vision_gui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                dropped += 1
+            if dropped:
+                self.gui_accounting.record_put_drop(dropped)
+            try:
+                self._vision_gui_queue.put_nowait(update)
+            except queue.Full:
+                self.gui_accounting.record_put_drop(1)
+                return
+        self.gui_accounting.record_put_success(1)
 
     def build_diagnostics(self) -> VisionStreamDiagnostics:
         p50_ms, p95_ms = self._runner.latency_percentiles_ms()
@@ -751,6 +775,8 @@ class P3VisionRuntime:
                 timestamp_mono_ns=packet.t_host_mono_ns,
             )
             self._preview_published_frames += 1
+            if self._preview_ready_event is not None:
+                self._preview_ready_event.set()
 
         if self._video_recorder is not None and self._video_recorder.is_recording:
             self._video_recorder.submit_frame(packet)
@@ -1043,6 +1069,7 @@ def run_p3_vision_worker(
     heartbeat_interval_sec: float = 0.5,
     vision_data_queue: Any | None = None,
     vision_gui_queue: Any | None = None,
+    preview_ready_event: Any | None = None,
 ) -> None:
     """Top-level picklable entrypoint for the spawned P3-VISION worker process."""
     config = AppConfig.from_dict(config_dict)
@@ -1052,6 +1079,7 @@ def run_p3_vision_worker(
         status_queue=status_queue,
         vision_data_queue=vision_data_queue,
         vision_gui_queue=vision_gui_queue,
+        preview_ready_event=preview_ready_event,
         heartbeat_interval_sec=heartbeat_interval_sec,
     )
     runtime.run_forever()

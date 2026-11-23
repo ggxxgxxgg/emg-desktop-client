@@ -18,8 +18,10 @@ from emg_client.contracts.ipc import ProcessRole as Role
 from emg_client.contracts.ipc import StatusEvent
 from emg_client.contracts.ipc import StatusEventType as Event
 from emg_client.gui.app import EmgMainWindow
+from emg_client.gui.preview_bridge import CameraPreviewBridge
 from emg_client.platform_adapters.registry import get_platform_bundle
 from emg_client.processes.supervisor import ProcessSupervisor
+from emg_client.vision.contracts import HandLandmarkFrame
 
 _LOG = logging.getLogger(__name__)
 
@@ -47,6 +49,12 @@ class WorkbenchController(QObject):
         self.config = window.config
         self.supervisor = supervisor
         self.settings_path = settings_path
+        self.supervisor.enable_gui_streams = True
+        self._preview_bridge = CameraPreviewBridge(self)
+        self._preview_bridge.frame_ready.connect(self._show_preview_frame)
+        self._preview_bridge.read_failed.connect(
+            lambda error: _LOG.debug("Camera preview read failed: %s", error)
+        )
         self._background = ThreadPoolExecutor(max_workers=2, thread_name_prefix="emg-workbench")
         self._startup: Future | None = None
         self._shutdown: Future | None = None
@@ -66,6 +74,7 @@ class WorkbenchController(QObject):
         self._storage_finalizing = False
         self._abort = False
         self._session_error = False
+        self._filter_epochs: list[dict] = []
 
         self._poll = QTimer(self)
         self._poll.setInterval(50)
@@ -87,12 +96,66 @@ class WorkbenchController(QObject):
         window.task_panel.start_requested.connect(self.start_session)
         window.task_panel.stop_requested.connect(self.stop_session)
         window.closing.connect(self.close)
+        window.ble_panel.sample_rate_changed.connect(self.window.waveform_monitor.set_sample_rate)
         self._refresh_controls()
 
     def start(self) -> None:
         self.window.show_notice("正在启动采集进程…")
         self._startup = self._background.submit(self.supervisor.start_all)
         self._poll.start()
+
+    def _show_preview_frame(self) -> None:
+        latest = self._preview_bridge.take_latest()
+        if latest is None:
+            return
+        header, frame = latest
+        self.window.camera_monitor.set_preview_frame(frame, header)
+
+    def _set_preview_session(self, payload: dict, started_mono_ns: int) -> None:
+        shm_name = payload.get("shm_preview_name")
+        if not shm_name:
+            return
+        self.window.camera_monitor.set_mode(
+            "discrete" if self._session.get("collection_mode") == "discrete" else "continuous"
+        )
+        self.window.camera_monitor.set_session_started(started_mono_ns)
+        self.window.camera_monitor.set_discrete_snapshot(payload.get("discrete_snapshot"))
+        self._preview_bridge.attach(
+            str(shm_name),
+            ready_event=self.supervisor.preview_ready_event,
+            started_mono_ns=started_mono_ns,
+        )
+        self._preview_bridge.trigger()
+
+    def _clear_preview_session(self) -> None:
+        self._preview_bridge.detach()
+        self.window.camera_monitor.close_monitor()
+
+    def _warmup_samples_for(self, seq_start: int) -> int:
+        applicable = [
+            epoch for epoch in self._filter_epochs
+            if int(epoch.get("sample_seq_at_change", 0)) <= seq_start
+        ]
+        if not applicable:
+            return 0
+        epoch = max(applicable, key=lambda item: int(item.get("sample_seq_at_change", 0)))
+        elapsed = max(0, seq_start - int(epoch.get("sample_seq_at_change", 0)))
+        return max(0, int(epoch.get("warmup_samples", 0)) - elapsed)
+
+    def _drain_monitor_updates(self) -> None:
+        monitor = self.window.waveform_monitor
+        for batch, warmup_samples in self.supervisor.drain_emg_gui_batches():
+            monitor.append_batch(batch, warmup_samples=warmup_samples)
+        for update in self.supervisor.drain_vision_gui_updates():
+            if isinstance(update, HandLandmarkFrame):
+                self.window.camera_monitor.set_landmarks(update)
+            elif isinstance(update, dict):
+                frame = update.get("landmark_frame")
+                if isinstance(frame, HandLandmarkFrame):
+                    self.window.camera_monitor.set_landmarks(frame)
+                self.window.camera_monitor.set_discrete_snapshot(
+                    update.get("discrete_snapshot")
+                )
 
     def _settings_changed(self) -> None:
         self._settings_dirty = True
@@ -255,6 +318,8 @@ class WorkbenchController(QObject):
         self.status_received.emit(status)
         role, event, payload = status.source_role, status.event_type, status.payload
         request = self._pending.pop(status.correlation_id, None)
+        if role == Role.P2_EMG and "filter_epochs" in payload:
+            self._filter_epochs = payload["filter_epochs"]
         if role == Role.P2_EMG and "is_connected" in payload:
             self.window.ble_panel.update_status(payload)
             self.window.emg_badge.set_value(
@@ -264,6 +329,7 @@ class WorkbenchController(QObject):
             self.window.drop_badge.set_value(str(drops), "warning" if drops else "neutral")
         if role == Role.P3_VISION and "diagnostics" in payload:
             self.window.camera_panel.update_status(payload)
+            self.window.camera_monitor.set_discrete_snapshot(payload.get("discrete_snapshot"))
             fps = payload["diagnostics"].get("capture_fps", 0.0)
             self.window.vision_badge.set_value(f"{fps:.1f} FPS" if payload["is_streaming"] else "—")
             if (
@@ -294,9 +360,12 @@ class WorkbenchController(QObject):
             elif role == Role.P4_STORAGE:
                 self._request_start(Role.P2_EMG)
             elif role == Role.P2_EMG:
+                self.window.waveform_monitor.clear()
+                self._filter_epochs = payload.get("filter_epochs", self._filter_epochs)
                 self._request_start(Role.P3_VISION)
             else:
                 self._session_clock = time.monotonic()
+                self._set_preview_session(payload, status.created_mono_ns)
                 self._state = "active"
                 self._refresh_controls()
         elif event == Event.SESSION_STOPPED:
@@ -309,6 +378,8 @@ class WorkbenchController(QObject):
                 self._return_to_idle()
             elif request == Command.STOP_SESSION and self._state == "stopping":
                 self._stops[role] = payload
+                if role == Role.P3_VISION:
+                    self._clear_preview_session()
                 self._finalize_if_ready()
 
     def _check_workers(self) -> None:
@@ -350,6 +421,7 @@ class WorkbenchController(QObject):
         if self._ready and self._shutdown is None:
             for status in self.supervisor.drain_status_events(max_items=64, retain=False):
                 self.handle_status(status)
+            self._drain_monitor_updates()
             self._check_workers()
             if self._state == "active" and time.monotonic() - self._session_clock >= 300:
                 self.stop_session()
@@ -403,6 +475,8 @@ class WorkbenchController(QObject):
             except Exception:
                 _LOG.exception("Failed to stop acquisition workers")
         self._background.shutdown(wait=False)
+        self._clear_preview_session()
+        self.window.waveform_monitor.stop()
         self._poll.stop()
         self.window.closing.disconnect(self.close)
         self.window.close_deferred = False

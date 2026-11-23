@@ -56,6 +56,10 @@ class ProcessSupervisor:
         self._status_queue: Any = self._ctx.Queue(maxsize=status_queue_maxsize)
         self._emg_data_queue: Any = self._ctx.Queue(maxsize=emg_data_queue_maxsize)
         self._vision_data_queue: Any = self._ctx.Queue(maxsize=vision_data_queue_maxsize)
+        self._emg_gui_queue: Any = self._ctx.Queue(maxsize=256)
+        self._vision_gui_queue: Any = self._ctx.Queue(maxsize=16)
+        self.preview_ready_event = self._ctx.Event()
+        self.enable_gui_streams = False
         self._workers: dict[ProcessRole, ManagedWorker] = {}
         self._heartbeat_interval_sec = heartbeat_interval_sec
         self.status_accounting = QueueAccounting(queue_name="P1.status_consumer")
@@ -80,6 +84,37 @@ class ProcessSupervisor:
     @property
     def vision_data_queue(self) -> Any:
         return self._vision_data_queue
+
+    @property
+    def emg_gui_queue(self) -> Any:
+        return self._emg_gui_queue
+
+    @property
+    def vision_gui_queue(self) -> Any:
+        return self._vision_gui_queue
+
+    def drain_emg_gui_batches(self, max_items: int = 500) -> list[tuple[EmgBatch, int]]:
+        """Drain every pending GUI batch so the waveform keeps its complete recent history."""
+        drained: list[tuple[EmgBatch, int]] = []
+        for _ in range(max_items):
+            try:
+                batch = self._emg_gui_queue.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(batch, tuple) and len(batch) == 2 and isinstance(batch[0], EmgBatch):
+                drained.append((batch[0], int(batch[1])))
+        return drained
+
+    def drain_vision_gui_updates(self, max_items: int = 64) -> list[Any]:
+        """Drain GUI-only vision results, retaining only the freshest result for overlays."""
+        latest: list[Any] = []
+        for _ in range(max_items):
+            try:
+                update = self._vision_gui_queue.get_nowait()
+            except queue.Empty:
+                break
+            latest.append(update)
+        return latest[-1:]
 
     def drain_status_events(
         self, max_items: int = 500, *, retain: bool = True
@@ -163,11 +198,15 @@ class ProcessSupervisor:
                     self._emg_data_queue
                     if role in (ProcessRole.P2_EMG, ProcessRole.P4_STORAGE)
                     else None,
-                    None,
+                    self._emg_gui_queue
+                    if self.enable_gui_streams and role == ProcessRole.P2_EMG else None,
                     self._vision_data_queue
                     if role in (ProcessRole.P3_VISION, ProcessRole.P4_STORAGE)
                     else None,
-                    None,
+                    self._vision_gui_queue
+                    if self.enable_gui_streams and role == ProcessRole.P3_VISION else None,
+                    self.preview_ready_event
+                    if self.enable_gui_streams and role == ProcessRole.P3_VISION else None,
                 ),
                 name=role.value,
                 daemon=False,
@@ -253,6 +292,8 @@ class ProcessSupervisor:
             self.drain_status_events()
             self.drain_emg_batches(max_items=5000)
             self.drain_vision_frames(max_items=5000)
+            self.drain_emg_gui_batches(max_items=5000)
+            self.drain_vision_gui_updates(max_items=5000)
             if all(not w.process.is_alive() for w in self._workers.values()):
                 break
             time.sleep(0.01)
@@ -268,6 +309,8 @@ class ProcessSupervisor:
             self.drain_status_events()
             self.drain_emg_batches(max_items=5000)
             self.drain_vision_frames(max_items=5000)
+            self.drain_emg_gui_batches(max_items=5000)
+            self.drain_vision_gui_updates(max_items=5000)
             exit_codes[role] = (
                 worker.process.exitcode if worker.process.exitcode is not None else -1
             )
@@ -280,4 +323,8 @@ class ProcessSupervisor:
         self._emg_data_queue.cancel_join_thread()
         self._vision_data_queue.close()
         self._vision_data_queue.cancel_join_thread()
+        self._emg_gui_queue.close()
+        self._emg_gui_queue.cancel_join_thread()
+        self._vision_gui_queue.close()
+        self._vision_gui_queue.cancel_join_thread()
         return exit_codes
