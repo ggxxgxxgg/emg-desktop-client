@@ -134,6 +134,28 @@ def test_s011_workbench_mode_matrix_hot_reload_and_clean_shutdown(tmp_path: Path
         _wait(lambda: len(_bundle_paths(tmp_path / "sessions")) == 4)
         _wait(task.start_button.isEnabled)
 
+        p2_heartbeats = [
+            status.payload
+            for status in observed
+            if status.source_role == ProcessRole.P2_EMG
+            and status.event_type == StatusEventType.HEARTBEAT
+        ]
+        p3_heartbeats = [
+            status.payload
+            for status in observed
+            if status.source_role == ProcessRole.P3_VISION
+            and status.event_type == StatusEventType.HEARTBEAT
+        ]
+        assert any(
+            payload.get("data_accounting", {}).get("produced", 0) > 0
+            for payload in p2_heartbeats
+        )
+        assert any(
+            payload.get("diagnostics", {}).get("captured_frames", 0) > 0
+            and payload.get("diagnostics", {}).get("inferred_frames", 0) > 0
+            for payload in p3_heartbeats
+        )
+
         bundles = _bundle_paths(tmp_path / "sessions")
         modes: list[str] = []
         video_bundles = 0
