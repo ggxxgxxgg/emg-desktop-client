@@ -375,6 +375,7 @@ class WorkbenchController(QObject):
                     and (summary := payload.get("bundle_summary"))
                 ):
                     self.window.show_notice(f"已保存实验  {Path(summary['zip_path']).name}")
+                    self.window.session_panel.refresh()
                 self._return_to_idle()
             elif request == Command.STOP_SESSION and self._state == "stopping":
                 self._stops[role] = payload

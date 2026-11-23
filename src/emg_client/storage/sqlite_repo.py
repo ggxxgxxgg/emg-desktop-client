@@ -1,0 +1,369 @@
+"""SQLite ledger for finalized local experiment bundles (REQ-007)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import sqlite3
+import zipfile
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+DB_FILENAME = "sessions.sqlite3"
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@dataclass(slots=True)
+class LocalSessionRecord:
+    session_id: str
+    bundle_path: str
+    mode: str = "continuous"
+    task: str = "free"
+    subject_id: str | None = None
+    hand_side: str = "unknown"
+    source: str = "desktop"
+    source_kind: str = "unknown"
+    producer: str = ""
+    created_utc: str | None = None
+    finalized_utc: str | None = None
+    sample_rate_hz: int = 0
+    rate_hint_fps: int = 0
+    size_bytes: int = 0
+    sha256: str = ""
+    quality: dict[str, Any] = field(default_factory=dict)
+    uploaded: bool = False
+    tags: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def quality_state(self) -> str:
+        metrics = self.quality.get("emg_quality_metrics", {})
+        if isinstance(metrics, dict) and metrics.get("quality_state"):
+            return str(metrics["quality_state"])
+        diagnostics = self.quality.get("vision_diagnostics", {})
+        if isinstance(diagnostics, dict) and diagnostics.get("latest_quality_state"):
+            return str(diagnostics["latest_quality_state"])
+        return "unknown"
+
+
+class SessionLedger:
+    """SQLite-backed session, tag, upload and cloud-mirror repository."""
+
+    def __init__(self, data_root_dir: str | Path) -> None:
+        self.data_root_dir = Path(data_root_dir)
+        self.db_path = self.data_root_dir / DB_FILENAME
+
+    def _connect(self) -> sqlite3.Connection:
+        self.data_root_dir.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(self.db_path, timeout=10.0)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("PRAGMA journal_mode = WAL")
+        return db
+
+    def initialize(self) -> None:
+        with self._connect() as db:
+            db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id TEXT PRIMARY KEY, bundle_path TEXT NOT NULL UNIQUE,
+                    subject_id TEXT, mode TEXT NOT NULL, task TEXT NOT NULL,
+                    hand_side TEXT NOT NULL, source TEXT NOT NULL, source_kind TEXT NOT NULL,
+                    producer TEXT NOT NULL, created_utc TEXT, finalized_utc TEXT,
+                    sample_rate_hz INTEGER NOT NULL DEFAULT 0,
+                    rate_hint_fps INTEGER NOT NULL DEFAULT 0,
+                    size_bytes INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '',
+                    quality_json TEXT NOT NULL DEFAULT '{}', uploaded INTEGER NOT NULL DEFAULT 0,
+                    deleted_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS tags (
+                    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                    name TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (session_id, name)
+                );
+                CREATE TABLE IF NOT EXISTS upload_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                    status TEXT NOT NULL, upload_id TEXT, bytes_sent INTEGER NOT NULL DEFAULT 0,
+                    total_bytes INTEGER NOT NULL DEFAULT 0, error TEXT, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS cloud_experiment_mirror (
+                    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+                    experiment_id TEXT, version INTEGER, payload_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sync_cursor (
+                    name TEXT PRIMARY KEY, cursor TEXT, updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_utc DESC);
+                CREATE INDEX IF NOT EXISTS idx_sessions_mode ON sessions(mode);
+                CREATE INDEX IF NOT EXISTS idx_sessions_uploaded ON sessions(uploaded);
+                """
+            )
+
+    @staticmethod
+    def _read_bundle(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+        manifest: dict[str, Any] = {}
+        quality: dict[str, Any] = {}
+        with zipfile.ZipFile(path) as bundle:
+            for name, target in (("manifest.json", manifest), ("quality.json", quality)):
+                try:
+                    payload = json.loads(bundle.read(name).decode("utf-8"))
+                except (KeyError, UnicodeDecodeError, json.JSONDecodeError):
+                    payload = {}
+                if isinstance(payload, dict):
+                    target.update(payload)
+        return manifest, quality
+
+    def register_bundle(
+        self,
+        bundle_path: str | Path,
+        *,
+        uploaded: bool | None = None,
+        finalized_utc: str | None = None,
+    ) -> LocalSessionRecord:
+        """Read a finalized ZIP and insert or update its ledger row idempotently."""
+        path = Path(bundle_path).expanduser().resolve()
+        if not path.is_file() or path.suffix.lower() != ".zip":
+            raise FileNotFoundError(f"Bundle ZIP does not exist: {path}")
+        manifest, quality = self._read_bundle(path)
+        session_id = str(manifest.get("session_id") or path.stem)
+        now = _utc_now()
+        record = LocalSessionRecord(
+            session_id=session_id,
+            bundle_path=str(path),
+            mode=str(manifest.get("mode") or "continuous"),
+            task=str(manifest.get("task") or "free"),
+            subject_id=manifest.get("subject_id"),
+            hand_side=str(manifest.get("hand_side") or "unknown"),
+            source=str(manifest.get("source") or "desktop"),
+            source_kind=str(quality.get("source_kind") or "unknown"),
+            producer=str(manifest.get("producer") or ""),
+            created_utc=manifest.get("created_utc"),
+            finalized_utc=finalized_utc or now,
+            sample_rate_hz=int(manifest.get("sample_rate_hz") or 0),
+            rate_hint_fps=int(manifest.get("rate_hint_fps") or 0),
+            size_bytes=path.stat().st_size,
+            sha256=_sha256(path),
+            quality=quality,
+            uploaded=bool(uploaded) if uploaded is not None else False,
+        )
+        self.initialize()
+        with self._connect() as db:
+            old = db.execute(
+                "SELECT uploaded FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            effective_uploaded = bool(old[0]) if uploaded is None and old else record.uploaded
+            db.execute(
+                """
+                INSERT INTO sessions (
+                    session_id, bundle_path, subject_id, mode, task, hand_side, source,
+                    source_kind, producer, created_utc, finalized_utc, sample_rate_hz,
+                    rate_hint_fps, size_bytes, sha256, quality_json, uploaded, deleted_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    bundle_path=excluded.bundle_path, subject_id=excluded.subject_id,
+                    mode=excluded.mode, task=excluded.task, hand_side=excluded.hand_side,
+                    source=excluded.source, source_kind=excluded.source_kind,
+                    producer=excluded.producer, created_utc=excluded.created_utc,
+                    finalized_utc=excluded.finalized_utc, sample_rate_hz=excluded.sample_rate_hz,
+                    rate_hint_fps=excluded.rate_hint_fps, size_bytes=excluded.size_bytes,
+                    sha256=excluded.sha256, quality_json=excluded.quality_json,
+                    uploaded=excluded.uploaded, deleted_at=NULL, updated_at=excluded.updated_at
+                """,
+                (
+                    record.session_id, record.bundle_path, record.subject_id, record.mode,
+                    record.task, record.hand_side, record.source, record.source_kind,
+                    record.producer, record.created_utc, record.finalized_utc,
+                    record.sample_rate_hz, record.rate_hint_fps, record.size_bytes,
+                    record.sha256, json.dumps(record.quality, ensure_ascii=False, sort_keys=True),
+                    int(effective_uploaded), now, now,
+                ),
+            )
+        return self.get_session(session_id) or record
+
+    def discover_bundles(self) -> list[LocalSessionRecord]:
+        records: list[LocalSessionRecord] = []
+        if not self.data_root_dir.is_dir():
+            return records
+        for path in sorted(self.data_root_dir.glob("*.zip")):
+            try:
+                records.append(self.register_bundle(path))
+            except (OSError, ValueError, zipfile.BadZipFile):
+                continue
+        return records
+
+    @staticmethod
+    def _row_to_record(row: sqlite3.Row, tags: dict[str, str] | None = None) -> LocalSessionRecord:
+        try:
+            quality = json.loads(row["quality_json"] or "{}")
+        except json.JSONDecodeError:
+            quality = {}
+        return LocalSessionRecord(
+            session_id=row["session_id"], bundle_path=row["bundle_path"],
+            subject_id=row["subject_id"], mode=row["mode"], task=row["task"],
+            hand_side=row["hand_side"], source=row["source"], source_kind=row["source_kind"],
+            producer=row["producer"], created_utc=row["created_utc"],
+            finalized_utc=row["finalized_utc"], sample_rate_hz=row["sample_rate_hz"],
+            rate_hint_fps=row["rate_hint_fps"], size_bytes=row["size_bytes"],
+            sha256=row["sha256"], quality=quality if isinstance(quality, dict) else {},
+            uploaded=bool(row["uploaded"]), tags=tags or {},
+        )
+
+    def get_session(self, session_id: str) -> LocalSessionRecord | None:
+        self.initialize()
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            tags = db.execute(
+                "SELECT name, value FROM tags WHERE session_id = ? ORDER BY name", (session_id,)
+            ).fetchall()
+            return self._row_to_record(row, {item["name"]: item["value"] for item in tags})
+
+    def list_sessions(
+        self,
+        *,
+        search: str = "",
+        mode: str | None = None,
+        uploaded: bool | None = None,
+        quality_state: str | None = None,
+        tag_name: str | None = None,
+        tag_value: str | None = None,
+    ) -> list[LocalSessionRecord]:
+        self.initialize()
+        clauses = ["deleted_at IS NULL"]
+        params: list[Any] = []
+        if search.strip():
+            needle = f"%{search.strip()}%"
+            clauses.append("(session_id LIKE ? OR subject_id LIKE ? OR task LIKE ?)")
+            params.extend([needle, needle, needle])
+        if mode:
+            clauses.append("mode = ?")
+            params.append(mode)
+        if uploaded is not None:
+            clauses.append("uploaded = ?")
+            params.append(int(uploaded))
+        if quality_state and quality_state != "all":
+            clauses.append(
+                "(json_extract(quality_json, '$.emg_quality_metrics.quality_state') = ? "
+                "OR json_extract(quality_json, '$.vision_diagnostics.latest_quality_state') = ?)"
+            )
+            params.extend([quality_state, quality_state])
+        if tag_name:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM tags t WHERE t.session_id = sessions.session_id "
+                "AND t.name = ? AND (? IS NULL OR t.value = ?))"
+            )
+            params.extend([tag_name, tag_value, tag_value])
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM sessions WHERE " + " AND ".join(clauses)
+                + " ORDER BY COALESCE(created_utc, finalized_utc) DESC, session_id",
+                params,
+            ).fetchall()
+            records: list[LocalSessionRecord] = []
+            for row in rows:
+                tags = db.execute(
+                    "SELECT name, value FROM tags WHERE session_id = ? ORDER BY name",
+                    (row["session_id"],),
+                ).fetchall()
+                records.append(
+                    self._row_to_record(row, {item["name"]: item["value"] for item in tags})
+                )
+            return records
+
+    def set_tags(self, session_id: str, tags: dict[str, str]) -> None:
+        self.initialize()
+        with self._connect() as db:
+            db.execute("DELETE FROM tags WHERE session_id = ?", (session_id,))
+            db.executemany(
+                "INSERT INTO tags(session_id, name, value) VALUES (?, ?, ?)",
+                [
+                    (session_id, str(name), str(value))
+                    for name, value in tags.items()
+                    if str(name).strip()
+                ],
+            )
+
+    def set_uploaded(self, session_id: str, uploaded: bool = True) -> None:
+        self.initialize()
+        with self._connect() as db:
+            db.execute(
+                "UPDATE sessions SET uploaded = ?, updated_at = ? WHERE session_id = ?",
+                (int(uploaded), _utc_now(), session_id),
+            )
+
+    def delete_session(self, session_id: str, *, delete_bundle: bool = True) -> bool:
+        self.initialize()
+        record = self.get_session(session_id)
+        if record is None:
+            return False
+        if delete_bundle:
+            Path(record.bundle_path).unlink(missing_ok=True)
+        with self._connect() as db:
+            db.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+        return True
+
+    def export_bundle(self, session_id: str, destination: str | Path) -> Path:
+        record = self.get_session(session_id)
+        if record is None:
+            raise KeyError(session_id)
+        source = Path(record.bundle_path)
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        target = Path(destination)
+        if target.is_dir():
+            target = target / source.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        return target
+
+    def save_upload_job(self, job_id: str, session_id: str, **fields: Any) -> None:
+        self.initialize()
+        values = {
+            key: fields[key]
+            for key in ("status", "upload_id", "bytes_sent", "total_bytes", "error")
+            if key in fields
+        }
+        values.setdefault("status", "queued")
+        with self._connect() as db:
+            db.execute(
+                """INSERT INTO upload_jobs(job_id, session_id, status, upload_id, bytes_sent,
+                    total_bytes, error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(job_id) DO UPDATE SET status=excluded.status,
+                    upload_id=excluded.upload_id, bytes_sent=excluded.bytes_sent,
+                    total_bytes=excluded.total_bytes, error=excluded.error,
+                    updated_at=excluded.updated_at""",
+                (job_id, session_id, values["status"], values.get("upload_id"),
+                 int(values.get("bytes_sent", 0)), int(values.get("total_bytes", 0)),
+                 values.get("error"), _utc_now()),
+            )
+
+    def set_sync_cursor(self, name: str, cursor: str | None) -> None:
+        self.initialize()
+        with self._connect() as db:
+            db.execute(
+                """INSERT INTO sync_cursor(name, cursor, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(name) DO UPDATE SET cursor=excluded.cursor,
+                   updated_at=excluded.updated_at""",
+                (name, cursor, _utc_now()),
+            )
+
+
+__all__ = ["DB_FILENAME", "LocalSessionRecord", "SessionLedger"]

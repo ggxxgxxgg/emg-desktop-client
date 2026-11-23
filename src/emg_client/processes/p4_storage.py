@@ -14,6 +14,7 @@ import json
 import os
 import queue
 import time
+import zipfile
 from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
@@ -48,6 +49,7 @@ from emg_client.storage.garbage_collector import (
     StorageGarbageCollector,
     StorageUsageReport,
 )
+from emg_client.storage.sqlite_repo import SessionLedger
 from emg_client.vision.contracts import HandLandmarkFrame
 from emg_client.vision.discrete_gesture import DiscreteGestureEvent
 from emg_client.vision.quality import CaptureQuality, CaptureQualityState
@@ -125,6 +127,7 @@ class P4StorageRuntime:
                 config=self._config.gc,
             )
         )
+        self._ledger = SessionLedger(self._config.data_root_dir)
 
         self.status_accounting = QueueAccounting(queue_name="P4-STORAGE->P1.status")
         self.emg_batch_accounting = QueueAccounting(queue_name="P4.emg_batches")
@@ -482,6 +485,11 @@ class P4StorageRuntime:
                 offline_backfill=payload.get("offline_backfill"),
             )
             self._last_finalize_summary = summary
+            try:
+                self._ledger.register_bundle(summary.zip_path)
+            except (OSError, ValueError, zipfile.BadZipFile):
+                # SQLite bookkeeping must never turn a finalized acquisition into a failed save.
+                pass
             if backfill_path:
                 try:
                     Path(backfill_path).unlink(missing_ok=True)
@@ -553,6 +561,7 @@ class P4StorageRuntime:
                         data_root_dir=new_cfg.data_root_dir,
                         config=new_cfg.gc,
                     )
+                    self._ledger = SessionLedger(new_cfg.data_root_dir)
                 elif "gc_config" in cmd.payload:
                     raw_gc = cmd.payload["gc_config"]
                     gc_cfg = (

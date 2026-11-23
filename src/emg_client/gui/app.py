@@ -27,6 +27,7 @@ from emg_client.gui.panels.camera_vision import CameraVisionPanel
 from emg_client.gui.panels.collection import CollectionTaskPanel
 from emg_client.gui.panels.devices import BleDevicePanel
 from emg_client.gui.panels.emg_processing import EmgProcessingPanel
+from emg_client.gui.session_management import SessionManagementPanel
 from emg_client.gui.theme import apply_widget_theme
 from emg_client.gui.waveform import EmgWaveformMonitor
 
@@ -58,6 +59,7 @@ class EmgMainWindow(QMainWindow):
         self.processing_panel = EmgProcessingPanel(self.config.emg)
         self.camera_panel = CameraVisionPanel(self.config.vision)
         self.task_panel = CollectionTaskPanel(self.config.discrete)
+        self.session_panel = SessionManagementPanel(self.config)
         self.ble_panel.sample_rate_changed.connect(self.processing_panel.set_sample_rate)
         self.ble_panel.changed.connect(self.changed)
         self.processing_panel.update_requested.connect(self.changed)
@@ -82,7 +84,10 @@ class EmgMainWindow(QMainWindow):
         management_layout.setContentsMargins(20, 20, 20, 20)
         management_layout.addWidget(_label("实验数据", "heading"))
         management_layout.addWidget(_label(f"存储目录  {self.config.data_root_dir}", "muted"))
-        management_layout.addStretch(1)
+        management_layout.addWidget(self.session_panel, 1)
+        self.pages.currentChanged.connect(
+            lambda index: self.session_panel.refresh() if index == 1 else None
+        )
         self.pages.addWidget(management)
         content = QHBoxLayout()
         content.setSpacing(0)

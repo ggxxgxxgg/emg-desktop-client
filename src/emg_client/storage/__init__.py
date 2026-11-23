@@ -38,6 +38,7 @@ from emg_client.storage.garbage_collector import (
     StorageGarbageCollector,
     StorageUsageReport,
 )
+from emg_client.storage.sqlite_repo import DB_FILENAME, LocalSessionRecord, SessionLedger
 
 # Backward-compatible constant alias
 BUNDLE_FORMAT_VERSION = BUNDLE_FILE_FORMAT
@@ -76,4 +77,7 @@ __all__ = [
     "UPLOAD_REGISTRY_FILENAME",
     "VALID_COLLECTION_MODES",
     "compute_file_sha256",
+    "DB_FILENAME",
+    "LocalSessionRecord",
+    "SessionLedger",
 ]
