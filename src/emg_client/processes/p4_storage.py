@@ -576,6 +576,7 @@ class P4StorageRuntime:
                 if "mark_uploaded_session_ids" in cmd.payload:
                     for sid in cmd.payload["mark_uploaded_session_ids"]:
                         self._gc.mark_session_uploaded(str(sid), uploaded=True)
+                        self._ledger.set_uploaded(str(sid), uploaded=True)
 
                 if cmd.payload.get("run_gc_sweep"):
                     active_ids = (
