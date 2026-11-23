@@ -1,0 +1,126 @@
+"""Exercise P1 controls against the spawned mock acquisition workers."""
+
+from __future__ import annotations
+
+import json
+import multiprocessing as mp
+import os
+import time
+from collections.abc import Callable
+from pathlib import Path
+from zipfile import ZipFile
+
+from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from emg_client.config.models import AppConfig
+from emg_client.contracts.ipc import ProcessRole, StatusEventType
+from emg_client.gui.app import EmgMainWindow
+from emg_client.gui.controller import WorkbenchController
+from emg_client.processes.supervisor import ProcessSupervisor
+
+
+def _wait(check: Callable[[], bool], timeout: float = 12.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline
+        QTest.qWait(25)
+
+
+def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    config = AppConfig(data_root_dir=str(tmp_path / "sessions"))
+    config.vision.width = 64
+    config.vision.height = 48
+    config.vision.target_fps = 30
+    config.discrete.start_pause_sec = 0.1
+    config.discrete.prepare_countdown_sec = 0.15
+    config.discrete.action_window_sec = 0.4
+    config.discrete.sub_mode = "fixed_window"
+    window = EmgMainWindow(config)
+    supervisor = ProcessSupervisor(AppConfig.from_dict(config.to_dict()))
+    controller = WorkbenchController(window, supervisor, tmp_path / "settings.json")
+    observed = []
+    controller.status_received.connect(observed.append)
+    window.show()
+    controller.start()
+
+    try:
+        task = window.task_panel
+        device = window.ble_panel
+        _wait(task.start_button.isEnabled)
+        device.sample_rate.spinbox.setValue(1500)
+        device.connect_button.click()
+        _wait(lambda: device.connect_button.text() == "断开")
+        task.mode.setCurrentIndex(task.mode.findData("discrete"))
+        task.subject_id.setText("S009-Mock")
+        task.hand_side.setCurrentIndex(task.hand_side.findData("left"))
+        task.trial_count.setValue(3)
+        task.strategy.setCurrentIndex(task.strategy.findData("sequential"))
+        task.generate_button.click()
+        assert task.trial_list.swap_rows(0, 2)
+        task.start_button.click()
+        _wait(task.stop_button.isEnabled)
+
+        processing = window.processing_panel
+        processing.rectify.setCurrentIndex(processing.rectify.findData("rms"))
+        _wait(lambda: any(
+            status.event_type == StatusEventType.CONFIG_UPDATED
+            and status.source_role == ProcessRole.P2_EMG
+            and status.payload.get("latest_epoch", {}).get("config_snapshot", {}).get(
+                "rectify_mode"
+            ) == "rms"
+            for status in observed
+        ))
+        _wait(lambda: bool(list((tmp_path / "sessions").glob("*.zip"))))
+        _wait(task.start_button.isEnabled)
+        with ZipFile(next((tmp_path / "sessions").glob("*.zip"))) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            assert manifest["mode"] == "discrete"
+            assert manifest["subject_id"] == "S009-Mock"
+            assert manifest["hand_side"] == "left"
+            assert manifest["sample_rate_hz"] == 1500
+            assert len(bundle.read("emg_raw.csv").splitlines()) > 2
+            assert "events.csv" in bundle.namelist()
+        snapshots = [
+            status.payload.get("discrete_snapshot", {})
+            for status in observed if status.source_role == ProcessRole.P3_VISION
+        ]
+        first_trial = next(snap["current_trial"] for snap in snapshots if snap.get("current_trial"))
+        assert first_trial["gesture_name"] == "前"
+
+        task.mode.setCurrentIndex(task.mode.findData("continuous"))
+        window.camera_panel.record.setChecked(True)
+        task.start_button.click()
+        _wait(task.stop_button.isEnabled)
+        _wait(lambda: any(
+            status.source_role == ProcessRole.P3_VISION
+            and status.payload.get("collection_mode") == "continuous"
+            and status.payload.get("video_recording", {}).get("written_frames", 0) > 5
+            for status in observed if status.payload.get("video_recording")
+        ))
+        task.stop_button.click()
+        _wait(lambda: len(list((tmp_path / "sessions").glob("*.zip"))) == 2)
+        _wait(task.start_button.isEnabled)
+        for artifact in (tmp_path / "sessions").glob("*.zip"):
+            with ZipFile(artifact) as bundle:
+                if json.loads(bundle.read("manifest.json"))["mode"] != "continuous":
+                    continue
+                quality = json.loads(bundle.read("quality.json"))
+                assert quality["offline_backfill_applied"]
+                assert quality["offline_backfill"]["inferred_frames"] >= 6
+                assert len(bundle.read("hand_landmarks.csv").splitlines()) >= 6
+                break
+        else:
+            raise AssertionError("Continuous session bundle was not written")
+        _wait(lambda: AppConfig.load_json(tmp_path / "settings.json").vision.record_raw_video)
+        assert AppConfig.load_json(tmp_path / "settings.json").emg.rectify_mode == "rms"
+    finally:
+        window.close()
+        _wait(lambda: not window.isVisible(), timeout=20)
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+        app.processEvents()
+    assert mp.active_children() == []

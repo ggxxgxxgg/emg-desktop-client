@@ -300,6 +300,7 @@ class SessionBundleWriter:
         source: str = DEFAULT_SOURCE,
         subject_id: str | None = None,
         default_hand_side: str = "right",
+        infer_hand_side: bool = True,
         task: str | None = None,
         notes: str | None = None,
         zip_filename: str | None = None,
@@ -338,6 +339,7 @@ class SessionBundleWriter:
         self._source = str(source).strip() or DEFAULT_SOURCE
         self._subject_id = subject_id
         self._default_hand_side = str(default_hand_side).strip().lower() or "right"
+        self._infer_hand_side = infer_hand_side
         self._task = (
             str(task).strip()
             if task is not None and str(task).strip()
@@ -748,7 +750,7 @@ class SessionBundleWriter:
 
     def resolve_hand_side(self) -> str:
         """Resolve majority handedness ('left' or 'right'), falling back to default_hand_side."""
-        if self._handedness_counts:
+        if self._infer_hand_side and self._handedness_counts:
             best_side = max(self._handedness_counts.items(), key=lambda kv: kv[1])[0]
             if best_side in ("left", "right"):
                 return best_side

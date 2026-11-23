@@ -1,21 +1,22 @@
-"""Reusable GUI component library (DEC-004: collapsible cards, metric pills, sliders, rows)."""
+"""Shared controls and status widgets used across the workbench."""
 
-from __future__ import annotations
+from emg_client.gui.components.controls import (
+    CollapsibleSectionCard,
+    DeviceSelectorRow,
+    LabeledSliderSpin,
+    MetricBadge,
+    StatusPill,
+)
+from emg_client.gui.components.trial_list import DraggableTrialListWidget
+from emg_client.gui.theme import DARK_THEME_QSS, LIGHT_THEME_QSS
 
-LIGHT_THEME_QSS = """
-QMainWindow, QWidget {
-    background-color: #F8FAFC;
-    color: #0F172A;
-    font-size: 13px;
-}
-"""
-
-DARK_THEME_QSS = """
-QMainWindow, QWidget {
-    background-color: #0F172A;
-    color: #F8FAFC;
-    font-size: 13px;
-}
-"""
-
-__all__ = ["DARK_THEME_QSS", "LIGHT_THEME_QSS"]
+__all__ = [
+    "DARK_THEME_QSS",
+    "LIGHT_THEME_QSS",
+    "CollapsibleSectionCard",
+    "DeviceSelectorRow",
+    "DraggableTrialListWidget",
+    "LabeledSliderSpin",
+    "MetricBadge",
+    "StatusPill",
+]

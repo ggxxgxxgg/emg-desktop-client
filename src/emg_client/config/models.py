@@ -35,6 +35,8 @@ class EmgConfig:
     enable_notch: bool = True
     enable_rectify: bool = False
     enable_normalize: bool = False
+    notch_strategy: str | None = None
+    rectify_mode: str | None = None
 
     def validate(self) -> None:
         if self.source_kind not in VALID_EMG_SOURCES:
@@ -61,6 +63,10 @@ class EmgConfig:
             raise ConfigValidationError(
                 f"emg.notch_freq_hz must be in [1.0, {nyquist}), got {self.notch_freq_hz}"
             )
+        if self.notch_strategy not in {None, "none", "single", "comb"}:
+            raise ConfigValidationError("Invalid EMG notch strategy")
+        if self.rectify_mode not in {None, "none", "full_wave", "rms"}:
+            raise ConfigValidationError("Invalid EMG rectification mode")
         if self.notch_q <= 0.0:
             raise ConfigValidationError(f"emg.notch_q must be positive, got {self.notch_q}")
 

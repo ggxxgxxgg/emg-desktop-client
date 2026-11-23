@@ -1,0 +1,91 @@
+"""Live controls for the EMG pipeline."""
+
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import QCheckBox, QFormLayout
+
+from emg_client.config.models import EmgConfig
+from emg_client.emg.filter_config import EmgPipelineConfig
+from emg_client.gui.components import CollapsibleSectionCard, LabeledSliderSpin
+from emg_client.gui.panels.controls import combo
+
+
+class EmgProcessingPanel(CollapsibleSectionCard):
+    update_requested = Signal(object)
+
+    def __init__(self, config: EmgConfig):
+        super().__init__("EMG 预处理", "实时")
+        self.config = config
+        self.bandpass = QCheckBox("启用带通")
+        self.bandpass.setChecked(config.enable_bandpass)
+        self.normalize = QCheckBox("启用归一化")
+        self.normalize.setChecked(config.enable_normalize)
+        self.order = LabeledSliderSpin("带通阶数", 1, 10, config.bandpass_order)
+        self.lowcut = LabeledSliderSpin(
+            "低截止频率", 0.1, 999.8, config.bandpass_low_hz, decimals=1, suffix=" Hz"
+        )
+        self.highcut = LabeledSliderSpin(
+            "高截止频率", 0.2, 999.9, config.bandpass_high_hz, decimals=1, suffix=" Hz"
+        )
+        self.notch = combo(
+            "陷波策略", (("关闭", "none"), ("单频", "single"), ("梳状", "comb")),
+            config.notch_strategy or ("comb" if config.enable_notch else "none"),
+        )
+        self.notch_freq = combo(
+            "工频", (("50 Hz", 50.0), ("60 Hz", 60.0)), config.notch_freq_hz
+        )
+        if self.notch_freq.currentIndex() < 0:
+            self.notch_freq.addItem(f"{config.notch_freq_hz:g} Hz", config.notch_freq_hz)
+            self.notch_freq.setCurrentIndex(self.notch_freq.count() - 1)
+        self.rectify = combo(
+            "整流方式", (("关闭", "none"), ("全波", "full_wave"), ("均方根 (RMS)", "rms")),
+            config.rectify_mode or ("full_wave" if config.enable_rectify else "none"),
+        )
+        form = QFormLayout()
+        form.addRow("陷波策略", self.notch)
+        form.addRow("工频", self.notch_freq)
+        form.addRow("整流方式", self.rectify)
+        self.body_layout.addWidget(self.bandpass)
+        for control in (self.order, self.lowcut, self.highcut):
+            self.body_layout.addWidget(control)
+            control.value_changed.connect(self._update)
+        self.body_layout.addLayout(form)
+        self.body_layout.addWidget(self.normalize)
+        for control in (self.notch, self.notch_freq, self.rectify):
+            control.currentIndexChanged.connect(self._update)
+        for control in (self.bandpass, self.normalize):
+            control.toggled.connect(self._update)
+        self._set_limits()
+
+    def set_sample_rate(self, rate: int) -> None:
+        self.config.sample_rate_hz = rate
+        self._update()
+
+    def _set_limits(self) -> None:
+        notch = self.notch.currentData()
+        hz = self.notch_freq.currentData()
+        limit = self.config.sample_rate_hz / 2 - 5.0
+        min_high = min(hz, limit) if notch == "comb" else 0.2
+        if self.lowcut.value() >= limit:
+            self.lowcut.set_range(0.1, limit - 0.1)
+        self.highcut.set_range(max(min_high, round(self.lowcut.value() + 0.1, 1)), limit)
+        self.lowcut.set_range(0.1, round(self.highcut.value() - 0.1, 1))
+        self.highcut.set_range(max(min_high, round(self.lowcut.value() + 0.1, 1)), limit)
+        self.notch_freq.setEnabled(notch != "none")
+        for control in (self.order, self.lowcut, self.highcut):
+            control.setEnabled(self.bandpass.isChecked())
+
+    def _update(self) -> None:
+        self._set_limits()
+        cfg = self.config
+        cfg.enable_bandpass = self.bandpass.isChecked()
+        cfg.bandpass_order = int(self.order.value())
+        cfg.bandpass_low_hz = float(self.lowcut.value())
+        cfg.bandpass_high_hz = float(self.highcut.value())
+        cfg.notch_strategy = self.notch.currentData()
+        cfg.enable_notch = cfg.notch_strategy != "none"
+        cfg.notch_freq_hz = self.notch_freq.currentData()
+        cfg.rectify_mode = self.rectify.currentData()
+        cfg.enable_rectify = cfg.rectify_mode != "none"
+        cfg.enable_normalize = self.normalize.isChecked()
+        pipeline = EmgPipelineConfig.from_emg_config(cfg)
+        self.update_requested.emit({"pipeline_config": pipeline.to_dict()})

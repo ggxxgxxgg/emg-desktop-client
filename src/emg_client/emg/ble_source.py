@@ -385,6 +385,18 @@ class BleakGattTransport(BleGattTransport):
             except Exception:
                 pass
 
+    def close(self) -> None:
+        """Release the worker-owned asyncio loop after the final disconnect."""
+        self.disconnect()
+        with self._lock:
+            loop, thread = self._loop, self._loop_thread
+            self._loop = None
+            self._loop_thread = None
+        if loop is not None and thread is not None:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join()
+            loop.close()
+
     def is_connected(self) -> bool:
         client = self._client
         return bool(client is not None and getattr(client, "is_connected", False))
@@ -770,6 +782,10 @@ class BleakEmgSource(EmgDeviceSource):
     def phase(self) -> BleConnectionPhase:
         return self._link_diagnostics.phase
 
+    def cache_discovered_device(self, device: BleDiscoveredDevice) -> None:
+        """Reuse a device descriptor scanned by the worker on this transport."""
+        self._discovered_cache[device.device_id] = device
+
     def discover_devices(self, timeout_s: float | None = None) -> list[BleDiscoveredDevice]:
         """Discover nearby BLE devices prioritizing FADE/FADD service UUIDs over name."""
         prev_phase = self._link_diagnostics.phase
@@ -789,7 +805,7 @@ class BleakEmgSource(EmgDeviceSource):
                 ble_adapter=self._ble_adapter,
             )
             for dev in ranked:
-                self._discovered_cache[dev.device_id] = dev
+                self.cache_discovered_device(dev)
             return ranked
         finally:
             if self._link_diagnostics.phase == BleConnectionPhase.SCANNING:

@@ -1,0 +1,409 @@
+"""Drive the acquisition workers from the desktop workbench."""
+
+from __future__ import annotations
+
+import json
+import logging
+import queue
+import time
+import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QIODevice, QObject, QSaveFile, QTimer, Signal
+
+from emg_client.contracts.ipc import ControlCommandType as Command
+from emg_client.contracts.ipc import ProcessRole as Role
+from emg_client.contracts.ipc import StatusEvent
+from emg_client.contracts.ipc import StatusEventType as Event
+from emg_client.gui.app import EmgMainWindow
+from emg_client.platform_adapters.registry import get_platform_bundle
+from emg_client.processes.supervisor import ProcessSupervisor
+
+_LOG = logging.getLogger(__name__)
+
+
+def _save_settings(path: Path, snapshot: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = (json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n").encode()
+    output = QSaveFile(str(path))
+    if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+        raise OSError(output.errorString())
+    if output.write(content) != len(content) or not output.commit():
+        raise OSError(output.errorString())
+
+
+class WorkbenchController(QObject):
+    """Translate UI actions to nonblocking IPC and consume worker acknowledgements."""
+
+    status_received = Signal(object)
+
+    def __init__(
+        self, window: EmgMainWindow, supervisor: ProcessSupervisor, settings_path: Path | None,
+    ) -> None:
+        super().__init__(window)
+        self.window = window
+        self.config = window.config
+        self.supervisor = supervisor
+        self.settings_path = settings_path
+        self._background = ThreadPoolExecutor(max_workers=2, thread_name_prefix="emg-workbench")
+        self._startup: Future | None = None
+        self._shutdown: Future | None = None
+        self._camera_scan: Future | None = None
+        self._settings_write: Future | None = None
+        self._settings_dirty = False
+        self._ready = False
+        self._failed_roles: set[Role] = set()
+        self._closing = False
+        self._state = "idle"
+        self._session: dict[str, Any] = {}
+        self._session_clock = 0.0
+        self._pending: dict[str, Command] = {}
+        self._device_busy = False
+        self._filter_payload: dict | None = None
+        self._stops: dict[Role, dict] = {}
+        self._storage_finalizing = False
+        self._abort = False
+        self._session_error = False
+
+        self._poll = QTimer(self)
+        self._poll.setInterval(50)
+        self._poll.timeout.connect(self.poll)
+        self._save_timer = QTimer(self)
+        self._save_timer.setInterval(350)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.timeout.connect(self._save)
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setInterval(60)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.timeout.connect(self._send_filter)
+
+        window.changed.connect(self._settings_changed)
+        window.processing_panel.update_requested.connect(self._queue_filter)
+        window.ble_panel.connection_requested.connect(self._configure_device)
+        window.ble_panel.scan_requested.connect(self._discover_ble)
+        window.camera_panel.scan_requested.connect(self._discover_cameras)
+        window.task_panel.start_requested.connect(self.start_session)
+        window.task_panel.stop_requested.connect(self.stop_session)
+        window.closing.connect(self.close)
+        self._refresh_controls()
+
+    def start(self) -> None:
+        self.window.show_notice("正在启动采集进程…")
+        self._startup = self._background.submit(self.supervisor.start_all)
+        self._poll.start()
+
+    def _settings_changed(self) -> None:
+        self._settings_dirty = True
+        self._save_timer.start()
+
+    def _save(self) -> None:
+        if not self.settings_path or not self._settings_dirty:
+            return
+        if self._settings_write is not None:
+            return
+        self._settings_dirty = False
+        self._settings_write = self._background.submit(
+            _save_settings, self.settings_path, self.config.to_dict(),
+        )
+
+    def _discover_cameras(self) -> None:
+        if self._camera_scan is None and not self._closing:
+            self.window.camera_panel.device_row.refresh.setEnabled(False)
+            self._camera_scan = self._background.submit(
+                lambda: get_platform_bundle().camera.discover_devices()
+            )
+
+    def _request(self, role: Role, command: Command, payload: dict | None = None) -> str:
+        request = self.supervisor.send_command(role, command, payload, timeout_sec=0)
+        self._pending[request] = command
+        return request
+
+    def _request_device(self, command: Command, payload: dict | None = None) -> None:
+        if not self._ready or self._device_busy or self._state != "idle":
+            return
+        try:
+            self._request(Role.P2_EMG, command, payload)
+        except (RuntimeError, queue.Full) as exc:
+            self.window.show_notice(f"设备操作失败。{exc}", error=True)
+            return
+        self._device_busy = True
+        self._refresh_controls()
+
+    def _discover_ble(self) -> None:
+        self._request_device(Command.DISCOVER_DEVICES)
+
+    def _configure_device(self, payload: dict) -> None:
+        self._request_device(Command.CONFIGURE_DEVICE, payload)
+
+    def _queue_filter(self, payload: dict) -> None:
+        self._filter_payload = payload
+        self._filter_timer.start()
+
+    def _send_filter(self) -> None:
+        if not self._ready or self._filter_payload is None or self._closing or self._failed_roles:
+            return
+        if Command.UPDATE_CONFIG in self._pending.values():
+            return
+        try:
+            self._request(Role.P2_EMG, Command.UPDATE_CONFIG, self._filter_payload)
+        except queue.Full:
+            self._filter_timer.start()
+        except RuntimeError as exc:
+            self.window.show_notice(str(exc), error=True)
+        else:
+            self._filter_payload = None
+
+    def _refresh_controls(self) -> None:
+        idle = self._state == "idle"
+        blocked = not self._ready or self._closing or self._failed_roles
+        self.window.task_panel.set_active(
+            self._state == "active", pending=blocked or self._device_busy or not (
+                idle or self._state == "active"
+            ),
+        )
+        self.window.ble_panel.set_busy(blocked or self._device_busy)
+        self.window.ble_panel.set_locked(not idle)
+        self.window.camera_panel.set_locked(not idle or self._closing)
+        text, tone = {
+            "idle": ("待采集", "neutral"),
+            "starting": ("正在启动", "warning"),
+            "active": ("采集中", "positive"),
+            "stopping": ("正在保存", "warning"),
+        }[self._state]
+        self.window.session_badge.set_status(text, tone)
+
+    def start_session(self, payload: dict) -> None:
+        if not self._ready or self._closing or self._device_busy or self._state != "idle":
+            return
+        if self.config.emg.source_kind == "ble" and not self.config.emg.target_device_id:
+            self.window.show_notice("请先扫描并选择蓝牙腕带。", error=True)
+            self.window.ble_panel.set_expanded(True)
+            return
+        self.window.show_notice("")
+        self._session = {
+            **payload,
+            "infer_hand_side": False,
+            "session_id": uuid.uuid4().hex,
+            "sample_rate_hz": self.config.emg.sample_rate_hz,
+            "rate_hint_fps": self.config.vision.target_fps,
+            "data_root_dir": self.config.data_root_dir,
+        }
+        self._state = "starting"
+        self._abort = False
+        self._session_error = False
+        self._refresh_controls()
+        self._request_start(Role.P4_STORAGE)
+
+    def _request_start(self, role: Role) -> None:
+        payload = dict(self._session)
+        # Each producer receives the current settings even if it was already idle and connected.
+        if role in (Role.P2_EMG, Role.P3_VISION):
+            payload["config"] = self.config.to_dict()
+        try:
+            self._request(role, Command.START_SESSION, payload)
+        except (RuntimeError, queue.Full) as exc:
+            self.window.show_notice(f"启动失败。{exc}", error=True)
+            self._finish_session(abort=True)
+
+    def stop_session(self) -> None:
+        if self._state == "active":
+            self._finish_session()
+
+    def _finish_session(self, *, abort: bool = False) -> None:
+        self._state = "stopping"
+        self._abort = abort
+        self._stops = {}
+        self._refresh_controls()
+        for role in (Role.P2_EMG, Role.P3_VISION):
+            try:
+                self._request(role, Command.STOP_SESSION)
+            except (RuntimeError, queue.Full) as exc:
+                self.window.show_notice(f"无法停止 {role.value}。{exc}", error=True)
+                self._session_error = True
+                self._stops[role] = {}
+        self._finalize_if_ready()
+
+    def _finalize_if_ready(self) -> None:
+        if self._storage_finalizing or len(self._stops) != 2:
+            return
+        emg = self._stops[Role.P2_EMG]
+        vision = self._stops[Role.P3_VISION]
+        payload = {
+            "abort_session": self._abort,
+            "emg_quality_metrics": emg.get("quality_metrics"),
+            "filter_epochs": emg.get("filter_epochs"),
+            "vision_diagnostics": vision.get("diagnostics"),
+            "video_recording": vision.get("video_recording"),
+            "offline_backfill": vision.get("offline_backfill"),
+            "backfill_frames_path": vision.get("backfill_frames_path"),
+        }
+        self._storage_finalizing = True
+        try:
+            self._request(Role.P4_STORAGE, Command.STOP_SESSION, payload)
+        except (RuntimeError, queue.Full) as exc:
+            self.window.show_notice(f"保存失败。{exc}", error=True)
+            self._return_to_idle()
+
+    def _return_to_idle(self) -> None:
+        self._storage_finalizing = False
+        self._state = "idle"
+        self._refresh_controls()
+
+    def handle_status(self, status: StatusEvent) -> None:
+        self.status_received.emit(status)
+        role, event, payload = status.source_role, status.event_type, status.payload
+        request = self._pending.pop(status.correlation_id, None)
+        if role == Role.P2_EMG and "is_connected" in payload:
+            self.window.ble_panel.update_status(payload)
+            self.window.emg_badge.set_value(
+                self.window.ble_panel.rate.text().removeprefix("到达率 ")
+            )
+            drops = payload.get("sample_accounting", {}).get("drop_overflow", 0)
+            self.window.drop_badge.set_value(str(drops), "warning" if drops else "neutral")
+        if role == Role.P3_VISION and "diagnostics" in payload:
+            self.window.camera_panel.update_status(payload)
+            fps = payload["diagnostics"].get("capture_fps", 0.0)
+            self.window.vision_badge.set_value(f"{fps:.1f} FPS" if payload["is_streaming"] else "—")
+            if (
+                self._state == "active"
+                and self._session.get("collection_mode") == "discrete"
+                and payload.get("session_id") == self._session.get("session_id")
+                and payload.get("discrete_snapshot", {}).get("session_completed")
+            ):
+                self.stop_session()
+        if request in (Command.DISCOVER_DEVICES, Command.CONFIGURE_DEVICE):
+            self._device_busy = False
+            self._refresh_controls()
+        if request == Command.UPDATE_CONFIG and self._filter_payload is not None:
+            self._filter_timer.start()
+        if event == Event.ERROR:
+            self.window.show_notice(payload.get("error", "采集进程报告错误。"), error=True)
+            if request == Command.START_SESSION and self._state == "starting":
+                self._finish_session(abort=True)
+            elif request == Command.STOP_SESSION and role == Role.P4_STORAGE:
+                self._return_to_idle()
+            elif self._state == "stopping":
+                self._session_error = True
+        elif event == Event.DEVICES_DISCOVERED and role == Role.P2_EMG:
+            self.window.ble_panel.set_devices(payload.get("devices", []))
+        elif event == Event.SESSION_STARTED and request == Command.START_SESSION:
+            if self._closing:
+                self._finish_session(abort=True)
+            elif role == Role.P4_STORAGE:
+                self._request_start(Role.P2_EMG)
+            elif role == Role.P2_EMG:
+                self._request_start(Role.P3_VISION)
+            else:
+                self._session_clock = time.monotonic()
+                self._state = "active"
+                self._refresh_controls()
+        elif event == Event.SESSION_STOPPED:
+            if role == Role.P4_STORAGE and request == Command.STOP_SESSION:
+                if (
+                    not self._session_error and not self._failed_roles
+                    and (summary := payload.get("bundle_summary"))
+                ):
+                    self.window.show_notice(f"已保存实验  {Path(summary['zip_path']).name}")
+                self._return_to_idle()
+            elif request == Command.STOP_SESSION and self._state == "stopping":
+                self._stops[role] = payload
+                self._finalize_if_ready()
+
+    def _check_workers(self) -> None:
+        dead = {role for role, worker in self.supervisor.workers.items()
+                if worker.process.exitcode is not None}
+        if dead <= self._failed_roles:
+            return
+        self._failed_roles = dead
+        roles = ", ".join(sorted(role.value for role in dead))
+        self.window.show_notice(f"采集进程已退出（{roles}）。请重启客户端。", error=True)
+        if self._state in ("starting", "active"):
+            self._finish_session(abort=self._state == "starting")
+        elif self._state == "stopping":
+            for role in (Role.P2_EMG, Role.P3_VISION):
+                if role in dead:
+                    self._stops[role] = {}
+            if Role.P4_STORAGE in dead:
+                self._return_to_idle()
+            elif not self._storage_finalizing:
+                self._finalize_if_ready()
+        self._refresh_controls()
+
+    def poll(self) -> None:
+        if self._startup is not None and self._startup.done():
+            try:
+                self._startup.result()
+            except Exception as exc:
+                _LOG.exception("Failed to start acquisition workers")
+                self.window.show_notice(f"启动采集进程失败。{exc}", error=True)
+            else:
+                self._ready = True
+                self.window.show_notice("")
+                self._send_filter()
+                if self.config.vision.source_kind == "synthetic":
+                    self._discover_cameras()
+            self._startup = None
+            self._refresh_controls()
+
+        if self._ready and self._shutdown is None:
+            for status in self.supervisor.drain_status_events(max_items=64, retain=False):
+                self.handle_status(status)
+            self._check_workers()
+            if self._state == "active" and time.monotonic() - self._session_clock >= 300:
+                self.stop_session()
+
+        if self._camera_scan is not None and self._camera_scan.done():
+            try:
+                self.window.camera_panel.set_devices(self._camera_scan.result())
+            except Exception as exc:
+                self.window.show_notice(f"扫描摄像头失败。{exc}", error=True)
+            self._camera_scan = None
+            self.window.camera_panel.device_row.refresh.setEnabled(True)
+
+        if self._settings_write is not None and self._settings_write.done():
+            try:
+                self._settings_write.result()
+            except OSError as exc:
+                self.window.show_notice(f"保存设置失败。{exc}", error=True)
+                _LOG.warning("Failed to save settings: %s", exc)
+            self._settings_write = None
+            if self._closing or not self._save_timer.isActive():
+                self._save()
+        if self._closing:
+            self._complete_close()
+
+    def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self.window.close_deferred = True
+        self._save_timer.stop()
+        self._save()
+        if self._state == "active":
+            self.stop_session()
+        self._refresh_controls()
+        self._complete_close()
+
+    def _complete_close(self) -> None:
+        if (
+            self._startup is not None or self._settings_write is not None
+            or self._camera_scan is not None or self._state != "idle"
+        ):
+            return
+        if self._ready and self._shutdown is None:
+            self._shutdown = self._background.submit(self.supervisor.shutdown_all)
+            return
+        if self._shutdown is not None:
+            if not self._shutdown.done():
+                return
+            try:
+                self._shutdown.result()
+            except Exception:
+                _LOG.exception("Failed to stop acquisition workers")
+        self._background.shutdown(wait=False)
+        self._poll.stop()
+        self.window.closing.disconnect(self.close)
+        self.window.close_deferred = False
+        QTimer.singleShot(0, self.window.close)

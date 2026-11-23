@@ -81,7 +81,9 @@ class ProcessSupervisor:
     def vision_data_queue(self) -> Any:
         return self._vision_data_queue
 
-    def drain_status_events(self, max_items: int = 500) -> list[StatusEvent]:
+    def drain_status_events(
+        self, max_items: int = 500, *, retain: bool = True
+    ) -> list[StatusEvent]:
         """Drain pending status events from worker processes to prevent feeder-thread deadlock."""
         drained: list[StatusEvent] = []
         for _ in range(max_items):
@@ -91,7 +93,8 @@ class ProcessSupervisor:
                 break
             if isinstance(event, StatusEvent):
                 self.status_accounting.record_get(1)
-                self.received_events.append(event)
+                if retain:
+                    self.received_events.append(event)
                 drained.append(event)
         return drained
 
@@ -193,6 +196,8 @@ class ProcessSupervisor:
         role: ProcessRole,
         command_type: ControlCommandType,
         payload: dict[str, Any] | None = None,
+        *,
+        timeout_sec: float = 1.0,
     ) -> str:
         """Enqueue a control command to a target worker process."""
         worker = self._workers.get(role)
@@ -205,7 +210,7 @@ class ProcessSupervisor:
             command_id=command_id,
             payload=payload or {},
         )
-        worker.cmd_queue.put(cmd, timeout=1.0)
+        worker.cmd_queue.put(cmd, block=timeout_sec > 0, timeout=timeout_sec)
         return command_id
 
     def ping_all(self, timeout_sec: float = 5.0) -> dict[ProcessRole, StatusEvent]:

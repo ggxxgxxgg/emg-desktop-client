@@ -10,12 +10,16 @@ into `<session_id>.partial/`, atomically finalizes flat `emg_session_bundle_v1` 
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import time
+from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from emg_client.config.models import (
     AppConfig,
@@ -46,7 +50,21 @@ from emg_client.storage.garbage_collector import (
 )
 from emg_client.vision.contracts import HandLandmarkFrame
 from emg_client.vision.discrete_gesture import DiscreteGestureEvent
+from emg_client.vision.quality import CaptureQuality, CaptureQualityState
 from emg_client.vision.time_alignment import EmgTimeAnchorBuffer
+
+
+def _iter_backfilled_frames(path: Path) -> Iterator[HandLandmarkFrame]:
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            fields = json.loads(line)
+            for key in ("world_landmarks_m", "norm_landmarks_xy"):
+                if fields[key] is not None:
+                    fields[key] = np.asarray(fields[key], dtype=np.float64)
+            quality = fields["quality"]
+            quality["state"] = CaptureQualityState(quality["state"])
+            fields["quality"] = CaptureQuality(**quality)
+            yield HandLandmarkFrame(**fields)
 
 
 class P4StorageRuntime:
@@ -425,6 +443,7 @@ class P4StorageRuntime:
             source=str(payload.get("source", self._config.cloud.source or DEFAULT_SOURCE)),
             subject_id=payload.get("subject_id"),
             default_hand_side=str(payload.get("hand_side", "right")),
+            infer_hand_side=bool(payload.get("infer_hand_side", True)),
             task=payload.get("task"),
             notes=payload.get("notes"),
             zip_filename=payload.get("zip_filename"),
@@ -442,12 +461,17 @@ class P4StorageRuntime:
         self.drain_all_queues()
         summary: BundleFinalizeSummary | None = None
         if self._writer is not None and not self._writer.is_finalized:
-            if (
-                "backfilled_frames" in payload
-                and payload["backfilled_frames"] is not None
-                and self._collection_mode == "continuous"
-            ):
-                self._writer.replace_hand_landmarks(payload["backfilled_frames"])
+            if payload.get("abort_session"):
+                self._writer.abort(clean_partial=True)
+                self._session_active = False
+                self._writer = None
+                return None
+            backfill_path = payload.get("backfill_frames_path")
+            if self._collection_mode == "continuous":
+                if backfill_path:
+                    self._writer.replace_hand_landmarks(_iter_backfilled_frames(Path(backfill_path)))
+                elif payload.get("backfilled_frames") is not None:
+                    self._writer.replace_hand_landmarks(payload["backfilled_frames"])
 
             summary = self._writer.finalize(
                 emg_quality_metrics=payload.get("emg_quality_metrics"),
@@ -458,6 +482,11 @@ class P4StorageRuntime:
                 offline_backfill=payload.get("offline_backfill"),
             )
             self._last_finalize_summary = summary
+            if backfill_path:
+                try:
+                    Path(backfill_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         self._session_active = False
         self._writer = None

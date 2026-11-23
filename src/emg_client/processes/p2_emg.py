@@ -17,7 +17,7 @@ from emg_client.contracts.ipc import (
     StatusEvent,
     StatusEventType,
 )
-from emg_client.emg.ble_source import BleakEmgSource
+from emg_client.emg.ble_source import BleakEmgSource, BleakGattTransport, BleDiscoveredDevice
 from emg_client.emg.contracts import BleConstants, BleDeviceConfig, EmgBatch
 from emg_client.emg.filter_config import EmgPipelineConfig, FilterEpochEvent
 from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID, MockEmgSource
@@ -34,6 +34,7 @@ def build_emg_source_from_config(
     ble_adapter: BleAdapter | None = None,
     realtime_pacing: bool = True,
     segments_per_packet: int = 10,
+    ble_transport: BleakGattTransport | None = None,
 ) -> EmgDeviceSource:
     """Instantiate MockEmgSource or BleakEmgSource from top-level EmgConfig."""
     adapter = ble_adapter or get_platform_bundle().ble
@@ -54,6 +55,7 @@ def build_emg_source_from_config(
             sample_rate_hz=emg_cfg.sample_rate_hz,
             ble_config=ble_cfg,
             ble_adapter=adapter,
+            transport=ble_transport,
         )
     raise ConfigValidationError(f"Unsupported emg.source_kind: {emg_cfg.source_kind!r}")
 
@@ -94,6 +96,10 @@ class P2EmgRuntime:
         self._pid = os.getpid() if pid is None else int(pid)
         self._role = ProcessRole.P2_EMG
         self._bundle = get_platform_bundle()
+        self._realtime_mock_pacing = realtime_mock_pacing
+        self._segments_per_packet = segments_per_packet
+        self._ble_transport = BleakGattTransport(self._bundle.ble)
+        self._ble_devices: dict[str, BleDiscoveredDevice] = {}
 
         self._source: EmgDeviceSource = (
             source
@@ -103,6 +109,7 @@ class P2EmgRuntime:
                 ble_adapter=self._bundle.ble,
                 realtime_pacing=realtime_mock_pacing,
                 segments_per_packet=segments_per_packet,
+                ble_transport=self._ble_transport,
             )
         )
         self._pipeline: EmgPipeline = (
@@ -265,6 +272,76 @@ class P2EmgRuntime:
 
         return EmgPipelineConfig.from_emg_config(self._config.emg)
 
+    def _configure_source(self, config: EmgConfig) -> None:
+        config.validate()
+        pipeline_config = EmgPipelineConfig.from_emg_config(config)
+        target_id = config.target_device_id or (
+            DEFAULT_MOCK_DEVICE_ID if config.source_kind == "mock" else "AA:BB:CC:DD:EE:01"
+        )
+        target_id = self._bundle.ble.normalize_device_id(target_id)
+        current = self._source
+        if (current.source_kind, current.device_id, current.sample_rate_hz) != (
+            config.source_kind, target_id, config.sample_rate_hz
+        ):
+            candidate = build_emg_source_from_config(
+                config,
+                ble_adapter=self._bundle.ble,
+                realtime_pacing=self._realtime_mock_pacing,
+                segments_per_packet=self._segments_per_packet,
+                ble_transport=self._ble_transport,
+            )
+            if isinstance(candidate, BleakEmgSource):
+                discovered = self._ble_devices.get(candidate.device_id)
+                if discovered is not None:
+                    candidate.cache_discovered_device(discovered)
+            current.disconnect()
+            self._source = candidate
+        if self._pipeline.config != pipeline_config:
+            self._pipeline.update_config(pipeline_config)
+        self._config.emg = config
+
+    def _connect_source(self) -> None:
+        if self._source.is_connected:
+            return
+        try:
+            self._source.connect()
+        except Exception:
+            # Phase 1 can fail after the underlying GATT link is established.
+            self._source.disconnect()
+            raise
+
+    def _discover_devices(self) -> list[dict[str, Any]]:
+        source = self._source
+        if not isinstance(source, BleakEmgSource):
+            source = BleakEmgSource(ble_adapter=self._bundle.ble, transport=self._ble_transport)
+        devices = source.discover_devices()
+        self._ble_devices = {device.device_id: device for device in devices}
+        return [
+            {"device_id": device.device_id, "name": device.name, "rssi": device.rssi}
+            for device in devices
+        ]
+
+    def _handle_device_command(self, cmd: ControlCommand) -> None:
+        try:
+            if self._session_active:
+                raise RuntimeError("Stop collection before changing device settings")
+            if cmd.command_type == ControlCommandType.DISCOVER_DEVICES:
+                devices = self._discover_devices()
+                event = StatusEventType.DEVICES_DISCOVERED
+                payload = self.build_telemetry_payload(devices=devices)
+            else:
+                if cmd.payload["connect"]:
+                    self._configure_source(EmgConfig(**cmd.payload["emg_config"]))
+                    self._connect_source()
+                else:
+                    self._source.disconnect()
+                event = StatusEventType.DEVICE_CONFIGURED
+                payload = self.build_telemetry_payload()
+        except Exception as exc:
+            event = StatusEventType.ERROR
+            payload = self.build_telemetry_payload(error=f"EMG device operation failed: {exc}")
+        self.emit_status(event, correlation_id=cmd.command_id, payload=payload)
+
     def handle_command(self, cmd: ControlCommand) -> bool:
         """Process a single ControlCommand. Returns False when SHUTDOWN is processed."""
         if cmd.command_type == ControlCommandType.PING:
@@ -281,10 +358,17 @@ class P2EmgRuntime:
             )
             return True
 
+        if cmd.command_type in (
+            ControlCommandType.DISCOVER_DEVICES, ControlCommandType.CONFIGURE_DEVICE
+        ):
+            self._handle_device_command(cmd)
+            return True
+
         if cmd.command_type == ControlCommandType.START_SESSION:
             try:
-                if not self._source.is_connected:
-                    self._source.connect()
+                if "config" in cmd.payload:
+                    self._configure_source(AppConfig.from_dict(cmd.payload["config"]).emg)
+                self._connect_source()
                 if cmd.payload.get("reset_pipeline", False):
                     self._pipeline.reset()
                 self._pipeline.sync_sample_rate(self._source.sample_rate_hz)
@@ -346,12 +430,11 @@ class P2EmgRuntime:
 
         if cmd.command_type == ControlCommandType.SHUTDOWN:
             try:
-                if self._source.is_streaming:
-                    self._source.stop_stream()
-                if self._source.is_connected:
-                    self._source.disconnect()
+                self._source.disconnect()
             except Exception:
                 pass
+            finally:
+                self._ble_transport.close()
             self._session_active = False
             self.emit_status(
                 StatusEventType.SHUTTING_DOWN,

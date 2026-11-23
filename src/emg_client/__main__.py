@@ -37,7 +37,24 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     logger = configure_process_logging(process_role="P1-GUI")
 
-    config = AppConfig.load_json(args.config) if args.config else AppConfig()
+    if args.headless_smoke:
+        config = AppConfig.load_json(args.config) if args.config else AppConfig()
+    else:
+        from PySide6.QtCore import QStandardPaths
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication([sys.argv[0]])
+        app.setApplicationName("emg-desktop-client")
+        location = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.AppConfigLocation
+        )
+        settings_path = Path(location) / "settings.json"
+        config_path = args.config or settings_path
+        if args.config or config_path.exists():
+            config = AppConfig.load_json(config_path)
+        else:
+            config = AppConfig()
+
     bundle = get_platform_bundle()
     accel = bundle.accelerator.resolve(
         preference=config.vision.accelerator_preference,
@@ -70,13 +87,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    from PySide6.QtWidgets import QApplication
-
     from emg_client.gui.app import EmgMainWindow
+    from emg_client.gui.controller import WorkbenchController
+    from emg_client.processes.supervisor import ProcessSupervisor
 
-    app = QApplication(sys.argv)
     window = EmgMainWindow(config=config)
+    supervisor = ProcessSupervisor(config=AppConfig.from_dict(config.to_dict()))
+    controller = WorkbenchController(window, supervisor, settings_path if not args.config else None)
     window.show()
+    controller.start()
     return int(app.exec())
 
 

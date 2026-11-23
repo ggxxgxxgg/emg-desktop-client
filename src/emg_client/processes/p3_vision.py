@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -41,7 +43,11 @@ from emg_client.vision.contracts import (
     VisionFramePacket,
     VisionStreamDiagnostics,
 )
-from emg_client.vision.discrete_gesture import DiscreteGestureEvent, DiscreteTrialPlan
+from emg_client.vision.discrete_gesture import (
+    DiscreteGestureEvent,
+    DiscreteTrialItem,
+    DiscreteTrialPlan,
+)
 from emg_client.vision.gesture_state_machine import (
     DiscreteGestureStateMachine,
     DiscreteUiSnapshot,
@@ -61,6 +67,14 @@ from emg_client.vision.time_alignment import EmgTimeAnchorBuffer
 from emg_client.vision.video_recorder import (
     StreamingVideoRecorder,
     VideoRecordingSummary,
+)
+
+_CAMERA_CONFIG = (
+    "source_kind", "camera_id", "device_index", "device_path",
+    "width", "height", "target_fps", "prefer_mjpeg",
+)
+_DETECTOR_CONFIG = (
+    "source_kind", "model_asset_path", "accelerator_preference", "mediapipe_workers",
 )
 
 
@@ -124,7 +138,12 @@ class P3VisionRuntime:
         self._vision_gui_queue = vision_gui_queue
         self._discrete_event_queue = discrete_event_queue
         self._enable_shm_preview = bool(enable_shm_preview)
+        self._shm_preview_override = shm_preview_name
         self._shm_preview_name = shm_preview_name or self._config.vision.shm_preview_name
+        self._uses_config_source = source is None
+        self._uses_config_detector = detector_backend is None
+        self._use_real_mediapipe = use_real_mediapipe
+        self._realtime_synthetic_pacing = realtime_synthetic_pacing
         self._async_inference = bool(async_inference)
         self._heartbeat_interval_sec = float(heartbeat_interval_sec)
         self._idle_cmd_timeout_sec = float(idle_cmd_timeout_sec)
@@ -183,11 +202,7 @@ class P3VisionRuntime:
         self._discrete_state_machine: DiscreteGestureStateMachine = (
             discrete_state_machine
             if discrete_state_machine is not None
-            else DiscreteGestureStateMachine(
-                config=self._config.discrete,
-                time_aligner=self._time_aligner,
-                augmentation_hook=hook,
-            )
+            else self._build_discrete_state_machine(self._config.discrete, hook)
         )
         self._collection_mode: str = "continuous"
 
@@ -201,6 +216,8 @@ class P3VisionRuntime:
         self._last_recording_summary: VideoRecordingSummary | None = None
         self._last_backfill_summary: OfflineBackfillSummary | None = None
         self._last_backfilled_frames: list[HandLandmarkFrame] = []
+        self._backfill_frames_path: Path | None = None
+        self._stream_backfill = False
 
         self._session_active = False
         self._session_id: str | None = None
@@ -300,6 +317,107 @@ class P3VisionRuntime:
         now_ns = time.monotonic_ns() if now_host_mono_ns is None else int(now_host_mono_ns)
         return self._discrete_state_machine.start(now_ns, trial_plan=trial_plan)
 
+    def _build_discrete_state_machine(
+        self,
+        config: DiscreteCollectionConfig,
+        hook: DataAugmentationHook,
+        trial_plan: DiscreteTrialPlan | None = None,
+    ) -> DiscreteGestureStateMachine:
+        if trial_plan is None and not any(label.code > 0 for label in config.labels):
+            # The catalog can have zero schedulable gestures while continuous mode is usable.
+            idle_plan_config = DiscreteCollectionConfig(
+                max_actions_per_session=config.max_actions_per_session,
+            )
+            trial_plan = DiscreteTrialPlan.generate(idle_plan_config, num_trials=1)
+        return DiscreteGestureStateMachine(
+            config=config,
+            trial_plan=trial_plan,
+            time_aligner=self._time_aligner,
+            augmentation_hook=hook,
+        )
+
+    def _configure_session(self, config: AppConfig) -> None:
+        previous = self._config.vision
+        current = config.vision
+        replace_camera = self._uses_config_source and any(
+            getattr(previous, field) != getattr(current, field) for field in _CAMERA_CONFIG
+        )
+        replace_detector = self._uses_config_detector and any(
+            getattr(previous, field) != getattr(current, field) for field in _DETECTOR_CONFIG
+        )
+        if replace_detector:
+            backend = build_detector_backend_from_config(
+                current, use_real_mediapipe=self._use_real_mediapipe,
+            )
+            runner = MediaPipeHandRunner(
+                backend=backend,
+                augmentation_hook=self._runner.augmentation_hook,
+                on_result=self._on_landmark_result,
+            )
+            self._runner.close()
+            self._runner = runner
+        if replace_camera:
+            source = build_camera_source_from_config(
+                current,
+                camera_adapter=self._bundle.camera,
+                realtime_synthetic_pacing=self._realtime_synthetic_pacing,
+            )
+            self._source.close()
+            self._source = source
+        name = self._shm_preview_override or current.shm_preview_name
+        if self._shm_writer is not None and (replace_camera or name != self._shm_preview_name):
+            self._shm_writer.close(unlink=True)
+            self._shm_writer = None
+        self._shm_preview_name = name
+        self._config = config
+
+    def _prepare_session(self, payload: dict[str, Any]) -> int:
+        config_payload = payload.get("config")
+        config = AppConfig.from_dict(config_payload) if config_payload is not None else self._config
+        mode = str(payload.get("mode", payload.get("collection_mode", "continuous"))).lower()
+        plan = None
+        discrete = config.discrete
+        if mode == "discrete":
+            if not any(label.code > 0 for label in discrete.labels):
+                raise ConfigValidationError("No active gesture labels for discrete collection")
+            if "trial_plan" in payload:
+                plan = DiscreteTrialPlan(
+                    (DiscreteTrialItem(**item) for item in payload["trial_plan"]),
+                    strategy=str(payload.get("trial_strategy", "balanced_random")),
+                    max_actions_per_session=discrete.max_actions_per_session,
+                )
+                per_trial = discrete.prepare_countdown_sec + discrete.action_window_sec
+                if discrete.sub_mode == "fast_transition":
+                    per_trial += discrete.fast_transition_delay_sec
+                if discrete.start_pause_sec + len(plan) * per_trial > (
+                    discrete.max_session_duration_sec + 1e-9
+                ):
+                    raise ConfigValidationError("Trial plan exceeds discrete session duration")
+
+        if self._async_inference and not self._runner.wait_until_idle(timeout_s=2.0):
+            raise RuntimeError("Previous vision inference is still running")
+        if config_payload is not None:
+            self._configure_session(config)
+            self._discrete_state_machine = self._build_discrete_state_machine(
+                discrete, self._runner.augmentation_hook, plan,
+            )
+        elif plan is not None:
+            self._discrete_state_machine.set_trial_plan(plan)
+        self._collection_mode = "discrete" if mode == "discrete" else "continuous"
+        start_ns = int(payload.get("start_host_mono_ns", time.monotonic_ns()))
+        if config_payload is not None:
+            self._time_aligner.clear(session_start_host_mono_ns=start_ns)
+        for t_ns, emg_s in payload.get("emg_anchors", ()):
+            self._time_aligner.record_anchor(int(t_ns), float(emg_s))
+        self._last_recording_summary = None
+        self._last_backfill_summary = None
+        self._last_backfilled_frames = []
+        self._backfill_frames_path = None
+        self._stream_backfill = config_payload is not None
+        self._capture_timestamps_s.clear()
+        self._capture_fps = 0.0
+        return start_ns
+
     def _ensure_shm_writer(self, profile: CameraNegotiatedProfile) -> None:
         if not self._enable_shm_preview:
             return
@@ -359,6 +477,7 @@ class P3VisionRuntime:
         recording_summary: VideoRecordingSummary | None = None,
         output_csv_path: str | Path | None = None,
         collect_frames: bool | None = None,
+        on_frame: Callable[[HandLandmarkFrame], None] | None = None,
     ) -> tuple[OfflineBackfillSummary, list[HandLandmarkFrame]]:
         """Run full-frame offline MediaPipe backfill on the recorded video of the session."""
         rec_summary = (
@@ -388,10 +507,43 @@ class P3VisionRuntime:
             rec_summary,
             output_csv_path=output_csv_path,
             collect_frames=should_collect,
+            on_frame=on_frame,
         )
         self._last_backfill_summary = summary
         self._last_backfilled_frames = frames
         return summary, frames
+
+    def _backfill_recording(
+        self, recording: VideoRecordingSummary, output_csv_path: str | Path | None,
+    ) -> None:
+        if not self._stream_backfill or self._collection_mode != "continuous":
+            self.run_offline_backfill(
+                recording_summary=recording,
+                output_csv_path=output_csv_path,
+                collect_frames=False if self._stream_backfill else None,
+            )
+            return
+
+        assert recording.video_path is not None
+        output_path = Path(recording.video_path).with_name(
+            f"{recording.camera_id}_hand_landmarks.jsonl"
+        )
+        temp_path = output_path.with_suffix(".jsonl.partial")
+        try:
+            with temp_path.open("w", encoding="utf-8") as stream:
+                def append_frame(frame: HandLandmarkFrame) -> None:
+                    stream.write(json.dumps(frame.to_dict(), separators=(",", ":")) + "\n")
+
+                self.run_offline_backfill(
+                    recording_summary=recording,
+                    output_csv_path=output_csv_path,
+                    collect_frames=False,
+                    on_frame=append_frame,
+                )
+            temp_path.replace(output_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+        self._backfill_frames_path = output_path
 
     def _on_landmark_result(self, frame: HandLandmarkFrame) -> None:
         with self._queue_lock:
@@ -521,6 +673,9 @@ class P3VisionRuntime:
             "gui_accounting": gui_acc,
             "discrete_event_accounting": disc_acc,
             "discrete_snapshot": self._discrete_state_machine.snapshot().to_dict(),
+            "backfill_frames_path": (
+                str(self._backfill_frames_path) if self._backfill_frames_path else None
+            ),
             "video_recording_enabled": bool(self._config.vision.record_raw_video),
             "offline_backfill_enabled": bool(
                 self._config.vision.offline_full_frame_backfill
@@ -627,27 +782,26 @@ class P3VisionRuntime:
             return True
 
         if cmd.command_type == ControlCommandType.START_SESSION:
+            if self._session_active:
+                self.emit_status(
+                    StatusEventType.ERROR,
+                    correlation_id=cmd.command_id,
+                    payload={"error": "A vision session is already active"},
+                )
+                return True
             try:
+                start_ns = self._prepare_session(cmd.payload)
                 profile = self._source.start_session()
                 self._ensure_shm_writer(profile)
                 self._session_id = str(cmd.payload.get("session_id", "default"))
-                req_mode = str(
-                    cmd.payload.get("mode", cmd.payload.get("collection_mode", "continuous"))
-                ).lower()
-                self._collection_mode = "discrete" if req_mode == "discrete" else "continuous"
-                if "emg_anchors" in cmd.payload:
-                    for t_ns, emg_s in cmd.payload["emg_anchors"]:
-                        self._time_aligner.record_anchor(int(t_ns), float(emg_s))
                 if self._collection_mode == "discrete" and bool(
                     cmd.payload.get("auto_start_discrete", True)
                 ):
-                    start_ns = int(
-                        cmd.payload.get("start_host_mono_ns", time.monotonic_ns())
-                    )
+                    if "start_host_mono_ns" not in cmd.payload:
+                        start_ns = time.monotonic_ns()
+                        if self._stream_backfill:
+                            self._time_aligner.set_session_start_host_mono_ns(start_ns)
                     self._discrete_state_machine.start(start_ns)
-                self._last_recording_summary = None
-                self._last_backfill_summary = None
-                self._last_backfilled_frames = []
                 self._start_video_recorder_if_enabled(
                     profile,
                     session_id=self._session_id,
@@ -663,6 +817,10 @@ class P3VisionRuntime:
                 )
             except Exception as exc:
                 self._session_active = False
+                if self._source.is_streaming:
+                    self._source.stop_session()
+                if self._discrete_state_machine.is_active:
+                    self._discrete_state_machine.reset_to_idle(time.monotonic_ns())
                 if self._video_recorder is not None:
                     try:
                         self._video_recorder.close()
@@ -681,8 +839,8 @@ class P3VisionRuntime:
             try:
                 if self._source.is_streaming:
                     self._source.stop_session()
-                if self._async_inference:
-                    self._runner.wait_until_idle(timeout_s=0.5)
+                if self._async_inference and not self._runner.wait_until_idle(timeout_s=2.0):
+                    raise RuntimeError("Vision inference did not finish before stopping")
                 if self._discrete_state_machine.is_active:
                     self._discrete_state_machine.reset_to_idle(time.monotonic_ns())
                 if self._video_recorder is not None:
@@ -702,10 +860,7 @@ class P3VisionRuntime:
                         and rec_summary.frames_csv_path
                     ):
                         custom_csv = cmd.payload.get("backfill_output_csv_path")
-                        self.run_offline_backfill(
-                            recording_summary=rec_summary,
-                            output_csv_path=custom_csv,
-                        )
+                        self._backfill_recording(rec_summary, custom_csv)
             except Exception as exc:
                 self.emit_status(
                     StatusEventType.ERROR,

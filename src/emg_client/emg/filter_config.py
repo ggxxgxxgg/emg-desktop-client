@@ -304,7 +304,7 @@ class EmgPipelineConfig:
         resolved_notch: NotchStrategy = (
             notch_strategy
             if notch_strategy is not None
-            else ("comb" if emg_cfg.enable_notch else "none")
+            else emg_cfg.notch_strategy or ("comb" if emg_cfg.enable_notch else "none")
         )
         return cls(
             fs=float(emg_cfg.sample_rate_hz),
@@ -316,7 +316,9 @@ class EmgPipelineConfig:
             notch_freq_hz=emg_cfg.notch_freq_hz,
             notch_width_mode=notch_width_mode,
             notch_q=emg_cfg.notch_q,
-            rectify_mode="full_wave" if emg_cfg.enable_rectify else "none",
+            rectify_mode=(
+                emg_cfg.rectify_mode or ("full_wave" if emg_cfg.enable_rectify else "none")
+            ),
             normalize_mode="scale" if emg_cfg.enable_normalize else "none",
         )
 

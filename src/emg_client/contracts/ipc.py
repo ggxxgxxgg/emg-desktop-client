@@ -25,6 +25,8 @@ class ControlCommandType(StrEnum):
     START_SESSION = "start_session"
     STOP_SESSION = "stop_session"
     UPDATE_CONFIG = "update_config"
+    DISCOVER_DEVICES = "discover_devices"
+    CONFIGURE_DEVICE = "configure_device"
     SHUTDOWN = "shutdown"
 
 
@@ -37,6 +39,8 @@ class StatusEventType(StrEnum):
     SESSION_STARTED = "session_started"
     SESSION_STOPPED = "session_stopped"
     CONFIG_UPDATED = "config_updated"
+    DEVICES_DISCOVERED = "devices_discovered"
+    DEVICE_CONFIGURED = "device_configured"
     ERROR = "error"
     SHUTTING_DOWN = "shutting_down"
 
