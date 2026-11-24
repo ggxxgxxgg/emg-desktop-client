@@ -28,6 +28,7 @@ def main() -> int:
     run_step("compileall", [py, "-m", "compileall", "-q", "src", "tests"], env=env)
     run_step("ruff", [py, "-m", "ruff", "check", "src", "tests"], env=env)
     run_step("pytest", [py, "-m", "pytest", "-q"], env=env)
+    run_step("startup-self-check", [py, "-m", "emg_client", "--self-check"], env=env)
     print("==> All offline quality checks passed.", flush=True)
     return 0
 

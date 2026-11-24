@@ -14,4 +14,17 @@
 - EMG 数据管理平台参考：`/mnt/ext_drive/workspace/Your WorkSpace/wristbandDataSys/wristbandDataPlatform`
 - 历史采集与硬件评估参考：`/mnt/ext_drive/workspace/Your WorkSpace/wristbandDataSys/MultiDataCollector` 与 `../android-runtime-lab`
 
-> 当前仅完成仓库结构初始化，业务源码与工程骨架将在后续按 `docs/AI dev docs/1.0.0/` 步骤串行推进。
+## 离线检查与发布边界
+
+使用独立环境运行 `make check` 会执行 compileall、ruff、全量 offscreen 测试和
+启动自检。也可以单独查看 JSON 诊断输出。
+
+```bash
+QT_QPA_PLATFORM=offscreen make check
+QT_QPA_PLATFORM=offscreen make smoke
+QT_QPA_PLATFORM=offscreen PYTHONPATH=src python -m emg_client --self-check --platform windows
+```
+
+`config/example.json` 是默认 Mock/合成视觉配置，`packaging/release-manifest.json`
+记录 Ubuntu、Windows、macOS 的适配器、运行时资产和离线门禁。真实腕带 BLE 采样率、
+目标机器摄像头权限与非开发机 GPU 仍在 S015 硬件验收中确认。

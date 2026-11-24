@@ -1,0 +1,74 @@
+{
+  "emg": {
+    "source_kind": "mock",
+    "sample_rate_hz": 2000,
+    "channels": 16,
+    "target_device_id": null,
+    "bandpass_low_hz": 20.0,
+    "bandpass_high_hz": 450.0,
+    "bandpass_order": 4,
+    "notch_freq_hz": 50.0,
+    "notch_q": 30.0,
+    "enable_bandpass": true,
+    "enable_notch": true,
+    "enable_rectify": false,
+    "enable_normalize": false,
+    "notch_strategy": null,
+    "rectify_mode": null
+  },
+  "vision": {
+    "source_kind": "synthetic",
+    "camera_id": "cam0",
+    "device_index": 0,
+    "device_path": null,
+    "width": 1920,
+    "height": 1080,
+    "target_fps": 60,
+    "prefer_mjpeg": true,
+    "mediapipe_workers": 2,
+    "accelerator_preference": "auto",
+    "model_asset_path": null,
+    "shm_preview_name": "emg_vision_preview_v1",
+    "record_raw_video": false,
+    "offline_full_frame_backfill": true,
+    "enable_augmentation_hook": false
+  },
+  "discrete": {
+    "sub_mode": "fast_transition",
+    "start_pause_sec": 1.0,
+    "prepare_countdown_sec": 3.0,
+    "action_window_sec": 3.0,
+    "fast_transition_delay_sec": 0.5,
+    "max_actions_per_session": 20,
+    "max_session_duration_sec": 300,
+    "enable_augmentation_hook": false,
+    "labels": [
+      {"code": 0, "name": "无", "asset_path": null},
+      {"code": 1, "name": "左", "asset_path": null},
+      {"code": 2, "name": "右", "asset_path": null},
+      {"code": 3, "name": "前", "asset_path": null},
+      {"code": 4, "name": "后", "asset_path": null}
+    ]
+  },
+  "gc": {
+    "clean_partial_on_startup": true,
+    "clean_expired_logs_on_startup": true,
+    "log_retention_days": 7,
+    "storage_quota_gib": 50.0,
+    "auto_clean_uploaded_cache": false,
+    "auto_clean_raw_video_days": null
+  },
+  "gui": {
+    "theme": "light",
+    "waveform_refresh_hz": 60,
+    "preview_unthrottled": true
+  },
+  "cloud": {
+    "base_url": "http://127.0.0.1:8080/api/v1",
+    "source": "desktop",
+    "chunk_size_bytes": 5242880,
+    "freeze_upload_during_collection": true,
+    "device_label": "desktop-client-01"
+  },
+  "data_root_dir": "sessions"
+}

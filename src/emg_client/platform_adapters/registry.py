@@ -39,6 +39,18 @@ def detect_host_platform(raw_platform: str | None = None) -> HostPlatform:
 
 
 class LinuxCameraAdapter(CameraAdapter):
+    def __init__(
+        self,
+        *,
+        sysfs_root: str | Path = "/sys/class/video4linux",
+        device_root: str | Path = "/dev",
+    ) -> None:
+        # Injectable roots keep the adapter deterministic in offline compatibility
+        # checks and allow paths containing spaces to be audited without touching
+        # the host camera stack.
+        self._sysfs_root = Path(sysfs_root)
+        self._device_root = Path(device_root)
+
     @property
     def platform(self) -> HostPlatform:
         return HostPlatform.LINUX
@@ -50,7 +62,7 @@ class LinuxCameraAdapter(CameraAdapter):
         return CAP_V4L2
 
     def discover_devices(self) -> list[CameraDeviceInfo]:
-        sysfs_root = Path("/sys/class/video4linux")
+        sysfs_root = self._sysfs_root
         devices: list[CameraDeviceInfo] = []
         if not sysfs_root.exists():
             return devices
@@ -78,7 +90,7 @@ class LinuxCameraAdapter(CameraAdapter):
                     camera_id=f"cam{len(devices)}",
                     device_index=idx,
                     display_name=display_name,
-                    device_path=f"/dev/video{idx}",
+                    device_path=str(self._device_root / f"video{idx}"),
                     backend_name="v4l2",
                 )
             )
@@ -199,6 +211,24 @@ class KeyringCredentialStoreAdapter(CredentialStoreAdapter):
     def __init__(self, host_platform: HostPlatform) -> None:
         self._platform = host_platform
         self._memory_fallback: dict[tuple[str, str], str] = {}
+        self._fallback_active = False
+
+    @property
+    def backend_name(self) -> str:
+        """Return the native credential backend expected on this platform."""
+        return {
+            HostPlatform.LINUX: "secretservice",
+            HostPlatform.WINDOWS: "windows-credential-manager",
+            HostPlatform.MACOS: "keychain",
+        }[self._platform]
+
+    @property
+    def fallback_active(self) -> bool:
+        """Whether an unavailable native backend caused memory fallback."""
+        return self._fallback_active
+
+    def _mark_fallback(self) -> None:
+        self._fallback_active = True
 
     @property
     def platform(self) -> HostPlatform:
@@ -213,6 +243,10 @@ class KeyringCredentialStoreAdapter(CredentialStoreAdapter):
 
             return keyring.get_password(service, username)
         except (ImportError, KeyringError, RuntimeError):
+            self._mark_fallback()
+            return self._memory_fallback.get((service, username))
+        except Exception:
+            self._mark_fallback()
             return self._memory_fallback.get((service, username))
 
     def set_secret(self, service: str, username: str, secret: str) -> None:
@@ -223,7 +257,10 @@ class KeyringCredentialStoreAdapter(CredentialStoreAdapter):
 
             keyring.set_password(service, username, secret)
         except (ImportError, KeyringError, RuntimeError):
+            self._mark_fallback()
             pass
+        except Exception:
+            self._mark_fallback()
 
     def delete_secret(self, service: str, username: str) -> None:
         self._memory_fallback.pop((service, username), None)
@@ -233,7 +270,10 @@ class KeyringCredentialStoreAdapter(CredentialStoreAdapter):
 
             keyring.delete_password(service, username)
         except (ImportError, KeyringError, RuntimeError):
+            self._mark_fallback()
             pass
+        except Exception:
+            self._mark_fallback()
 
 
 class DefaultComputeAcceleratorPolicy(ComputeAcceleratorPolicy):

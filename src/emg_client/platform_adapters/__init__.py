@@ -31,6 +31,11 @@ from emg_client.platform_adapters.registry import (
     detect_host_platform,
     get_platform_bundle,
 )
+from emg_client.platform_adapters.self_check import (
+    StartupCheck,
+    StartupCheckReport,
+    run_startup_self_check,
+)
 
 __all__ = [
     "CAP_ANY",
@@ -58,4 +63,7 @@ __all__ = [
     "get_platform_bundle",
     "is_valid_ble_device_id",
     "normalize_ble_device_id",
+    "StartupCheck",
+    "StartupCheckReport",
+    "run_startup_self_check",
 ]

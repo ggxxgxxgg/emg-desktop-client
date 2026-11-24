@@ -10,6 +10,7 @@ from emg_client import __version__
 from emg_client.config.models import AppConfig
 from emg_client.logging_setup import configure_process_logging
 from emg_client.platform_adapters.registry import get_platform_bundle
+from emg_client.platform_adapters.self_check import run_startup_self_check
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -29,6 +30,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run headless PySide6 and 4-process spawn smoke check and exit",
     )
+    parser.add_argument(
+        "--self-check",
+        action="store_true",
+        help="Print a JSON platform compatibility report and exit",
+    )
+    parser.add_argument(
+        "--platform",
+        choices=("linux", "windows", "macos"),
+        default=None,
+        help="Override the detected platform for offline compatibility checks",
+    )
     return parser
 
 
@@ -37,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     logger = configure_process_logging(process_role="P1-GUI")
 
-    if args.headless_smoke:
+    if args.headless_smoke or args.self_check:
         config = AppConfig.load_json(args.config) if args.config else AppConfig()
     else:
         from PySide6.QtCore import QStandardPaths
@@ -54,6 +66,11 @@ def main(argv: list[str] | None = None) -> int:
             config = AppConfig.load_json(config_path)
         else:
             config = AppConfig()
+
+    if args.self_check:
+        report = run_startup_self_check(config, target=args.platform)
+        print(report.to_json())
+        return 0 if report.passed else 1
 
     bundle = get_platform_bundle()
     accel = bundle.accelerator.resolve(
