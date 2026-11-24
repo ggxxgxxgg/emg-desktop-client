@@ -75,6 +75,7 @@ class WorkbenchController(QObject):
         self._abort = False
         self._session_error = False
         self._filter_epochs: list[dict] = []
+        self._cloud_closed = False
 
         self._poll = QTimer(self)
         self._poll.setInterval(50)
@@ -253,6 +254,7 @@ class WorkbenchController(QObject):
             "rate_hint_fps": self.config.vision.target_fps,
             "data_root_dir": self.config.data_root_dir,
         }
+        self.window.cloud_upload_manager.set_collection_active(True)
         self._state = "starting"
         self._abort = False
         self._session_error = False
@@ -312,6 +314,7 @@ class WorkbenchController(QObject):
     def _return_to_idle(self) -> None:
         self._storage_finalizing = False
         self._state = "idle"
+        self.window.cloud_upload_manager.set_collection_active(False)
         self._refresh_controls()
 
     def handle_status(self, status: StatusEvent) -> None:
@@ -476,6 +479,9 @@ class WorkbenchController(QObject):
             except Exception:
                 _LOG.exception("Failed to stop acquisition workers")
         self._background.shutdown(wait=False)
+        if not self._cloud_closed:
+            self.window.cloud_upload_manager.shutdown()
+            self._cloud_closed = True
         self._clear_preview_session()
         self.window.waveform_monitor.stop()
         self._poll.stop()

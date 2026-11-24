@@ -96,7 +96,8 @@ class SessionLedger:
                 CREATE TABLE IF NOT EXISTS upload_jobs (
                     job_id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-                    status TEXT NOT NULL, upload_id TEXT, bytes_sent INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL, upload_id TEXT, file_hash TEXT NOT NULL DEFAULT '',
+                    experiment_id TEXT, bytes_sent INTEGER NOT NULL DEFAULT 0,
                     total_bytes INTEGER NOT NULL DEFAULT 0, error TEXT, updated_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS cloud_experiment_mirror (
@@ -112,6 +113,11 @@ class SessionLedger:
                 CREATE INDEX IF NOT EXISTS idx_sessions_uploaded ON sessions(uploaded);
                 """
             )
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(upload_jobs)")}
+            if "file_hash" not in columns:
+                db.execute("ALTER TABLE upload_jobs ADD COLUMN file_hash TEXT NOT NULL DEFAULT ''")
+            if "experiment_id" not in columns:
+                db.execute("ALTER TABLE upload_jobs ADD COLUMN experiment_id TEXT")
 
     @staticmethod
     def _read_bundle(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -185,12 +191,25 @@ class SessionLedger:
                     uploaded=excluded.uploaded, deleted_at=NULL, updated_at=excluded.updated_at
                 """,
                 (
-                    record.session_id, record.bundle_path, record.subject_id, record.mode,
-                    record.task, record.hand_side, record.source, record.source_kind,
-                    record.producer, record.created_utc, record.finalized_utc,
-                    record.sample_rate_hz, record.rate_hint_fps, record.size_bytes,
-                    record.sha256, json.dumps(record.quality, ensure_ascii=False, sort_keys=True),
-                    int(effective_uploaded), now, now,
+                    record.session_id,
+                    record.bundle_path,
+                    record.subject_id,
+                    record.mode,
+                    record.task,
+                    record.hand_side,
+                    record.source,
+                    record.source_kind,
+                    record.producer,
+                    record.created_utc,
+                    record.finalized_utc,
+                    record.sample_rate_hz,
+                    record.rate_hint_fps,
+                    record.size_bytes,
+                    record.sha256,
+                    json.dumps(record.quality, ensure_ascii=False, sort_keys=True),
+                    int(effective_uploaded),
+                    now,
+                    now,
                 ),
             )
         return self.get_session(session_id) or record
@@ -213,14 +232,24 @@ class SessionLedger:
         except json.JSONDecodeError:
             quality = {}
         return LocalSessionRecord(
-            session_id=row["session_id"], bundle_path=row["bundle_path"],
-            subject_id=row["subject_id"], mode=row["mode"], task=row["task"],
-            hand_side=row["hand_side"], source=row["source"], source_kind=row["source_kind"],
-            producer=row["producer"], created_utc=row["created_utc"],
-            finalized_utc=row["finalized_utc"], sample_rate_hz=row["sample_rate_hz"],
-            rate_hint_fps=row["rate_hint_fps"], size_bytes=row["size_bytes"],
-            sha256=row["sha256"], quality=quality if isinstance(quality, dict) else {},
-            uploaded=bool(row["uploaded"]), tags=tags or {},
+            session_id=row["session_id"],
+            bundle_path=row["bundle_path"],
+            subject_id=row["subject_id"],
+            mode=row["mode"],
+            task=row["task"],
+            hand_side=row["hand_side"],
+            source=row["source"],
+            source_kind=row["source_kind"],
+            producer=row["producer"],
+            created_utc=row["created_utc"],
+            finalized_utc=row["finalized_utc"],
+            sample_rate_hz=row["sample_rate_hz"],
+            rate_hint_fps=row["rate_hint_fps"],
+            size_bytes=row["size_bytes"],
+            sha256=row["sha256"],
+            quality=quality if isinstance(quality, dict) else {},
+            uploaded=bool(row["uploaded"]),
+            tags=tags or {},
         )
 
     def get_session(self, session_id: str) -> LocalSessionRecord | None:
@@ -273,7 +302,8 @@ class SessionLedger:
             params.extend([tag_name, tag_value, tag_value])
         with self._connect() as db:
             rows = db.execute(
-                "SELECT * FROM sessions WHERE " + " AND ".join(clauses)
+                "SELECT * FROM sessions WHERE "
+                + " AND ".join(clauses)
                 + " ORDER BY COALESCE(created_utc, finalized_utc) DESC, session_id",
                 params,
             ).fetchall()
@@ -338,22 +368,126 @@ class SessionLedger:
         self.initialize()
         values = {
             key: fields[key]
-            for key in ("status", "upload_id", "bytes_sent", "total_bytes", "error")
+            for key in (
+                "status",
+                "upload_id",
+                "file_hash",
+                "experiment_id",
+                "bytes_sent",
+                "total_bytes",
+                "error",
+            )
             if key in fields
         }
         values.setdefault("status", "queued")
         with self._connect() as db:
             db.execute(
-                """INSERT INTO upload_jobs(job_id, session_id, status, upload_id, bytes_sent,
-                    total_bytes, error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO upload_jobs(job_id, session_id, status, upload_id, file_hash,
+                    experiment_id, bytes_sent, total_bytes, error, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(job_id) DO UPDATE SET status=excluded.status,
-                    upload_id=excluded.upload_id, bytes_sent=excluded.bytes_sent,
+                    upload_id=excluded.upload_id, file_hash=excluded.file_hash,
+                    experiment_id=excluded.experiment_id, bytes_sent=excluded.bytes_sent,
                     total_bytes=excluded.total_bytes, error=excluded.error,
                     updated_at=excluded.updated_at""",
-                (job_id, session_id, values["status"], values.get("upload_id"),
-                 int(values.get("bytes_sent", 0)), int(values.get("total_bytes", 0)),
-                 values.get("error"), _utc_now()),
+                (
+                    job_id,
+                    session_id,
+                    values["status"],
+                    values.get("upload_id"),
+                    values.get("file_hash", ""),
+                    values.get("experiment_id"),
+                    int(values.get("bytes_sent", 0)),
+                    int(values.get("total_bytes", 0)),
+                    values.get("error"),
+                    _utc_now(),
+                ),
             )
+
+    def get_upload_job_for_session(self, session_id: str) -> dict[str, Any] | None:
+        self.initialize()
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT * FROM upload_jobs WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def get_sync_cursor(self, name: str) -> str | None:
+        self.initialize()
+        with self._connect() as db:
+            row = db.execute("SELECT cursor FROM sync_cursor WHERE name = ?", (name,)).fetchone()
+            return row[0] if row is not None else None
+
+    def upsert_cloud_mirror(
+        self, experiment_id: str, version: int, payload: dict[str, Any]
+    ) -> None:
+        self.initialize()
+        session_id = str(payload.get("session_id") or payload.get("sessionId") or experiment_id)
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT session_id FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if row is None:
+                row = db.execute(
+                    "SELECT session_id FROM upload_jobs WHERE experiment_id = ? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (experiment_id,),
+                ).fetchone()
+            if row is None:
+                return
+            session_id = row["session_id"]
+            db.execute(
+                """INSERT INTO cloud_experiment_mirror(session_id, experiment_id, version,
+                   payload_json, updated_at) VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(session_id) DO UPDATE SET experiment_id=excluded.experiment_id,
+                   version=excluded.version, payload_json=excluded.payload_json,
+                   updated_at=excluded.updated_at""",
+                (
+                    session_id,
+                    experiment_id,
+                    int(version),
+                    json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                    _utc_now(),
+                ),
+            )
+
+    def delete_cloud_mirror(self, experiment_id: str) -> None:
+        self.initialize()
+        with self._connect() as db:
+            db.execute(
+                "DELETE FROM cloud_experiment_mirror WHERE experiment_id = ?", (experiment_id,)
+            )
+
+    def get_cloud_mirror(self, session_id: str) -> dict[str, Any] | None:
+        self.initialize()
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT * FROM cloud_experiment_mirror WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if row is None:
+                row = db.execute(
+                    "SELECT experiment_id, upload_id FROM upload_jobs WHERE session_id = ? "
+                    "AND experiment_id IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                return {
+                    "session_id": session_id,
+                    "experiment_id": row["experiment_id"],
+                    "payload": {},
+                }
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except json.JSONDecodeError:
+                payload = {}
+            return {
+                "session_id": row["session_id"],
+                "experiment_id": row["experiment_id"],
+                "version": row["version"],
+                "payload": payload,
+            }
 
     def set_sync_cursor(self, name: str, cursor: str | None) -> None:
         self.initialize()

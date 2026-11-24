@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import Future
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -28,6 +29,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from emg_client.cloud.auth_client import ApiError
+from emg_client.cloud.mirror_sync import MirrorSyncClient
+from emg_client.cloud.upload_worker import CloudUploadManager, UploadFrozen
 from emg_client.config.models import AppConfig
 from emg_client.storage.garbage_collector import StorageGarbageCollector
 from emg_client.storage.sqlite_repo import LocalSessionRecord, SessionLedger
@@ -48,11 +52,19 @@ class SessionManagementPanel(QWidget):
 
     session_deleted = Signal(str)
 
-    def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        parent: QWidget | None = None,
+        upload_manager: CloudUploadManager | None = None,
+    ) -> None:
         super().__init__(parent)
         self.config = config
         self.ledger = SessionLedger(config.data_root_dir)
         self.gc = StorageGarbageCollector(config.data_root_dir, config.gc)
+        self.upload_manager = upload_manager
+        self._cloud_future: Future | None = None
+        self._cloud_action = ""
         self._records: dict[str, LocalSessionRecord] = {}
         self._build_ui()
 
@@ -136,8 +148,41 @@ class SessionManagementPanel(QWidget):
         self.delete_button = QPushButton("删除本地实验")
         self.delete_button.setProperty("role", "danger")
         self.delete_button.clicked.connect(self.delete_selected)
+        self.upload_button = QPushButton("上传到平台")
+        self.upload_button.clicked.connect(self.upload_selected)
+        self.replay_button = QPushButton("打开平台回放")
+        self.replay_button.clicked.connect(self.open_replay)
+        self.sync_button = QPushButton("同步云端实验")
+        self.sync_button.clicked.connect(self.sync_cloud)
         for button in (self.open_button, self.export_button, self.delete_button):
             actions.addWidget(button)
+        actions.addWidget(self.upload_button)
+        actions.addWidget(self.replay_button)
+        actions.addWidget(self.sync_button)
+        account = QGroupBox("平台账号")
+        account_layout = QFormLayout(account)
+        self.username_edit = QLineEdit()
+        self.username_edit.setPlaceholderText("用户名")
+        self.password_edit = QLineEdit()
+        self.password_edit.setPlaceholderText("密码")
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.login_button = QPushButton("登录")
+        self.login_button.clicked.connect(self.login_platform)
+        self.logout_button = QPushButton("登出")
+        self.logout_button.clicked.connect(self.logout_platform)
+        self.devices_button = QPushButton("刷新设备")
+        self.devices_button.clicked.connect(self.refresh_devices)
+        self.account_status = QLabel("未登录")
+        self.account_status.setWordWrap(True)
+        account_layout.addRow("用户名", self.username_edit)
+        account_layout.addRow("密码", self.password_edit)
+        account_layout.addRow(self.login_button, self.logout_button)
+        account_layout.addRow(self.devices_button, self.account_status)
+        actions.addWidget(account)
+        self.cloud_poll = QTimer(self)
+        self.cloud_poll.setInterval(100)
+        self.cloud_poll.timeout.connect(self._poll_cloud_action)
+        self._update_cloud_buttons()
         actions.addStretch(1)
         lower.addWidget(actions_box, 1)
         root.addLayout(lower)
@@ -178,9 +223,20 @@ class SessionManagementPanel(QWidget):
         self.search.textChanged.connect(self.refresh)
 
     def _set_action_state(self, enabled: bool) -> None:
-        buttons = (self.open_button, self.export_button, self.delete_button, self.save_tag_button)
+        buttons = (
+            self.open_button, self.export_button, self.delete_button, self.save_tag_button,
+            self.upload_button, self.replay_button, self.sync_button,
+        )
         for button in buttons:
             button.setEnabled(enabled)
+        self._update_cloud_buttons()
+
+    def _update_cloud_buttons(self) -> None:
+        available = self.upload_manager is not None
+        if hasattr(self, "upload_button"):
+            self.upload_button.setEnabled(available and bool(self._selected_record()))
+            self.replay_button.setEnabled(available and bool(self._selected_record()))
+            self.sync_button.setEnabled(available)
 
     def _selected_id(self) -> str | None:
         selected = self.table.selectedItems()
@@ -262,6 +318,93 @@ class SessionManagementPanel(QWidget):
         else:
             self.tag_name.clear()
             self.tag_value.clear()
+
+    def login_platform(self) -> None:
+        if self.upload_manager is None:
+            return
+        username = self.username_edit.text().strip()
+        password = self.password_edit.text()
+        if not username or not password:
+            self.account_status.setText("请输入用户名和密码")
+            return
+        try:
+            tokens = self.upload_manager.client.login(username, password)
+        except (ApiError, OSError, ValueError) as exc:
+            self.account_status.setText(f"登录失败：{exc}")
+            return
+        self.account_status.setText(f"已登录，令牌有效期 {tokens.expires_in}s")
+
+    def logout_platform(self) -> None:
+        if self.upload_manager is None:
+            return
+        self.upload_manager.client.logout()
+        self.account_status.setText("已登出")
+
+    def refresh_devices(self) -> None:
+        if self.upload_manager is None:
+            return
+        try:
+            devices = self.upload_manager.client.list_devices()
+        except ApiError as exc:
+            self.account_status.setText(f"设备列表失败：{exc}")
+            return
+        current = next((item for item in devices if item.get("isCurrent")), None)
+        self.account_status.setText(
+            f"设备 {len(devices)} 个" + (f"，当前 {current.get('deviceLabel')}" if current else "")
+        )
+
+    def upload_selected(self) -> None:
+        record = self._selected_record()
+        if record is None or self.upload_manager is None:
+            return
+        if self.upload_manager.client.access_token is None:
+            self.account_status.setText("请先登录平台")
+            return
+        try:
+            self._cloud_future = self.upload_manager.submit_bundle(record)
+        except (UploadFrozen, OSError, ValueError) as exc:
+            self.account_status.setText(f"上传暂不可用：{exc}")
+            return
+        self._cloud_action = "upload"
+        self.account_status.setText("上传任务已排队")
+        self.cloud_poll.start()
+
+    def open_replay(self) -> None:
+        record = self._selected_record()
+        if record is None or self.upload_manager is None:
+            return
+        mirror = self.ledger.get_cloud_mirror(record.session_id)
+        experiment_id = mirror.get("experiment_id") if mirror else None
+        if experiment_id is None:
+            self.account_status.setText("尚未获得平台实验 ID")
+            return
+        QDesktopServices.openUrl(QUrl(self.upload_manager.replay_url(experiment_id)))
+
+    def sync_cloud(self) -> None:
+        if self.upload_manager is None or self.upload_manager.client.access_token is None:
+            self.account_status.setText("请先登录平台")
+            return
+        try:
+            results = MirrorSyncClient(self.upload_manager.client, self.ledger).sync_all()
+        except ApiError as exc:
+            self.account_status.setText(f"同步失败：{exc}")
+            return
+        applied = sum(item.applied for item in results)
+        purged = sum(item.purged for item in results)
+        self.account_status.setText(f"同步完成，更新 {applied} 个，清理 {purged} 个")
+
+    def _poll_cloud_action(self) -> None:
+        if self._cloud_future is None or not self._cloud_future.done():
+            return
+        self.cloud_poll.stop()
+        future, self._cloud_future = self._cloud_future, None
+        try:
+            result = future.result()
+        except Exception as exc:
+            self.account_status.setText(f"上传失败：{exc}")
+            return
+        self.account_status.setText(f"上传完成，平台实验 {result.experiment_id or '处理中'}")
+        self.refresh()
 
     def _save_tag(self) -> None:
         record = self._selected_record()

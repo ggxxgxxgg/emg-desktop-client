@@ -1,4 +1,4 @@
-"""Cloud integration package (EMG Data Management Platform source='desktop' chunked upload)."""
+"""EMG Data Management Platform integration for the desktop source channel."""
 
 from __future__ import annotations
 

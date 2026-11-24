@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (
 )
 
 from emg_client import __version__
+from emg_client.cloud.auth_client import AuthClient
+from emg_client.cloud.upload_worker import CloudUploadManager
 from emg_client.config.models import AppConfig, ConfigValidationError
 from emg_client.gui.camera_monitor import CameraMonitor
 from emg_client.gui.components import MetricBadge, StatusPill
@@ -30,6 +32,7 @@ from emg_client.gui.panels.emg_processing import EmgProcessingPanel
 from emg_client.gui.session_management import SessionManagementPanel
 from emg_client.gui.theme import apply_widget_theme
 from emg_client.gui.waveform import EmgWaveformMonitor
+from emg_client.storage.sqlite_repo import SessionLedger
 
 
 def _label(text: str, role: str) -> QLabel:
@@ -59,7 +62,20 @@ class EmgMainWindow(QMainWindow):
         self.processing_panel = EmgProcessingPanel(self.config.emg)
         self.camera_panel = CameraVisionPanel(self.config.vision)
         self.task_panel = CollectionTaskPanel(self.config.discrete)
-        self.session_panel = SessionManagementPanel(self.config)
+        self.cloud_client = AuthClient(
+            self.config.cloud.base_url,
+            device_label=self.config.cloud.device_label,
+        )
+        self.cloud_upload_manager = CloudUploadManager(
+            self.cloud_client,
+            SessionLedger(self.config.data_root_dir),
+            chunk_size=self.config.cloud.chunk_size_bytes,
+        )
+        self.session_panel = SessionManagementPanel(
+            self.config, upload_manager=self.cloud_upload_manager,
+        )
+        if self.cloud_client.load_saved_session() is not None:
+            self.session_panel.account_status.setText("已恢复平台登录")
         self.ble_panel.sample_rate_changed.connect(self.processing_panel.set_sample_rate)
         self.ble_panel.changed.connect(self.changed)
         self.processing_panel.update_requested.connect(self.changed)
