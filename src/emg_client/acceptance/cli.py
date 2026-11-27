@@ -28,7 +28,12 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
     parser.add_argument("--mode", choices=("mock", "real"), default="mock")
-    parser.add_argument("--suite", choices=("all", "link", "product"), default="all")
+    parser.add_argument(
+        "--suite",
+        choices=("all", "link", "product", "scan"),
+        default="all",
+        help="scan: unfiltered discovery evidence only; never connects or collects",
+    )
     parser.add_argument(
         "--device-id", help="Exact MAC/CoreBluetooth UUID; connect on first detection"
     )
@@ -104,7 +109,10 @@ def main(argv: list[str] | None = None) -> int:
     outcome, exit_code = "completed", 0
     try:
         device_id = args.device_id
-        if args.suite in ("all", "link"):
+        if args.suite == "scan":
+            LinkAcceptance(options, evidence).run(scan_only=True)
+            outcome = "scan_completed"
+        elif args.suite in ("all", "link"):
             device_id = LinkAcceptance(options, evidence).run()
         if args.suite in ("all", "product"):
             from emg_client.acceptance.product import run_product

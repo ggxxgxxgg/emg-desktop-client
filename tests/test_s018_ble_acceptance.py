@@ -272,10 +272,14 @@ def test_adapter_fast_find_preserves_raw_ble_device(monkeypatch):
     )
 
     class Scanner:
-        @staticmethod
-        async def find_device_by_filter(predicate, timeout):
-            assert predicate(raw, adv)
-            return raw
+        def __init__(self, detection_callback, *, scanning_mode):
+            self.callback = detection_callback
+
+        async def start(self):
+            self.callback(raw, adv)
+
+        async def stop(self):
+            pass
 
     monkeypatch.setattr("bleak.BleakScanner", Scanner)
     transport = BleakGattTransport()

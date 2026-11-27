@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import queue
 import sys
 import time
@@ -30,6 +31,7 @@ from emg_client.emg.ble_source import (
 )
 from emg_client.emg.contracts import BleConstants, BleDeviceConfig, EmgBatch
 from emg_client.emg.mock_source import MockEmgSource
+from emg_client.platform_adapters.base import normalize_ble_device_id
 from emg_client.processes.p2_emg import P2EmgRuntime
 
 
@@ -307,41 +309,124 @@ class LinkAcceptance:
                 phase["arrival_hz"] = samples.samples / elapsed if elapsed else 0.0
                 phase["stable_rate_window"] = not recovery
 
-    def run(self) -> str:
+    def _scan_event(self, name: str, details: dict[str, Any]) -> None:
+        scan = self.evidence.report["scan"]
+        if name == "scan_advertisement":
+            row = details.get("merged_device", details)
+            rows = {item["device_id"]: item for item in scan["raw_devices"]}
+            rows[row["device_id"]] = row
+            scan["raw_devices"] = list(rows.values())
+            scan["advertisement_count"] += 1
+        elif name == "scan_finished":
+            scan.update(details)
+        elif name == "scan_ready":
+            scan["ready_mono_ns"] = time.monotonic_ns()
+            print(
+                "模拟扫描已就绪。" if self.clock else "扫描已就绪：请现在开启腕带广播。", flush=True
+            )
+        self.evidence.event(name, **details)
+        if name != "scan_advertisement":
+            self.evidence.save()
+
+    def _discover(self, phase: dict[str, Any]) -> list[BleDiscoveredDevice]:
+        self.evidence.report["scan"] = {
+            "classification": "pending",
+            "raw_devices": [],
+            "matched_devices": [],
+            "advertisement_count": 0,
+            "invalid_id_count": 0,
+            "target_device_id": self.options.device_id,
+            "target_device_name": self.options.device_name,
+        }
+        self.evidence.save()
+        print(
+            "正在使用模拟广播和模拟 GATT。"
+            if self.clock
+            else "正在启动扫描器，请等待“扫描已就绪”。",
+            flush=True,
+        )
+        # Keep backend diagnostics for the operator's run. Creating a handler does no radio I/O.
+        logger = logging.getLogger("bleak")
+        old_level = logger.level
+        handler = logging.FileHandler(self.evidence.path / "bleak-scan.log", encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        try:
+            raw = self.transport.scan_devices(
+                self.options.scan_seconds,
+                device_id=self.options.device_id,
+                on_event=self._scan_event,
+            )
+        except BaseException as exc:
+            self.evidence.report["scan"]["classification"] = (
+                "scan_cancelled" if isinstance(exc, (KeyboardInterrupt, EOFError)) else "scan_error"
+            )
+            raise
+        finally:
+            logger.removeHandler(handler)
+            handler.close()
+            logger.setLevel(old_level)
+            self.evidence.save()
+        if self.options.device_id:
+            target = normalize_ble_device_id(self.options.device_id)
+            devices = [d for d in raw if d.device_id == target]
+        else:
+            devices = filter_and_rank_discovered_devices(
+                raw,
+                target_device_name=self.options.device_name,
+            )
+        matched = {d.device_id for d in devices}
+        rows = []
+        for item in raw:
+            row = item.scan_record()
+            reasons = []
+            if item.device_id in matched:
+                if self.options.device_id:
+                    reasons.append("configured_device_id")
+                else:
+                    if item.matched_by_service:
+                        reasons.append("advertised_wristband_service")
+                    if self.options.device_name.lower() in item.name.lower():
+                        reasons.append("configured_device_name")
+            row.update(candidate=bool(reasons), match_reasons=reasons)
+            rows.append(row)
+            print(
+                f"发现: {item.device_id}  {item.name}  RSSI={item.rssi}  "
+                f"服务={','.join(item.service_uuids) or '无'}  "
+                f"匹配={','.join(reasons) or '未匹配'}",
+                flush=True,
+            )
+        scan = self.evidence.report["scan"]
+        scan.update(
+            raw_devices=rows,
+            matched_devices=[d.scan_record() for d in devices],
+            classification=(
+                "target_candidates"
+                if devices
+                else "advertisements_without_match"
+                if scan["advertisement_count"]
+                else "no_advertisements"
+            ),
+        )
+        phase["discovered_devices"] = scan["matched_devices"]
+        phase["scan_classification"] = scan["classification"]
+        self.evidence.save()
+        return devices
+
+    def run(self, *, scan_only: bool = False) -> str | None:
         selected: BleDiscoveredDevice | None = None
         try:
             with self.phase("discovery") as phase:
-                print(
-                    "正在使用模拟广播和模拟 GATT。"
-                    if self.clock
-                    else "扫描即将开始：请现在开启腕带广播。已知地址会在发现后立即连接。",
-                    flush=True,
-                )
-                if self.options.device_id:
-                    item = self.transport.find_device(
-                        self.options.device_id, self.options.scan_seconds
-                    )
-                    devices = [item] if item else []
-                else:
-                    devices = filter_and_rank_discovered_devices(
-                        self.transport.discover(self.options.scan_seconds),
-                        target_device_name=self.options.device_name,
-                    )
-                rows = [
-                    {
-                        "device_id": device.device_id,
-                        "name": device.name,
-                        "rssi": device.rssi,
-                        "service_uuids": device.service_uuids,
-                        "matched_by_service": device.matched_by_service,
-                    }
-                    for device in devices
-                ]
-                phase["discovered_devices"] = rows
-                self.evidence.save()
+                devices = self._discover(phase)
+                if scan_only:
+                    return None
+                rows = [d.scan_record() for d in devices]
                 if not devices:
                     raise AcceptanceFailure(
-                        "no_target", "No matching wristband advertisement received"
+                        "no_target",
+                        "No matching wristband; see scan.classification, "
+                        "raw_devices, timeline.jsonl and bleak-scan.log",
                     )
                 index = 0
                 if len(devices) > 1:

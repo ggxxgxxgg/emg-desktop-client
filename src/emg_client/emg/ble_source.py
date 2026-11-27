@@ -76,6 +76,14 @@ class BleDiscoveredDevice:
             bool(self.matched_by_service or has_target_svc),
         )
 
+    def scan_record(self) -> dict[str, Any]:
+        """Serializable identity fields, without copying the native BLEDevice handle."""
+        return {
+            "device_id": self.device_id, "name": self.name, "rssi": self.rssi,
+            "service_uuids": list(self.service_uuids),
+            "matched_by_service": self.matched_by_service,
+        }
+
 
 @dataclass(slots=True)
 class BleLinkDiagnostics:
@@ -220,6 +228,28 @@ class BleGattTransport(ABC):
         target = normalize_ble_device_id(device_id)
         return next((d for d in self.discover(timeout_s) if d.device_id == target), None)
 
+    def scan_devices(
+        self, timeout_s: float, *, device_id: str | None = None,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> list[BleDiscoveredDevice]:
+        """Snapshot fallback for injected transports; native scanning overrides readiness/events."""
+        emit = on_event or (lambda name, details: None)
+        emit("scan_requested", {"timeout_s": timeout_s, "device_id": device_id})
+        devices: list[BleDiscoveredDevice] = []
+        try:
+            emit("scan_ready", {"backend": "injected", "scanning_mode": "simulated"})
+            if device_id:
+                found = self.find_device(device_id, timeout_s)
+                devices = [found] if found is not None else []
+            else:
+                devices = self.discover(timeout_s)
+            for item in devices:
+                emit("scan_advertisement", item.scan_record())
+            return devices
+        finally:
+            emit("scan_finished", {"raw_devices": [d.scan_record() for d in devices],
+                                   "advertisement_count": len(devices), "invalid_id_count": 0})
+
     def close(self) -> None:
         """Release this transport after its final use."""
         self.disconnect()
@@ -305,64 +335,107 @@ class BleakGattTransport(BleGattTransport):
             raise
 
     def find_device(self, device_id: str, timeout_s: float) -> BleDiscoveredDevice | None:
-        from bleak import BleakScanner
-
         target = normalize_ble_device_id(device_id)
-        found: BleDiscoveredDevice | None = None
-
-        def matches(device: Any, advertisement: Any) -> bool:
-            nonlocal found
-            if not is_valid_ble_device_id(device.address):
-                return False
-            if normalize_ble_device_id(device.address) != target:
-                return False
-            found = BleDiscoveredDevice(
-                device_id=device.address,
-                name=advertisement.local_name or device.name or "unknown",
-                rssi=advertisement.rssi,
-                service_uuids=tuple(advertisement.service_uuids or ()),
-                raw_device=device,
-            )
-            return True
-
-        async def scan() -> BleDiscoveredDevice | None:
-            await BleakScanner.find_device_by_filter(matches, timeout=timeout_s)
-            return found
-
-        return self._run_coro(scan(), timeout_s=timeout_s + 5.0)
+        return next((d for d in self.scan_devices(timeout_s, device_id=target)
+                     if d.device_id == target), None)
 
     def discover(self, timeout_s: float) -> list[BleDiscoveredDevice]:
+        return self.scan_devices(timeout_s)
+
+    def scan_devices(
+        self, timeout_s: float, *, device_id: str | None = None,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> list[BleDiscoveredDevice]:
+        """Retain every observed identity across partial updates and BlueZ device removals."""
         from bleak import BleakScanner
 
+        target = normalize_ble_device_id(device_id) if device_id else None
+        emit = on_event or (lambda name, details: None)
+
         async def _scan() -> list[BleDiscoveredDevice]:
-            discovered_map = await BleakScanner.discover(
-                timeout=max(0.5, float(timeout_s)),
-                return_adv=True,
-            )
-            results: list[BleDiscoveredDevice] = []
-            for ble_dev, adv_data in discovered_map.values():
+            observed: dict[str, BleDiscoveredDevice] = {}
+            finished = asyncio.Event()
+            callback_error: Exception | None = None
+            advertisement_count = 0
+            invalid_id_count = 0
+
+            def on_detection(ble_dev: Any, adv_data: Any) -> None:
+                nonlocal callback_error
+                try:
+                    receive(ble_dev, adv_data)
+                except Exception as exc:
+                    callback_error = exc
+                    finished.set()
+
+            def receive(ble_dev: Any, adv_data: Any) -> None:
+                nonlocal advertisement_count, invalid_id_count
+                advertisement_count += 1
                 addr = getattr(ble_dev, "address", "") or ""
-                if not is_valid_ble_device_id(addr):
-                    continue
-                name = (
-                    getattr(adv_data, "local_name", None)
-                    or getattr(ble_dev, "name", None)
-                    or "unknown"
-                )
+                valid_id = is_valid_ble_device_id(addr)
+                local_name = getattr(adv_data, "local_name", None)
+                device_name = getattr(ble_dev, "name", None)
                 rssi = getattr(adv_data, "rssi", None)
                 service_uuids = tuple(
                     str(u).lower() for u in (getattr(adv_data, "service_uuids", None) or ())
                 )
-                results.append(
-                    BleDiscoveredDevice(
-                        device_id=self._ble_adapter.normalize_device_id(addr),
-                        name=name,
-                        rssi=int(rssi) if rssi is not None else None,
-                        service_uuids=service_uuids,
-                        raw_device=ble_dev,
+                row: dict[str, Any] = {
+                    "device_id": normalize_ble_device_id(addr) if valid_id else addr,
+                    "name": local_name or device_name or "unknown", "valid_id": valid_id,
+                    "local_name": local_name, "device_name": device_name, "rssi": rssi,
+                    "service_uuids": list(service_uuids),
+                    "manufacturer_data": {
+                        str(k): bytes(v).hex()
+                        for k, v in (getattr(adv_data, "manufacturer_data", {}) or {}).items()
+                    },
+                    "service_data": {str(k): bytes(v).hex() for k, v in
+                                     (getattr(adv_data, "service_data", {}) or {}).items()},
+                    "tx_power": getattr(adv_data, "tx_power", None),
+                }
+                details = getattr(ble_dev, "details", None)
+                if isinstance(details, dict):
+                    row["platform_path"] = details.get("path")
+                if valid_id:
+                    key = row["device_id"]
+                    previous = observed.get(key)
+                    observed[key] = BleDiscoveredDevice(
+                        device_id=key,
+                        name=(local_name or device_name
+                              or (previous.name if previous else "unknown")),
+                        rssi=rssi, raw_device=ble_dev,
+                        service_uuids=tuple(dict.fromkeys((
+                            *(previous.service_uuids if previous else ()), *service_uuids,
+                        ))),
                     )
-                )
-            return results
+                    row["merged_device"] = observed[key].scan_record()
+                else:
+                    invalid_id_count += 1
+                emit("scan_advertisement", row)
+                if valid_id and target == row["device_id"]:
+                    finished.set()
+
+            emit("scan_requested", {"timeout_s": timeout_s, "device_id": target,
+                                    "backend": self._ble_adapter.backend_name()})
+            scanner = BleakScanner(detection_callback=on_detection, scanning_mode="active")
+            try:
+                await scanner.start()
+                emit("scan_ready", {"scanning_mode": "active",
+                                    "backend": self._ble_adapter.backend_name()})
+                try:
+                    await asyncio.wait_for(finished.wait(), timeout=float(timeout_s))
+                except TimeoutError:
+                    pass
+                if callback_error is not None:
+                    raise callback_error
+                return list(observed.values())
+            finally:
+                try:
+                    await scanner.stop()
+                finally:
+                    emit("scan_finished", {
+                        "raw_devices": [d.scan_record() for d in observed.values()],
+                        "advertisement_count": advertisement_count,
+                        "invalid_id_count": invalid_id_count,
+                    })
 
         return self._run_coro(_scan(), timeout_s=timeout_s + 5.0)
 
