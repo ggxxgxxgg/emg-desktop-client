@@ -192,7 +192,12 @@ def main(argv: list[str] | None = None) -> int:
                             "advertisement_count", 0
                         ),
                     ) if args.suite == "scan" else {
-                        "classification": "recovery_trace_recorded",
+                        "classification": (
+                            "recovery_trace_recorded" if any(
+                                p["name"] == "controlled_disconnect"
+                                for p in evidence.report["phases"]
+                            ) else "pre_recovery_trace_recorded"
+                        ),
                         "scope": "raw HCI evidence; connection/disconnection reasons need review",
                     }
                 )

@@ -203,13 +203,14 @@ def test_ble_two_phase_handshake_5s_heartbeat_and_stop_stream_persistent_link() 
     assert transport.written_commands[-1]["cmd"] == 4
     assert transport.written_commands[-1]["secret"] == "emg_sync"
 
-    # Stop collection: sends cmd=5 and unsubscribes FAD3, but keeps Phase 1 connection alive!
+    # Stop collection: acknowledge cmd=5, retain the subscription and close sample ingress.
     source.stop_stream()
     assert source.is_streaming is False
     assert source.is_connected is True
     assert source.phase == BleConnectionPhase.CONNECTED_PHASE1
     assert source.link_diagnostics.cmd5_stop_sent_count == 1
-    assert source.link_diagnostics.fad3_subscribed is False
+    assert source.link_diagnostics.fad3_subscribed is True
+    assert not source._accept_fad3
     assert transport.is_connected() is True
     assert transport.disconnect_call_count == 0
 

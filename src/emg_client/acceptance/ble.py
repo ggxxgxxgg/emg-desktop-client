@@ -308,7 +308,13 @@ class LinkAcceptance:
             status = self.status_queue.get_nowait()
             self.evidence.event("p2_status", payload=asdict(status))
             if status.event_type == StatusEventType.ERROR:
-                raise AcceptanceFailure("connection_failed", status.payload["error"])
+                if status.payload.get("traceback"):
+                    with (self.evidence.path / "errors.log").open("a", encoding="utf-8") as log:
+                        log.write(status.payload["traceback"] + "\n")
+                outcome = {
+                    "start_stream": "stream_start_failed", "stop_stream": "stream_stop_failed",
+                }.get(status.payload.get("operation"), "connection_failed")
+                raise AcceptanceFailure(outcome, status.payload["error"])
         self.drain()
 
     def drain(self, samples: WindowSamples | None = None) -> None:
@@ -681,6 +687,7 @@ class LinkAcceptance:
         finally:
             active_error = sys.exc_info()[0] is not None
             errors = []
+            drained_packets = drained_samples = 0
             if self.source is not None:
                 try:
                     self.source.disconnect()
@@ -691,6 +698,22 @@ class LinkAcceptance:
             except Exception as exc:
                 errors.append(str(exc))
             errors.extend(self.transport.async_errors)
+            if self.source is not None:
+                # A StartNotify timeout can leave real notifications in the queue even
+                # though no SESSION_STARTED was emitted. Save them after radio teardown;
+                # they are cleanup evidence, not samples from an accepted P2 session.
+                before = self.source.notification_accounting()["dequeued"]
+                try:
+                    while self.source.notification_accounting()["pending"]:
+                        batch = self.source.drain_buffered_batch()
+                        if batch is not None:
+                            drained_samples += batch.sample_count
+                    drained_packets = self.source.notification_accounting()["dequeued"] - before
+                except Exception as exc:
+                    errors.append(f"Final notification drain: {type(exc).__name__}: {exc}")
+                if drained_packets:
+                    self.evidence.event("cleanup_notification_drain", self.now(),
+                                        packets=drained_packets, samples=drained_samples)
             if self._raw_packets_file is not None:
                 self._raw_packets_file.close()
                 self._raw_packets_file = None
@@ -700,6 +723,10 @@ class LinkAcceptance:
                 "disconnected": not self.transport.is_connected(),
                 "errors": errors,
             }
+            if drained_packets:
+                self.evidence.report["cleanup"]["ble"].update(
+                    drained_packets=drained_packets, drained_samples=drained_samples,
+                )
             self.evidence.save()
             if errors:
                 failure = AcceptanceFailure("cleanup_failed", "; ".join(errors))

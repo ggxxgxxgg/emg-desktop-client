@@ -224,6 +224,7 @@ def test_notification_overflow_discard_and_stop_drain_are_accounted(monkeypatch)
         "dequeued": 0,
         "overflow": 2,
         "discarded": 0,
+        "inactive": 0,
         "pending": 2,
     }
     source.stop_stream()

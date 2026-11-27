@@ -30,7 +30,8 @@ def test_waits_stopped_without_spending_recovery_window_then_recovers(tmp_path, 
         assert "Enter" in prompt
         assert runner.source.is_connected
         assert not runner.source.is_streaming
-        assert not runner.transport.fad3_subscribed
+        assert runner.transport.fad3_subscribed
+        assert not runner.source._accept_fad3
         assert runner.source.notification_accounting()["pending"] == 0
         assert (
             runner.runtime.sample_accounting.enqueued == runner.runtime.sample_accounting.consumed

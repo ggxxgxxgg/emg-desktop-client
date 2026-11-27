@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import queue
 import time
+import traceback
 from dataclasses import asdict
 from typing import Any
 
@@ -406,6 +407,7 @@ class P2EmgRuntime:
             return True
 
         if cmd.command_type == ControlCommandType.START_SESSION:
+            operation = "connect"
             try:
                 if "config" in cmd.payload:
                     self._configure_source(AppConfig.from_dict(cmd.payload["config"]).emg)
@@ -414,6 +416,7 @@ class P2EmgRuntime:
                     self._pipeline.reset()
                 self._pipeline.sync_sample_rate(self._source.sample_rate_hz)
                 if not self._source.is_streaming:
+                    operation = "start_stream"
                     self._source.start_stream()
                 self._session_active = True
                 self._session_id = str(cmd.payload.get("session_id", "default"))
@@ -427,7 +430,12 @@ class P2EmgRuntime:
                 self.emit_status(
                     StatusEventType.ERROR,
                     correlation_id=cmd.command_id,
-                    payload={"error": f"Failed to start EMG session: {exc}"},
+                    payload={
+                        "error": f"Failed to start EMG session ({operation}, "
+                                 f"{type(exc).__name__}): {exc}",
+                        "operation": operation, "error_type": type(exc).__name__,
+                        "traceback": traceback.format_exc(),
+                    },
                 )
             return True
 
@@ -446,7 +454,9 @@ class P2EmgRuntime:
                 self.emit_status(
                     StatusEventType.ERROR,
                     correlation_id=cmd.command_id,
-                    payload={"error": f"Error stopping EMG stream: {exc}"},
+                    payload={"error": f"Error stopping EMG stream ({type(exc).__name__}): {exc}",
+                             "operation": "stop_stream", "error_type": type(exc).__name__,
+                             "traceback": traceback.format_exc()},
                 )
             self._session_active = False
             self.emit_status(

@@ -119,6 +119,10 @@ class BleLinkDiagnostics:
     notification_dequeued_count: int = 0
     notification_overflow_count: int = 0
     notification_discarded_count: int = 0
+    notification_inactive_count: int = 0
+    command_ack_count: int = 0
+    command_ack_timeout_count: int = 0
+    command_rejected_count: int = 0
     watchdog_trigger_count: int = 0
     unexpected_disconnect_count: int = 0
     reconnect_attempt_count: int = 0
@@ -844,7 +848,7 @@ class SimulatedBleGattTransport(BleGattTransport):
         if self.auto_ack_fad2 and self._fad2_cb is not None:
             ack = {
                 "cmd": parsed.get("cmd"),
-                "req": parsed.get("req", -1),
+                "req": parsed.get("req", 4 if parsed.get("cmd") == 4 else -1),
                 "status": "ok",
                 "data": "{}",
             }
@@ -990,6 +994,12 @@ class BleakEmgSource(EmgDeviceSource):
             maxsize=notification_queue_size
         )
         self._notification_lock = threading.Lock()
+        self._accept_fad3 = False
+        self._stream_start_requested = False
+        self._ack_lock = threading.Lock()
+        self._ack_event = threading.Event()
+        self._expected_ack: tuple[int, int] | None = None
+        self._command_ack: dict[str, Any] | None = None
         self._discovered_cache: dict[str, BleDiscoveredDevice] = {}
 
         self._manual_disconnect: bool = False
@@ -1062,15 +1072,80 @@ class BleakEmgSource(EmgDeviceSource):
     def _on_fad2_notification(self, payload: bytes) -> None:
         text = payload.decode("utf-8", errors="replace")
         self._link_diagnostics.fad2_responses.append(text)
+        try:
+            response = json.loads(text)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(response, dict):
+            return
+        with self._ack_lock:
+            if (self._expected_ack == (response.get("cmd"), response.get("req"))
+                    and self._command_ack is None):
+                self._command_ack = response
+                self._ack_event.set()
+
+    def _write_acknowledged_command(self, payload: bytes) -> None:
+        """Serialize application commands using matching FAD2 replies, not write completion."""
+        command = json.loads(payload)
+        cmd, req = command["cmd"], command.get("req", 4)
+        deadline = self._clock_fn() + self._ble_config.handshake_timeout_ms * 1_000_000
+        if self._reconnect_deadline_ns is not None:
+            deadline = min(deadline, self._reconnect_deadline_ns)
+        with self._ack_lock:
+            self._expected_ack = (cmd, req)
+            self._command_ack = None
+            self._ack_event.clear()
+        try:
+            if self._clock_fn() >= deadline:
+                raise TimeoutError(f"No time remaining for FAD2 cmd={cmd} req={req}")
+            self._transport.write_fad1(payload)
+            counter = {
+                7: "cmd7_load_config_sent_count", 8: "cmd8_config_sent_count",
+                3: "cmd3_start_sent_count", 5: "cmd5_stop_sent_count",
+                4: "cmd4_heartbeat_sent_count",
+            }[cmd]
+            setattr(self._link_diagnostics, counter, getattr(self._link_diagnostics, counter) + 1)
+            self._record_event("command_sent", cmd=cmd, req=req)
+            while not self._ack_event.is_set():
+                remaining_s = (deadline - self._clock_fn()) / 1e9
+                if remaining_s <= 0:
+                    self._link_diagnostics.command_ack_timeout_count += 1
+                    raise TimeoutError(f"FAD2 acknowledgement timed out: cmd={cmd} req={req}")
+                if not self._transport.is_connected():
+                    raise ConnectionError(f"Disconnected while awaiting FAD2 cmd={cmd} req={req}")
+                if self._uses_custom_sleep:
+                    self._sleep_fn(min(0.01, remaining_s))
+                else:
+                    self._ack_event.wait(min(0.05, remaining_s))
+            with self._ack_lock:
+                response = self._command_ack
+            if response is None:
+                raise ConnectionError(f"Disconnected while awaiting FAD2 cmd={cmd} req={req}")
+            accepted = (
+                response.get("status") in ("ok", "success") or response.get("ok") in (1, True)
+            ) and response.get("ok") not in (0, False) and response.get("status") not in (
+                "error", "failed", "failure"
+            )
+            if not accepted or (cmd == 8 and "sr" in response and response["sr"] != command["sr"]):
+                self._link_diagnostics.command_rejected_count += 1
+                raise RuntimeError(f"FAD2 rejected/mismatched cmd={cmd} req={req}: {response}")
+            self._link_diagnostics.command_ack_count += 1
+            self._record_event("command_acknowledged", cmd=cmd, req=req, response=response)
+        finally:
+            with self._ack_lock:
+                self._expected_ack = None
 
     def _on_fad3_notification(self, payload: bytes) -> None:
         now_ns = self._clock_fn()
-        self._last_packet_mono_ns = now_ns
         with self._notification_lock:
             self._link_diagnostics.fad3_notification_count += 1
             self._link_diagnostics.max_notification_bytes = max(
                 self._link_diagnostics.max_notification_bytes, len(payload)
             )
+            if not self._accept_fad3:
+                self._link_diagnostics.notification_inactive_count += 1
+                return
+            self._last_packet_mono_ns = now_ns
             try:
                 self._packet_queue.put_nowait((now_ns, bytes(payload)))
                 self._link_diagnostics.notification_enqueued_count += 1
@@ -1087,6 +1162,7 @@ class BleakEmgSource(EmgDeviceSource):
                 "dequeued": diag.notification_dequeued_count,
                 "overflow": diag.notification_overflow_count,
                 "discarded": diag.notification_discarded_count,
+                "inactive": diag.notification_inactive_count,
                 "pending": (diag.notification_enqueued_count
                             - diag.notification_dequeued_count - diag.notification_discarded_count),
             }
@@ -1098,6 +1174,9 @@ class BleakEmgSource(EmgDeviceSource):
         self._link_diagnostics.phase1_ready = False
         self._link_diagnostics.fad2_subscribed = False
         self._link_diagnostics.fad3_subscribed = False
+        with self._notification_lock:
+            self._accept_fad3 = False
+        self._ack_event.set()
         if not self._manual_disconnect and was_connected:
             self._unexpected_disconnect_pending = True
             self._link_diagnostics.unexpected_disconnect_count += 1
@@ -1143,8 +1222,7 @@ class BleakEmgSource(EmgDeviceSource):
 
         if self._load_config_on_connect:
             cmd7 = BleGattCommandBuilder.build_load_config_command()
-            self._transport.write_fad1(cmd7)
-            self._link_diagnostics.cmd7_load_config_sent_count += 1
+            self._write_acknowledged_command(cmd7)
 
         self._connected = True
         self._unexpected_disconnect_pending = False
@@ -1154,7 +1232,7 @@ class BleakEmgSource(EmgDeviceSource):
         self._record_event("phase1_connected")
 
     def _perform_phase2_start(self) -> None:
-        """Execute Phase 2 acquisition handshake (cmd=8 -> delay -> cmd=3 -> delay -> FAD3)."""
+        """Acknowledge configuration/start, subscribing once per connection to FAD3."""
         if not self._connected or not self._transport.is_connected():
             raise RuntimeError("Cannot start Phase 2 stream before Phase 1 connect()")
 
@@ -1173,28 +1251,49 @@ class BleakEmgSource(EmgDeviceSource):
             except queue.Empty:
                 break
 
-        cmd8 = BleGattCommandBuilder.build_config_command(
-            sampling_rate=self._sample_rate_hz,
-            config_u=self._ble_config.config_u,
-            config_m=self._ble_config.config_m,
-            config_d=self._ble_config.config_d,
-        )
-        self._transport.write_fad1(cmd8)
-        self._link_diagnostics.cmd8_config_sent_count += 1
-        self._link_diagnostics.last_cmd8_sampling_rate = self._sample_rate_hz
+        stage = "cmd=8 configuration"
+        try:
+            cmd8 = BleGattCommandBuilder.build_config_command(
+                sampling_rate=self._sample_rate_hz,
+                config_u=self._ble_config.config_u,
+                config_m=self._ble_config.config_m,
+                config_d=self._ble_config.config_d,
+            )
+            self._write_acknowledged_command(cmd8)
+            self._link_diagnostics.last_cmd8_sampling_rate = self._sample_rate_hz
 
-        if self._config_to_start_delay_s > 0.0:
-            self._sleep_fn(self._config_to_start_delay_s)
+            if self._config_to_start_delay_s > 0.0:
+                self._sleep_fn(self._config_to_start_delay_s)
 
-        cmd3 = BleGattCommandBuilder.build_start_command()
-        self._transport.write_fad1(cmd3)
-        self._link_diagnostics.cmd3_start_sent_count += 1
+            stage = "cmd=3 start"
+            # Accept early samples while awaiting the start response. A failed start
+            # still owns an active device stream and its queued evidence until cleanup.
+            with self._notification_lock:
+                self._accept_fad3 = True
+            self._stream_start_requested = True
+            self._write_acknowledged_command(BleGattCommandBuilder.build_start_command())
 
-        if self._start_to_subscribe_delay_s > 0.0:
-            self._sleep_fn(self._start_to_subscribe_delay_s)
+            if self._start_to_subscribe_delay_s > 0.0:
+                self._sleep_fn(self._start_to_subscribe_delay_s)
 
-        self._transport.subscribe_fad3(self._on_fad3_notification)
-        self._link_diagnostics.fad3_subscribed = True
+            stage = "FAD3 StartNotify"
+            if not self._link_diagnostics.fad3_subscribed:
+                self._transport.subscribe_fad3(self._on_fad3_notification)
+                self._link_diagnostics.fad3_subscribed = True
+        except Exception as exc:
+            error = f"BLE stream start failed at {stage}: {type(exc).__name__}: {exc}"
+            self._link_diagnostics.last_error = error
+            self._record_event("stream_start_failed", stage=stage,
+                               error_type=type(exc).__name__, error=error)
+            manual_disconnect = self._manual_disconnect
+            try:
+                self.disconnect()
+            except Exception as cleanup_exc:
+                self._record_event("stream_start_cleanup_failed", error=str(cleanup_exc),
+                                   error_type=type(cleanup_exc).__name__)
+            finally:
+                self._manual_disconnect = manual_disconnect
+            raise RuntimeError(error) from exc
 
         now_ns = self._clock_fn()
         self._stream_start_mono_ns = now_ns
@@ -1219,31 +1318,48 @@ class BleakEmgSource(EmgDeviceSource):
 
     def stop_stream(self) -> None:
         """Stop EMG streaming via cmd=5 while preserving Phase 1 BLE GATT connection."""
-        if not self._streaming:
+        if not self._streaming and not self._stream_start_requested:
             return
 
-        if self._connected and self._transport.is_connected():
-            cmd5 = BleGattCommandBuilder.build_stop_command()
-            self._transport.write_fad1(cmd5)
-            self._link_diagnostics.cmd5_stop_sent_count += 1
-            self._transport.unsubscribe_fad3()
-
-        self._streaming = False
-        self._link_diagnostics.phase2_streaming = False
-        self._link_diagnostics.fad3_subscribed = False
-        if self._connected:
-            self._link_diagnostics.phase = BleConnectionPhase.CONNECTED_PHASE1
-        else:
-            self._link_diagnostics.phase = BleConnectionPhase.IDLE
+        try:
+            if self._connected and self._transport.is_connected():
+                self._write_acknowledged_command(BleGattCommandBuilder.build_stop_command())
+        except Exception:
+            # An unacknowledged stop cannot be reported as an idle, persistent link.
+            # Release this device connection without recursively issuing another stop.
+            self._stream_start_requested = False
+            self._streaming = False
+            manual_disconnect = self._manual_disconnect
+            try:
+                self.disconnect()
+            except Exception as cleanup_exc:
+                self._record_event("stop_failure_cleanup_failed", error=str(cleanup_exc),
+                                   error_type=type(cleanup_exc).__name__)
+            finally:
+                self._manual_disconnect = manual_disconnect
+            raise
+        finally:
+            # CCCD subscription belongs to the connection. StopNotify/StartNotify
+            # churn is unnecessary and can hang even while the device is notifying.
+            with self._notification_lock:
+                self._accept_fad3 = False
+            self._stream_start_requested = False
+            self._streaming = False
+            self._link_diagnostics.phase2_streaming = False
+            self._link_diagnostics.phase = (
+                BleConnectionPhase.CONNECTED_PHASE1 if self._connected else BleConnectionPhase.IDLE
+            )
 
     def disconnect(self) -> None:
         """Gracefully stop active streaming (if any) and close the BLE GATT connection."""
         self._manual_disconnect = True
         self._unexpected_disconnect_pending = False
-        if self._streaming:
+        if self._streaming or self._stream_start_requested:
             try:
                 self.stop_stream()
-            except Exception:
+            except Exception as exc:
+                self._record_event("stop_during_disconnect_failed", error=str(exc),
+                                   error_type=type(exc).__name__)
                 self._streaming = False
                 self._link_diagnostics.phase2_streaming = False
                 self._link_diagnostics.fad3_subscribed = False
@@ -1256,15 +1372,20 @@ class BleakEmgSource(EmgDeviceSource):
         self._transport.disconnect()
 
         self._connected = False
+        with self._notification_lock:
+            self._accept_fad3 = False
+        self._stream_start_requested = False
         self._link_diagnostics.connected = False
         self._link_diagnostics.phase1_ready = False
         self._link_diagnostics.fad2_subscribed = False
+        self._link_diagnostics.fad3_subscribed = False
         self._link_diagnostics.phase = BleConnectionPhase.IDLE
 
     def _maybe_send_time_sync_heartbeat(self, now_ns: int) -> None:
         if not self._ble_config.enable_time_sync:
             return
-        if not self._connected or not self._streaming or not self._transport.is_connected():
+        if (not self._connected or not self._streaming or not self._transport.is_connected()
+                or self._unexpected_disconnect_pending):
             return
         interval_ns = int(self._ble_config.time_sync_interval_ms) * 1_000_000
         if (now_ns - self._last_heartbeat_mono_ns) >= interval_ns:
@@ -1272,8 +1393,18 @@ class BleakEmgSource(EmgDeviceSource):
                 secret=self._ble_config.time_sync_secret,
                 timestamp_ms=self._wall_clock_ms_fn(),
             )
-            self._transport.write_fad1(cmd4)
-            self._link_diagnostics.cmd4_heartbeat_sent_count += 1
+            try:
+                self._write_acknowledged_command(cmd4)
+            except Exception as exc:
+                self._record_event("heartbeat_failed", error_type=type(exc).__name__,
+                                   error=str(exc))
+                if not self._enable_auto_reconnect or self._manual_disconnect:
+                    raise
+                # Power loss can arrive while waiting for cmd=4, between read_batch's
+                # initial link check and packet drain. Let its normal recovery path run.
+                self._unexpected_disconnect_pending = True
+                self._link_diagnostics.last_error = str(exc)
+                return
             self._last_heartbeat_mono_ns = now_ns
 
     def set_reconnect_deadline(self, deadline_ns: int | None) -> None:
@@ -1296,6 +1427,9 @@ class BleakEmgSource(EmgDeviceSource):
         """Run exponential backoff reconnection (2s..30s) and optionally recover Phase 2 stream."""
         self._link_diagnostics.phase = BleConnectionPhase.RECONNECTING
         self._connected = False
+        with self._notification_lock:
+            self._accept_fad3 = False
+        self._link_diagnostics.fad3_subscribed = False
         try:
             self._transport.disconnect()
         except Exception:

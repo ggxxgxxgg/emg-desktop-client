@@ -45,6 +45,18 @@ Mock 使用模拟 GATT 验证同一 BLE 状态机，并通过正常四进程客�
 不计入吞吐或恢复时长。只有看到“现在断电”才操作电源，恢复供电后不用再次按键。
 取消等待会保留已完成阶段和清理结果；Mock 自动确认，`--skip-disconnect` 跳过此等待。
 
+FAD3订阅现在随GATT连接保留，同一连接反复开停不会再次调用StartNotify/StopNotify。
+停采通过cmd=5确认后关闭样本接收入口；已接收尾包正常排空，停采后的迟到通知仅计入
+`notifications.inactive`，不积压、不进入下一会话。重连后重新订阅。
+cmd=7/8/3/4/5串行等待对应cmd/req的FAD2成功响应；配置响应提供sr时必须与请求一致。
+缺失确认会明确超时，拒绝/不匹配会报错，不把命令写出当成设备已完成配置。
+成功响应也不等同于真实2000Hz达标，仍须测量原始tick与主机到达率。
+
+开流失败返回`stream_start_failed`并保留操作、异常类型与完整traceback；若cmd=3已经发出，
+仍尝试停止设备流并释放连接。验收收尾把异常阶段已接收但尚未处理的包写入原始捕获，
+`cleanup.ble.drained_samples`与有效P2会话计数分开记录。通知守恒为
+`received = enqueued + overflow + inactive`，`enqueued = dequeued + discarded + pending`。
+
 断链后每次重试先扫描同一设备 ID，使用新收到的原生设备对象连接，再验证 FADE/FADD
 服务并重放两阶段握手。恢复测试的 `--recovery-seconds` 控制观察和重试窗口，
 不再固定三次即退出；截止后不启动下一次发现/连接/开流，已开始的操作及清理仍有各自超时。
