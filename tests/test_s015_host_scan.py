@@ -121,6 +121,7 @@ def test_host_snapshot_reads_only_supplied_sysfs(tmp_path):
 
 class FakeMonitorProcess:
     def __init__(self, command, *, stdout, stderr, **kwargs):
+        assert kwargs["start_new_session"] is False
         self.returncode = None
         self.stdout_file = stdout
         self.signals = []

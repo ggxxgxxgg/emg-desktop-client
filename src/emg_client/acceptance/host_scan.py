@@ -104,7 +104,8 @@ class HciMonitor:
                 stdout=self.output,
                 stderr=subprocess.STDOUT,
                 env={**os.environ, "LC_ALL": "C"},
-                start_new_session=True,
+                # Keep the operator's terminal session: sudo -v caches a tty-scoped ticket.
+                start_new_session=False,
             )
             deadline = time.monotonic() + ready_timeout
             while time.monotonic() < deadline:
