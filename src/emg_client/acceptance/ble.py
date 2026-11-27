@@ -15,6 +15,7 @@ from typing import Any
 import numpy as np
 
 from emg_client.acceptance.evidence import AcceptanceFailure, EvidenceRun
+from emg_client.acceptance.host_scan import HciMonitor
 from emg_client.config.models import AppConfig
 from emg_client.contracts.ipc import (
     ControlCommand,
@@ -145,6 +146,7 @@ class LinkAcceptance:
         input_fn: Callable[[str], str] = input,
         confirmation_fn: Callable[[str], str] | None = None,
         phase_hook: Callable[[str, LinkAcceptance], None] | None = None,
+        recovery_monitor: HciMonitor | None = None,
     ):
         self.options = options
         self.evidence = evidence
@@ -180,6 +182,7 @@ class LinkAcceptance:
         if self.confirm_disconnect is None and options.mode == "real":
             self.confirm_disconnect = input_fn
         self.phase_hook = phase_hook
+        self.recovery_monitor = recovery_monitor
         self.source: BleakEmgSource | None = None
         self.runtime: P2EmgRuntime | None = None
         self.data_queue: queue.Queue = queue.Queue(maxsize=256)
@@ -190,6 +193,60 @@ class LinkAcceptance:
         self.emit_mock_packets = True
         self._raw_packets_file = None
         self._raw_packets_count = 0
+        self._recovery_window_active = False
+
+    @contextmanager
+    def _backend_logging(self):
+        """Keep connection failures and final cleanup; raw FAD3 has its own binary capture."""
+        loggers = [logging.getLogger(name) for name in
+                   ("bleak", "dbus_fast", "asyncio", "emg_client.emg.ble_source")]
+        levels = [logger.level for logger in loggers]
+        handler = logging.FileHandler(self.evidence.path / "bleak-link.log", encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
+
+        def without_sample_payloads(record: logging.LogRecord) -> bool:
+            args = record.args
+            if (record.name == "bleak.backends.bluezdbus.manager" and isinstance(args, tuple)
+                    and len(args) == 4 and isinstance(args[3], list)):
+                body = args[3]
+                if (len(body) == 3 and body[0] == "org.bluez.GattCharacteristic1"
+                        and isinstance(body[1], dict) and set(body[1]) == {"Value"}):
+                    return False
+            return True
+
+        handler.addFilter(without_sample_payloads)
+        self.evidence.report["backend_log"] = {
+            "file": "bleak-link.log", "scope": "discovery through final transport cleanup",
+            "omitted": "characteristic Value-only signals; FAD3 bytes in fad3-packets.bin",
+        }
+        try:
+            for logger in loggers:
+                logger.addHandler(handler)
+                logger.setLevel(logging.DEBUG)
+            yield
+        finally:
+            for logger, level in zip(loggers, levels, strict=True):
+                logger.removeHandler(handler)
+                logger.setLevel(level)
+            handler.close()
+
+    def _link_event(self, name: str, at: int, details: dict[str, Any]) -> None:
+        self.evidence.event(name, at, **details)
+        if name == "unexpected_disconnect":
+            print("已观察到断连，等待腕带恢复供电与广播。", flush=True)
+        elif name == "reconnect_attempt":
+            print(
+                f"重连第 {details['attempt']} 次："
+                f"等待 {details['delay_ms'] / 1000:g} 秒后重新发现。", flush=True,
+            )
+        elif name == "reconnect_scan_ready":
+            print("重连扫描已就绪，正在等待同一腕带广播。", flush=True)
+        elif name == "reconnect_target_found":
+            print("已重新发现腕带，正在连接并发现服务。", flush=True)
+        elif name == "reconnect_failed":
+            print(f"本次重连失败（{details['stage']}）：{details['error']}", flush=True)
+        elif name == "reconnect_succeeded":
+            print("重连与开流完成，等待有效样本。", flush=True)
 
     def _record_packet(self, received_ns: int, payload: bytes) -> None:
         assert self._raw_packets_file is not None
@@ -274,7 +331,8 @@ class LinkAcceptance:
         self.runtime.acquire_and_process_once(read_timeout_s=0.01)
         self.drain(samples)
         diag = self.source.link_diagnostics
-        if not self.source.is_connected and diag.reconnect_failure_count:
+        if (not self.source.is_connected and diag.reconnect_failure_count
+                and not self._recovery_window_active):
             raise AcceptanceFailure("reconnect_exhausted", diag.last_error or "Reconnect exhausted")
 
     def prepare_disconnect_test(self) -> None:
@@ -293,6 +351,11 @@ class LinkAcceptance:
                 )
             phase["operator_ready"] = True
             self.evidence.event("disconnect_readiness_confirmed", self.now())
+        if self.recovery_monitor is not None:
+            with self.phase("recovery_monitor_ready"):
+                print("准备断电窗口的只读 HCI 抓包，请等待“现在断电”。", flush=True)
+                self.recovery_monitor.start()
+                self.evidence.event("hci_monitor_ready", self.now(), scope="controlled_disconnect")
         with self.phase("disconnect_resume"):
             self.command(ControlCommandType.START_SESSION)
         # Recheck data after an arbitrarily long wait, outside the controlled recovery window.
@@ -310,6 +373,9 @@ class LinkAcceptance:
             samples_at_reconnect: int | None = None
             notifications_at_reconnect: int | None = None
             if recovery:
+                self._recovery_window_active = True
+                self.source.set_reconnect_deadline(deadline)
+                phase["reconnect_policy"] = "retry_until_observation_deadline"
                 self.evidence.event(
                     "user_disconnect_requested", self.now(), interval_excluded_from_stable_rate=True
                 )
@@ -368,6 +434,9 @@ class LinkAcceptance:
                 if not samples.samples:
                     raise AcceptanceFailure("zero_samples", f"{name}: no valid EMG samples")
             finally:
+                if recovery:
+                    self.source.set_reconnect_deadline(None)
+                    self._recovery_window_active = False
                 elapsed = (self.now() - started) / 1e9
                 phase.update(vars(samples))
                 phase["arrival_hz"] = samples.samples / elapsed if elapsed else 0.0
@@ -499,6 +568,10 @@ class LinkAcceptance:
         return devices
 
     def run(self, *, scan_only: bool = False) -> str | None:
+        with self._backend_logging():
+            return self._run(scan_only=scan_only)
+
+    def _run(self, *, scan_only: bool = False) -> str | None:
         selected: BleDiscoveredDevice | None = None
         try:
             with self.phase("discovery") as phase:
@@ -549,10 +622,7 @@ class LinkAcceptance:
                     ble_config=BleDeviceConfig(
                         sampling_rate=self.options.sample_rate, tick_unit=self.options.tick_unit
                     ),
-                    max_reconnect_attempts=3,
-                    event_callback=lambda name, at, details: self.evidence.event(
-                        name, at, **details
-                    ),
+                    event_callback=self._link_event,
                     packet_observer=self._record_packet,
                     **kwargs,
                 )
@@ -595,8 +665,13 @@ class LinkAcceptance:
                 self.command(ControlCommandType.START_SESSION)
             self.collect("restart_stream", self.options.restart_seconds)
             if not self.options.skip_disconnect:
-                self.prepare_disconnect_test()
-                self.collect("controlled_disconnect", self.options.recovery_seconds, recovery=True)
+                try:
+                    self.prepare_disconnect_test()
+                    self.collect("controlled_disconnect", self.options.recovery_seconds,
+                                 recovery=True)
+                finally:
+                    if self.recovery_monitor is not None:
+                        self.recovery_monitor.stop()
                 self.collect("recovered_stream", self.options.restart_seconds)
             else:
                 self.evidence.report["recovery_validation"] = "skipped_by_operator"
@@ -615,6 +690,7 @@ class LinkAcceptance:
                 self.transport.close()
             except Exception as exc:
                 errors.append(str(exc))
+            errors.extend(self.transport.async_errors)
             if self._raw_packets_file is not None:
                 self._raw_packets_file.close()
                 self._raw_packets_file = None

@@ -41,6 +41,41 @@ def test_mock_cannot_request_privileged_monitor(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_cli_link_monitor_is_deferred_until_operator_readiness(tmp_path, monkeypatch):
+    from emg_client.acceptance import host_scan
+    from emg_client.acceptance.evidence import EvidenceRun
+
+    evidence = EvidenceRun(tmp_path, "real", {})
+    created = []
+
+    def fake_process(command, **kwargs):
+        created.append(command)
+        return FakeMonitorProcess(command, **kwargs)
+
+    monkeypatch.setattr(host_scan.subprocess, "Popen", fake_process)
+    monkeypatch.setattr(cli, "host_bluetooth_snapshot", lambda: {})
+    monkeypatch.setattr(cli, "EvidenceRun", lambda *args: evidence)
+
+    class Runner:
+        def __init__(self, options, evidence, *, recovery_monitor):
+            assert options.scan_adapter == "hci2"
+            assert not created
+            assert not recovery_monitor.ready
+            self.monitor = recovery_monitor
+
+        def run(self):
+            # Simulate a run cancelled before confirmation. No privileged process is started.
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(cli, "LinkAcceptance", Runner)
+    code = cli.main(["--mode", "real", "--suite", "link", "--hci-monitor",
+                     "--scan-adapter", "hci2", "--output-root", str(tmp_path)])
+    assert code == 130
+    assert created == []
+    assert evidence.report["hci_scope"] == "controlled_disconnect"
+    assert evidence.report["hci_monitor"]["stopped"]
+
+
 SCAN_TRACE = """Bluetooth monitor ver 5.72
 = New Index: F4:4E:FC:8C:DD:1F (Primary,USB,hci0) [hci0]
 < HCI Command: LE Set Scan Parameters (0x08|0x000b) plen 7 [hci0]

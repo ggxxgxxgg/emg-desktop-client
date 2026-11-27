@@ -103,7 +103,7 @@ def test_full_mock_link_phases_heartbeat_and_separate_rate_windows(tmp_path, mon
         ("no_target", "no_target"),
         ("connect", "connection_failed"),
         ("zero", "zero_samples"),
-        ("reconnect", "reconnect_exhausted"),
+        ("reconnect", "reconnect_not_completed"),
         ("cancel", "cancelled"),
         ("scan_error", "error"),
         ("cleanup", "cleanup_failed"),
@@ -170,7 +170,7 @@ def test_multiple_targets_invalid_selection_is_not_auto_connected(tmp_path, monk
     assert transport.connect_call_count == 0
 
 
-def test_exact_target_uses_fast_discovery_once(tmp_path, monkeypatch):
+def test_exact_target_uses_fast_discovery_on_initial_connect_and_reconnect(tmp_path, monkeypatch):
     class TargetTransport(SimulatedBleGattTransport):
         find_calls = 0
 
@@ -185,7 +185,7 @@ def test_exact_target_uses_fast_discovery_once(tmp_path, monkeypatch):
     code, _, _ = run_link(
         tmp_path, monkeypatch, transport=transport, extra=("--device-id", "AA:BB:CC:DD:EE:01")
     )
-    assert code == 0 and transport.find_calls == 1
+    assert code == 0 and transport.find_calls == 2
 
 
 def test_malformed_packet_is_preserved_in_phase_diagnostics(tmp_path, monkeypatch):

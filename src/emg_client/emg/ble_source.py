@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import queue
 import re
 import threading
@@ -34,6 +35,8 @@ from emg_client.platform_adapters.base import (
     normalize_ble_device_id,
 )
 from emg_client.platform_adapters.registry import get_platform_bundle
+
+logger = logging.getLogger(__name__)
 
 
 class BleConnectionPhase(StrEnum):
@@ -262,6 +265,10 @@ class BleGattTransport(ABC):
     def mtu_details(self) -> dict[str, Any]:
         return {"observation": "transport_reported", "error": None}
 
+    @property
+    def async_errors(self) -> list[str]:
+        return []
+
     @abstractmethod
     def connect(
         self,
@@ -324,16 +331,32 @@ class BleakGattTransport(BleGattTransport):
         self._client: Any = None
         self._lock = threading.Lock()
         self._mtu_details: dict[str, Any] = {"observation": "not_observed", "error": None}
+        self._async_errors: list[str] = []
 
     @property
     def mtu_details(self) -> dict[str, Any]:
         return dict(self._mtu_details)
+
+    @property
+    def async_errors(self) -> list[str]:
+        return list(self._async_errors)
+
+    def _record_backend_error(self, message: str, exc: BaseException | None = None) -> None:
+        self._async_errors.append(f"{message}: {type(exc).__name__}: {exc}")
+        logger.error(message, exc_info=(type(exc), exc, exc.__traceback__) if exc else None)
+
+    def _on_loop_error(self, loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        # D-Bus can fail an unawaited internal Future outside connect()/disconnect().
+        # Preserve it in the run evidence as well as the backend log.
+        self._record_backend_error(context.get("message", "Async BLE error"),
+                                   context.get("exception"))
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._lock:
             if self._loop is not None and self._loop.is_running():
                 return self._loop
             loop = asyncio.new_event_loop()
+            loop.set_exception_handler(self._on_loop_error)
             thread = threading.Thread(
                 target=loop.run_forever,
                 name="bleak-gatt-loop",
@@ -346,12 +369,22 @@ class BleakGattTransport(BleGattTransport):
 
     def _run_coro(self, coro: Any, timeout_s: float = 20.0) -> Any:
         loop = self._ensure_loop()
-        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        settled = threading.Event()
+
+        async def run() -> Any:
+            try:
+                return await coro
+            finally:
+                settled.set()
+
+        future = asyncio.run_coroutine_threadsafe(run(), loop)
         try:
             return future.result(timeout=max(1.0, timeout_s))
         except BaseException:
             # Timeout and Ctrl+C must not leave a scanner/connection running in the loop.
             future.cancel()
+            if not settled.wait(timeout=5.0):
+                self._record_backend_error("BLE operation cancellation did not settle within 5s")
             raise
 
     def find_device(self, device_id: str, timeout_s: float) -> BleDiscoveredDevice | None:
@@ -481,11 +514,18 @@ class BleakGattTransport(BleGattTransport):
             BleConstants.SERVICE_UUID_ALTERNATE,
         ]
 
-        def _on_disconnected(_client: Any) -> None:
-            if disconnect_cb is not None:
-                disconnect_cb()
-
         async def _do_connect() -> tuple[str, int | None]:
+            ready = False
+
+            def _on_disconnected(disconnected_client: Any) -> None:
+                nonlocal ready
+                if disconnected_client is not self._client or not ready:
+                    logger.debug("Ignoring inactive/connecting client's disconnect: %s", device_id)
+                    return
+                ready = False
+                if disconnect_cb is not None:
+                    disconnect_cb()
+
             kwargs: dict[str, Any] = {
                 "disconnected_callback": _on_disconnected,
                 "timeout": max(1.0, float(timeout_s)),
@@ -498,47 +538,56 @@ class BleakGattTransport(BleGattTransport):
             client = BleakClient(target, **kwargs)
             self._client = client
             try:
+                logger.debug("GATT connect/services begin: %s", device_id)
                 await client.connect()
-            except BaseException:
-                await client.disconnect()
-                self._client = None
-                raise
+                logger.debug("GATT services resolved: %s", device_id)
 
-            # Resolve FADE primary vs FADD alternate service
-            active_service: str | None = None
-            gatt_services = getattr(client, "services", None)
-            if gatt_services is not None:
-                if gatt_services.get_service(BleConstants.SERVICE_UUID_PRIMARY) is not None:
-                    active_service = BleConstants.SERVICE_UUID_PRIMARY
-                elif gatt_services.get_service(BleConstants.SERVICE_UUID_ALTERNATE) is not None:
-                    active_service = BleConstants.SERVICE_UUID_ALTERNATE
+                # Resolve FADE primary vs FADD alternate service
+                active_service: str | None = None
+                gatt_services = getattr(client, "services", None)
+                if gatt_services is not None:
+                    if gatt_services.get_service(BleConstants.SERVICE_UUID_PRIMARY) is not None:
+                        active_service = BleConstants.SERVICE_UUID_PRIMARY
+                    elif gatt_services.get_service(BleConstants.SERVICE_UUID_ALTERNATE) is not None:
+                        active_service = BleConstants.SERVICE_UUID_ALTERNATE
+                    else:
+                        raise RuntimeError(
+                            f"Device {device_id} does not expose FADE or FADD wristband service"
+                        )
                 else:
-                    await client.disconnect()
-                    self._client = None
-                    raise RuntimeError(
-                        f"Device {device_id} does not expose FADE or FADD wristband service"
-                    )
-            else:
-                active_service = BleConstants.SERVICE_UUID_PRIMARY
+                    active_service = BleConstants.SERVICE_UUID_PRIMARY
 
-            self._mtu_details = {"observation": "not_observed", "error": None}
-            if self._ble_adapter.platform == HostPlatform.LINUX:
-                # Bleak's documented BlueZ workaround queries the negotiated MTU before notify.
-                # It does not request a particular MTU or prove any sample-rate guarantee.
-                acquire = getattr(getattr(client, "_backend", None), "_acquire_mtu", None)
-                if acquire is None:
-                    self._mtu_details["error"] = "BlueZ MTU acquisition unavailable"
-                    return active_service, None
+                self._mtu_details = {"observation": "not_observed", "error": None}
+                if self._ble_adapter.platform == HostPlatform.LINUX:
+                    # Query the actual MTU before notify; this does not request a particular MTU.
+                    acquire = getattr(getattr(client, "_backend", None), "_acquire_mtu", None)
+                    if acquire is None:
+                        self._mtu_details["error"] = "BlueZ MTU acquisition unavailable"
+                        ready = True
+                        return active_service, None
+                    try:
+                        await asyncio.wait_for(acquire(), timeout=3.0)
+                    except Exception as exc:
+                        self._mtu_details["error"] = f"{type(exc).__name__}: {exc}"
+                        ready = True
+                        return active_service, None
+                    self._mtu_details["observation"] = "bluez_acquired"
+                else:
+                    self._mtu_details["observation"] = "backend_reported"
+                mtu = int(client.mtu_size)
+                ready = True
+                return active_service, mtu
+            except BaseException:
+                logger.debug("GATT connection failed: %s", device_id, exc_info=True)
+                # Detach before cleanup: neither a late callback nor a cleanup error may
+                # overwrite another client or hide the original service-discovery failure.
+                if self._client is client:
+                    self._client = None
                 try:
-                    await asyncio.wait_for(acquire(), timeout=3.0)
+                    await asyncio.wait_for(client.disconnect(), timeout=5.0)
                 except Exception as exc:
-                    self._mtu_details["error"] = f"{type(exc).__name__}: {exc}"
-                    return active_service, None
-                self._mtu_details["observation"] = "bluez_acquired"
-            else:
-                self._mtu_details["observation"] = "backend_reported"
-            mtu = int(client.mtu_size)
-            return active_service, mtu
+                    self._record_backend_error("Failed connection cleanup", exc)
+                raise
 
         return self._run_coro(_do_connect(), timeout_s=timeout_s + 5.0)
 
@@ -548,8 +597,8 @@ class BleakGattTransport(BleGattTransport):
         if client is not None:
             try:
                 self._run_coro(client.disconnect(), timeout_s=5.0)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._record_backend_error("GATT disconnect cleanup", exc)
 
     def close(self) -> None:
         """Release the worker-owned asyncio loop after the final disconnect."""
@@ -560,6 +609,7 @@ class BleakGattTransport(BleGattTransport):
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.get_running_loop().shutdown_asyncgens()
 
         if self._loop is not None and self._loop.is_running():
             self._run_coro(cancel_pending(), timeout_s=5.0)
@@ -906,6 +956,7 @@ class BleakEmgSource(EmgDeviceSource):
         self._load_config_on_connect = bool(load_config_on_connect)
         self._enable_auto_reconnect = bool(enable_auto_reconnect)
         self._max_reconnect_attempts = max(1, int(max_reconnect_attempts))
+        self._reconnect_deadline_ns: int | None = None
         self._config_to_start_delay_s = (
             float(config_to_start_delay_s)
             if config_to_start_delay_s is not None
@@ -1041,21 +1092,24 @@ class BleakEmgSource(EmgDeviceSource):
             }
 
     def _on_transport_disconnected(self) -> None:
+        was_connected = self._connected
         self._connected = False
         self._link_diagnostics.connected = False
         self._link_diagnostics.phase1_ready = False
         self._link_diagnostics.fad2_subscribed = False
         self._link_diagnostics.fad3_subscribed = False
-        if not self._manual_disconnect:
+        if not self._manual_disconnect and was_connected:
             self._unexpected_disconnect_pending = True
             self._link_diagnostics.unexpected_disconnect_count += 1
             self._record_event("unexpected_disconnect")
+        elif not self._manual_disconnect:
+            self._record_event("connection_attempt_disconnected")
 
-    def _record_event(self, name: str, **details: Any) -> None:
+    def _record_event(self, event_name: str, **details: Any) -> None:
         if self._event_callback is not None:
-            self._event_callback(name, self._clock_fn(), details)
+            self._event_callback(event_name, self._clock_fn(), details)
 
-    def _perform_phase1_connect(self) -> None:
+    def _perform_phase1_connect(self, *, timeout_s: float | None = None) -> None:
         """Execute Phase 1 GATT connection, FAD2 subscription, and optional battery/cmd=7."""
         self._link_diagnostics.phase = BleConnectionPhase.CONNECTING
         requested_services = (
@@ -1070,7 +1124,8 @@ class BleakEmgSource(EmgDeviceSource):
         active_service, mtu = self._transport.connect(
             self._device_id,
             raw_device=raw_dev,
-            timeout_s=self._ble_config.connect_timeout_ms / 1000.0,
+            timeout_s=(timeout_s if timeout_s is not None
+                       else self._ble_config.connect_timeout_ms / 1000.0),
             services=requested_services,
             disconnect_cb=self._on_transport_disconnected,
         )
@@ -1221,23 +1276,48 @@ class BleakEmgSource(EmgDeviceSource):
             self._link_diagnostics.cmd4_heartbeat_sent_count += 1
             self._last_heartbeat_mono_ns = now_ns
 
+    def set_reconnect_deadline(self, deadline_ns: int | None) -> None:
+        """Use a caller's monotonic observation deadline instead of the attempt limit.
+
+        None restores normal bounded-attempt recovery. A deadline prevents starting
+        more work after expiry; in-flight GATT teardown retains its own timeout.
+        """
+        self._reconnect_deadline_ns = deadline_ns
+
+    def _reconnect_timeout(self, maximum_s: float) -> float:
+        if self._reconnect_deadline_ns is None:
+            return maximum_s
+        remaining = (self._reconnect_deadline_ns - self._clock_fn()) / 1e9
+        if remaining <= 0:
+            raise TimeoutError("Reconnect observation window expired")
+        return min(maximum_s, remaining)
+
     def _attempt_auto_reconnect(self, *, recover_phase2: bool) -> bool:
         """Run exponential backoff reconnection (2s..30s) and optionally recover Phase 2 stream."""
         self._link_diagnostics.phase = BleConnectionPhase.RECONNECTING
+        self._connected = False
         try:
             self._transport.disconnect()
         except Exception:
             pass
-        self._connected = False
         self._link_diagnostics.connected = False
         self._link_diagnostics.phase1_ready = False
+        self._discovered_cache.pop(self._device_id, None)
 
-        for attempt in range(1, self._max_reconnect_attempts + 1):
+        attempt = 0
+        while self._reconnect_deadline_ns is not None or attempt < self._max_reconnect_attempts:
+            attempt += 1
             delay_ms = calculate_reconnect_backoff_ms(
                 attempt,
                 base_ms=self._ble_config.reconnect_backoff_base_ms,
                 max_ms=self._ble_config.reconnect_backoff_max_ms,
             )
+            if self._reconnect_deadline_ns is not None:
+                remaining_s = (self._reconnect_deadline_ns - self._clock_fn()) / 1e9
+                if remaining_s <= delay_ms / 1000.0:
+                    self._sleep_fn(max(0.0, remaining_s))
+                    self._record_event("reconnect_window_expired")
+                    break
             self._link_diagnostics.reconnect_attempt_count += 1
             self._link_diagnostics.last_reconnect_delay_ms = delay_ms
             self._link_diagnostics.reconnect_backoff_delays_ms.append(delay_ms)
@@ -1245,10 +1325,32 @@ class BleakEmgSource(EmgDeviceSource):
 
             self._sleep_fn(delay_ms / 1000.0)
 
+            stage = "rediscovery"
             try:
-                self._perform_phase1_connect()
+                # Do not reuse the pre-disconnect native descriptor or connect while
+                # the powered-off peripheral has not resumed advertising.
+                self._discovered_cache.pop(self._device_id, None)
+                devices = self._transport.scan_devices(
+                    self._reconnect_timeout(self._ble_config.scan_timeout_ms / 1000.0),
+                    device_id=self._device_id,
+                    on_event=lambda name, details: self._record_event(
+                        f"reconnect_{name}", **details
+                    ),
+                )
+                found = next((d for d in devices if d.device_id == self._device_id), None)
+                if found is None:
+                    raise ConnectionError("Target has not resumed advertising during rediscovery")
+                self.cache_discovered_device(found)
+                self._record_event("reconnect_target_found", device=found.scan_record())
+                stage = "phase1"
+                self._perform_phase1_connect(
+                    timeout_s=self._reconnect_timeout(self._ble_config.connect_timeout_ms / 1000.0)
+                )
                 if recover_phase2:
+                    self._reconnect_timeout(self._ble_config.handshake_timeout_ms / 1000.0)
+                    stage = "phase2"
                     self._perform_phase2_start()
+                self._reconnect_timeout(self._ble_config.connect_timeout_ms / 1000.0)
                 self._link_diagnostics.reconnect_success_count += 1
                 self._link_diagnostics.last_error = None
                 self._record_event("reconnect_succeeded")
@@ -1261,7 +1363,10 @@ class BleakEmgSource(EmgDeviceSource):
                 self._connected = False
                 self._link_diagnostics.connected = False
                 self._link_diagnostics.phase1_ready = False
-                self._record_event("reconnect_failed", error=str(exc))
+                self._link_diagnostics.fad2_subscribed = False
+                self._link_diagnostics.fad3_subscribed = False
+                self._link_diagnostics.phase2_streaming = False
+                self._record_event("reconnect_failed", stage=stage, error=str(exc))
 
         self._link_diagnostics.phase = BleConnectionPhase.IDLE
         return False
