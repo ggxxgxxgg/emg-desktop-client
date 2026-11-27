@@ -57,12 +57,13 @@ def host_bluetooth_snapshot(*, sysfs_root: Path = Path("/sys")) -> dict[str, Any
 class HciMonitor:
     """Own one passive monitor with an independent timeout even if the client is interrupted."""
 
-    def __init__(self, directory: Path, controller: str, scan_seconds: float):
+    def __init__(self, directory: Path, controller: str, capture_seconds: float):
         if not re.fullmatch(r"hci\d+", controller):
             raise ValueError("Controller must be hci followed by a number")
         self.directory = directory
         self.controller = controller
-        self.duration = min(320, int(scan_seconds) + 20)
+        # connect suite permits 300s scanning + 20s connect/MTU; reserve a cleanup margin.
+        self.duration = min(340, int(capture_seconds) + 20)
         self.path = directory / "hci-monitor.txt"
         self.trace = directory / "hci-monitor.btsnoop"
         self.process: subprocess.Popen | None = None

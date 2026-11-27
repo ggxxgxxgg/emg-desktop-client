@@ -573,11 +573,41 @@ class LinkAcceptance:
         self.evidence.save()
         return devices
 
-    def run(self, *, scan_only: bool = False) -> str | None:
+    def run(self, *, scan_only: bool = False, connect_only: bool = False) -> str | None:
+        if scan_only and connect_only:
+            raise ValueError("scan_only and connect_only are mutually exclusive")
         with self._backend_logging():
-            return self._run(scan_only=scan_only)
+            return self._run(scan_only=scan_only, connect_only=connect_only)
 
-    def _run(self, *, scan_only: bool = False) -> str | None:
+    def _probe_gatt(self, selected: BleDiscoveredDevice) -> str:
+        """Isolate native service discovery from FAD commands, notifications and power cycling."""
+        probe = {"device_id": selected.device_id, "connected": False,
+                 "scope": "native connect, FADE/FADD service validation, MTU observation, cleanup"}
+        self.evidence.report["gatt_probe"] = probe
+        with self.phase("gatt_connect"):
+            print("目标已发现：正在连接并发现 GATT 服务，本轮不启动采集。", flush=True)
+            try:
+                service, mtu = self.transport.connect(
+                    selected.device_id, raw_device=selected.raw_device,
+                    timeout_s=BleDeviceConfig().connect_timeout_ms / 1000.0,
+                    services=(BleConstants.SERVICE_UUID_PRIMARY,
+                              BleConstants.SERVICE_UUID_ALTERNATE),
+                    disconnect_cb=lambda: self.evidence.event(
+                        "gatt_probe_disconnected", self.now()
+                    ),
+                )
+                if not self.transport.is_connected():
+                    raise ConnectionError("GATT link lost before service/MTU probe completed")
+                probe.update(connected=True, active_service_uuid=service, negotiated_mtu=mtu,
+                             mtu_details=self.transport.mtu_details)
+            except Exception as exc:
+                probe.update(error_type=type(exc).__name__, error=str(exc))
+                raise AcceptanceFailure("gatt_connect_failed",
+                                        f"{type(exc).__name__}: {exc}") from exc
+        print("GATT 服务验证完成，正在释放连接。", flush=True)
+        return selected.device_id
+
+    def _run(self, *, scan_only: bool = False, connect_only: bool = False) -> str | None:
         selected: BleDiscoveredDevice | None = None
         try:
             with self.phase("discovery") as phase:
@@ -605,51 +635,53 @@ class LinkAcceptance:
                         raise AcceptanceFailure("multiple_targets", "Target selection out of range")
                 selected = devices[index]
                 self.evidence.report["device"] = rows[index]
-                self._raw_packets_file = (self.evidence.path / "fad3-packets.bin").open("xb")
-                self._raw_packets_file.write(b"EMGFAD3\x01")
-                self.evidence.report["raw_fad3_capture"] = {
-                    "file": "fad3-packets.bin",
-                    "format": ("EMGFAD3 version 1; repeated uint64 LE host_ns, "
-                               "uint32 LE length, bytes"),
-                    "tick_unit": self.options.tick_unit,
-                    "scope": "dequeued notifications before parsing, including malformed packets",
-                }
-                kwargs: dict[str, Any] = {}
-                if self.clock:
-                    kwargs.update(
-                        clock_fn=self.now,
-                        sleep_fn=self.sleep,
-                        wall_clock_ms_fn=lambda: self.now() // 1_000_000,
-                    )
-                self.source = BleakEmgSource(
-                    selected.device_id,
-                    transport=self.transport,
-                    source_kind="mock" if self.options.mode == "mock" else "ble",
-                    ble_config=BleDeviceConfig(
-                        sampling_rate=self.options.sample_rate, tick_unit=self.options.tick_unit
-                    ),
-                    event_callback=self._link_event,
-                    packet_observer=self._record_packet,
-                    **kwargs,
+            if connect_only:
+                return self._probe_gatt(selected)
+            self._raw_packets_file = (self.evidence.path / "fad3-packets.bin").open("xb")
+            self._raw_packets_file.write(b"EMGFAD3\x01")
+            self.evidence.report["raw_fad3_capture"] = {
+                "file": "fad3-packets.bin",
+                "format": ("EMGFAD3 version 1; repeated uint64 LE host_ns, "
+                           "uint32 LE length, bytes"),
+                "tick_unit": self.options.tick_unit,
+                "scope": "dequeued notifications before parsing, including malformed packets",
+            }
+            kwargs: dict[str, Any] = {}
+            if self.clock:
+                kwargs.update(
+                    clock_fn=self.now,
+                    sleep_fn=self.sleep,
+                    wall_clock_ms_fn=lambda: self.now() // 1_000_000,
                 )
-                self.source.cache_discovered_device(selected)
-                config = AppConfig()
-                config.emg.source_kind = self.source.source_kind
-                config.emg.target_device_id = selected.device_id
-                config.emg.sample_rate_hz = self.options.sample_rate
-                config.emg.tick_unit = self.options.tick_unit
-                self.runtime = P2EmgRuntime(
-                    config,
-                    queue.Queue(),
-                    self.status_queue,
-                    source=self.source,
-                    emg_data_queue=self.data_queue,
-                    ble_transport=self.transport,
-                )
-                self.evidence.report["ble_config"] = asdict(self.source.ble_config)
-                self.evidence.report["link_scope"] = (
-                    "BLE state machine + in-process P2; P4 in product suite"
-                )
+            self.source = BleakEmgSource(
+                selected.device_id,
+                transport=self.transport,
+                source_kind="mock" if self.options.mode == "mock" else "ble",
+                ble_config=BleDeviceConfig(
+                    sampling_rate=self.options.sample_rate, tick_unit=self.options.tick_unit
+                ),
+                event_callback=self._link_event,
+                packet_observer=self._record_packet,
+                **kwargs,
+            )
+            self.source.cache_discovered_device(selected)
+            config = AppConfig()
+            config.emg.source_kind = self.source.source_kind
+            config.emg.target_device_id = selected.device_id
+            config.emg.sample_rate_hz = self.options.sample_rate
+            config.emg.tick_unit = self.options.tick_unit
+            self.runtime = P2EmgRuntime(
+                config,
+                queue.Queue(),
+                self.status_queue,
+                source=self.source,
+                emg_data_queue=self.data_queue,
+                ble_transport=self.transport,
+            )
+            self.evidence.report["ble_config"] = asdict(self.source.ble_config)
+            self.evidence.report["link_scope"] = (
+                "BLE state machine + in-process P2; P4 in product suite"
+            )
             with self.phase("connect_start"):
                 self.command(ControlCommandType.START_SESSION)
             print(

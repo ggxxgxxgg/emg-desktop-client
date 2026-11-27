@@ -14,6 +14,7 @@ from pathlib import Path
 from emg_client.acceptance.ble import LinkAcceptance, LinkOptions
 from emg_client.acceptance.evidence import EvidenceRun, review_run, write_json
 from emg_client.acceptance.host_scan import HciMonitor, host_bluetooth_snapshot, inspect_hci_trace
+from emg_client.emg.contracts import BleDeviceConfig
 from emg_client.platform_adapters.base import HostPlatform
 from emg_client.platform_adapters.registry import detect_host_platform
 
@@ -34,9 +35,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=("mock", "real"), default="mock")
     parser.add_argument(
         "--suite",
-        choices=("all", "link", "product", "scan"),
+        choices=("all", "link", "product", "scan", "connect"),
         default="all",
-        help="scan: unfiltered discovery evidence only; never connects or collects",
+        help="scan: discovery only; connect: GATT discovery/MTU only, no FAD commands or sampling",
     )
     parser.add_argument(
         "--device-id", help="Exact MAC/CoreBluetooth UUID; connect on first detection"
@@ -46,11 +47,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tick-unit", choices=("ms", "us"), default="ms",
                         help="FAD3 wire timestamp unit; new CQUT BCI firmware uses us")
     parser.add_argument("--scan-seconds", type=positive_seconds, default=30)
-    parser.add_argument("--scan-adapter", help="Linux scan/link: controller such as hci0")
+    parser.add_argument("--scan-adapter", help="Linux scan/connect/link: controller such as hci0")
     parser.add_argument(
         "--hci-monitor",
         action="store_true",
-        help="Real Linux scan or recovery window: passive btmon; first run sudo -v",
+        help="Real Linux: scan/connect capture starts before scanning; link captures recovery",
     )
     parser.add_argument("--duration-seconds", type=positive_seconds, default=300)
     parser.add_argument("--restart-seconds", type=positive_seconds, default=10)
@@ -105,15 +106,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "real" and args.suite == "product" and not args.device_id:
         parser.error("real product suite requires --device-id (from the link report)")
     if args.scan_adapter and (
-        args.suite not in ("scan", "link")
+        args.suite not in ("scan", "connect", "link")
         or not linux_host
         or not re.fullmatch(r"hci\d+", args.scan_adapter)
     ):
-        parser.error("--scan-adapter requires Linux scan/link and an hciN name")
+        parser.error("--scan-adapter requires Linux scan/connect/link and an hciN name")
     if args.hci_monitor:
-        if (args.mode != "real" or args.suite not in ("scan", "link")
-                or not linux_host or (args.skip_disconnect and args.suite != "scan")):
-            parser.error("--hci-monitor requires real Linux scan/link with recovery enabled")
+        if (args.mode != "real" or args.suite not in ("scan", "connect", "link")
+                or not linux_host or (args.skip_disconnect and args.suite == "link")):
+            parser.error("--hci-monitor requires real Linux scan/connect or link with recovery")
         args.scan_adapter = args.scan_adapter or "hci0"
     options = LinkOptions(
         **{name: getattr(args, name) for name in LinkOptions.__dataclass_fields__}
@@ -138,11 +139,16 @@ def main(argv: list[str] | None = None) -> int:
             evidence.report["host_bluetooth"] = host_bluetooth_snapshot()
             evidence.save()
         if args.hci_monitor:
-            scan_scope = args.suite == "scan"
-            monitor = HciMonitor(evidence.path, args.scan_adapter,
-                                 args.scan_seconds if scan_scope else args.recovery_seconds)
-            evidence.report["hci_scope"] = "scan" if scan_scope else "controlled_disconnect"
-            if scan_scope:
+            initial_scope = args.suite in ("scan", "connect")
+            capture_seconds = args.scan_seconds if initial_scope else args.recovery_seconds
+            if args.suite == "connect":
+                # Include native connect + MTU query; HciMonitor adds a cleanup margin.
+                capture_seconds += BleDeviceConfig().connect_timeout_ms / 1000.0 + 5
+            monitor = HciMonitor(evidence.path, args.scan_adapter, capture_seconds)
+            evidence.report["hci_scope"] = {
+                "scan": "scan", "connect": "initial_connection", "link": "controlled_disconnect",
+            }[args.suite]
+            if initial_scope:
                 print("准备只读 HCI 抓包（需本终端先 sudo -v）；就绪后才启动扫描。", flush=True)
                 monitor.start()
                 evidence.event("hci_monitor_ready", controller=args.scan_adapter)
@@ -157,6 +163,9 @@ def main(argv: list[str] | None = None) -> int:
                 outcome, exit_code = "no_target", 2
             else:
                 outcome = "scan_completed"
+        elif args.suite == "connect":
+            device_id = LinkAcceptance(options, evidence).run(connect_only=True)
+            outcome = "gatt_connected"
         elif args.suite in ("all", "link"):
             kwargs = {"recovery_monitor": monitor} if monitor is not None else {}
             device_id = LinkAcceptance(options, evidence, **kwargs).run()
@@ -179,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         outcome, exit_code = getattr(exc, "outcome", "error"), 2
         evidence.error(exc)
+        print(f"失败详情: {type(exc).__name__}: {exc}", flush=True)
     finally:
         if monitor is not None:
             if not monitor.result.get("stopped"):
@@ -193,7 +203,8 @@ def main(argv: list[str] | None = None) -> int:
                         ),
                     ) if args.suite == "scan" else {
                         "classification": (
-                            "recovery_trace_recorded" if any(
+                            "connection_trace_recorded" if args.suite == "connect"
+                            else "recovery_trace_recorded" if any(
                                 p["name"] == "controlled_disconnect"
                                 for p in evidence.report["phases"]
                             ) else "pre_recovery_trace_recorded"
@@ -212,6 +223,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
             elif monitor.ready:
                 evidence.report["hci_analysis"] = {"classification": "capture_not_finalized"}
+            else:
+                evidence.report["hci_analysis"] = {
+                    "classification": "capture_not_started_or_not_ready",
+                    "scope": evidence.report["hci_scope"],
+                }
             if monitor.result.get("cleanup_error") and exit_code == 0:
                 outcome, exit_code = "monitor_cleanup_failed", 2
         if old_log_dir is None:

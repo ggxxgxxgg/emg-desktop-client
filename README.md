@@ -69,6 +69,15 @@ Linux 定向恢复排查可由用户执行 `--mode real --suite link --scan-adap
 恢复窗口结束或取消即释放；原始 HCI 文本/btsnoop用于核对连接失败和断开的控制器原因。
 `recovery_trace_recorded` 仅说明已记录，不代表重连通过。该参数不用于产品 GUI 阶段。
 
+初次GATT服务发现失败时改用`--mode real --suite connect --device-id <目标ID>`。
+此模式仅扫描、执行一次原生连接、验证FADE/FADD并观测MTU，随后释放连接；
+不发送cmd7/8/3/4/5、不订阅FAD2/FAD3、不采样或提示断电。
+Linux加`--scan-adapter hci0 --hci-monitor`时，抓包在扫描前就绪，覆盖初次连接和最终清理；
+先在同终端执行`sudo -v`。独立时限为扫描预算+20秒连接/MTU预算+20秒清理裕量，最多340秒。
+`gatt_connected`只表示本次服务验证完成，`gatt_connect_failed`保留异常类型；
+`connection_trace_recorded`表示抓包可供分析，不能代替采样/恢复验收。
+所有失败会在终端直接输出错误详情，未启动/未就绪的监控在报告中明确标注。
+
 发现失败时使用 `--suite scan` 做一次 30 秒扫描诊断。等待“扫描已就绪”后开启广播；
 该提示在扫描器启动成功后发出。此模式不连接、不采集，完整广播与后端日志保存到
 `timeline.jsonl`、`bleak-scan.log`，报告 `scan` 区分没有广播、有广播但未匹配、
