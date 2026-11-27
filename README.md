@@ -28,3 +28,19 @@ QT_QPA_PLATFORM=offscreen PYTHONPATH=src python -m emg_client --self-check --pla
 `config/example.json` 是默认 Mock/合成视觉配置，`packaging/release-manifest.json`
 记录 Ubuntu、Windows、macOS 的适配器、运行时资产和离线门禁。真实腕带 BLE 采样率、
 目标机器摄像头权限与非开发机 GPU 仍在 S015 硬件验收中确认。
+
+## 手动蓝牙验收工具（S018）
+
+入口为 `scripts/ble_acceptance.py`，默认 `--mode mock --suite all`。
+Mock 使用模拟 GATT 验证同一 BLE 状态机，并通过正常四进程客户端生成连续、快速离散、
+固定窗口离散三份包。真实测试由用户手动加 `--mode real` 启动。
+详见[本机 VS Code 操作说明](../../docs/AI%20dev%20docs/1.0.0/手动测试/S015真实蓝牙测试操作说明.md)。
+
+每次运行在 `logs/ble-acceptance/` 新建目录，保存阶段快照、样本/通知计数、错误、
+清理结果和产品 ZIP。`--review-run <报告目录>` 仅读取既有 ZIP 与上传台账。
+`completed` 表示流程完成；真机验收结论由真实日志与平台回放证据决定。
+
+BLE 钩子保持现有调用方兼容：`find_device()` 为精确目标返回本次扫描对象；
+`notification_accounting()` 区分收取、出队、溢出、跨轮丢弃及待处理通知；
+P2 停采先解码尾包再通知 P4 封包。模拟 BLE 入口必须显式注入模拟传输并标记
+`source_kind="mock"`。`EMG_LOG_DIR` 可将所有工作进程日志集中到本轮目录。

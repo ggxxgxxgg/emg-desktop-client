@@ -1,0 +1,226 @@
+"""Run the normal four-process workbench and inspect finalized acceptance bundles."""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+from emg_client.acceptance.evidence import (
+    AcceptanceFailure,
+    EvidenceRun,
+    inspect_bundle,
+    review_run,
+)
+from emg_client.config.models import AppConfig, GestureLabelItem
+from emg_client.contracts.ipc import ProcessRole, StatusEventType
+
+
+def run_product(
+    evidence: EvidenceRun,
+    *,
+    mode: str,
+    device_id: str | None,
+    sample_rate: int,
+    config_path: Path | None = None,
+    continuous_seconds: float = 15,
+    keep_open: bool = False,
+) -> None:
+    # Imported only for the product suite: link diagnostics also work without a display server.
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtWidgets import QApplication
+
+    from emg_client.gui.app import EmgMainWindow
+    from emg_client.gui.controller import WorkbenchController
+    from emg_client.processes.supervisor import ProcessSupervisor
+
+    config = AppConfig.load_json(config_path) if config_path else AppConfig()
+    config.data_root_dir = str(evidence.path / "sessions")
+    config.emg.source_kind = "mock" if mode == "mock" else "ble"
+    config.emg.target_device_id = None if mode == "mock" else device_id
+    config.emg.sample_rate_hz = sample_rate
+    config.vision.shm_preview_name = "acceptance_" + evidence.path.name.replace("-", "_")
+    config.vision.record_raw_video = False
+    config.discrete.labels = [
+        GestureLabelItem(1, "移动手部后停稳"),
+        GestureLabelItem(2, "保持静止等待超时"),
+    ]
+    config.discrete.max_actions_per_session = 2
+    if mode == "mock":
+        config.vision.source_kind = "synthetic"
+        config.vision.width, config.vision.height = 64, 48
+        config.vision.target_fps = 30
+        config.discrete.start_pause_sec = 0.05
+        config.discrete.prepare_countdown_sec = 0.05
+        config.discrete.action_window_sec = 0.2
+        config.discrete.fast_transition_delay_sec = 0.05
+    else:
+        if not device_id:
+            raise AcceptanceFailure(
+                "no_target", "Product real mode requires --device-id or link suite"
+            )
+        config.vision.source_kind = "opencv"
+        if config_path is None:
+            config.vision.width, config.vision.height = 1280, 720
+            config.vision.target_fps = 30
+    config.validate()
+    settings = evidence.path / "product-settings.json"
+    config.save_json(settings)
+    evidence.report["product_config"] = config.to_dict()
+    evidence.save()
+    app = QApplication.instance() or QApplication([])
+    window = EmgMainWindow(config)
+    supervisor = ProcessSupervisor(AppConfig.from_dict(config.to_dict()))
+    controller = WorkbenchController(window, supervisor, settings)
+    latest: dict[tuple, dict] = {}
+    errors: list[str] = []
+
+    def observe(status):
+        latest[(status.source_role, status.event_type)] = status.payload
+        with (evidence.path / "product-status.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(asdict(status), ensure_ascii=False) + "\n")
+        if status.event_type == StatusEventType.ERROR:
+            errors.append(str(status.payload.get("error")))
+
+    controller.status_received.connect(observe)
+    window.show()
+    controller.start()
+
+    def wait(predicate, timeout=30.0, *, closing=False):
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            app.processEvents()
+            if not closing:
+                if not window.isVisible() or controller._closing:
+                    raise AcceptanceFailure("cancelled", "Workbench closed by operator")
+                if errors:
+                    raise AcceptanceFailure("product_error", errors[-1])
+                if controller._failed_roles:
+                    raise AcceptanceFailure("product_error", "A capture worker exited")
+            if time.monotonic() >= deadline:
+                raise AcceptanceFailure("product_timeout", "Timed out waiting for workbench state")
+            time.sleep(0.01)
+
+    try:
+        task = window.task_panel
+        with evidence.phase("product_startup"):
+            wait(task.start_button.isEnabled)
+            print(
+                "产品采集：保持右手在摄像头内。离散第 1 个动作移动后停稳，第 2 个保持静止。",
+                flush=True,
+            )
+            window.ble_panel.connect_button.click()
+            wait(lambda: window.ble_panel.connect_button.text() == "断开", timeout=60)
+
+        for label in ("continuous", "fast_transition", "fixed_window"):
+            with evidence.phase("product_" + label) as phase:
+                previous = latest.get((ProcessRole.P4_STORAGE, StatusEventType.SESSION_STOPPED), {})
+                p4_before = (
+                    previous.get("queue_accounting", {})
+                    .get("emg_sample_accounting", {})
+                    .get("consumed", 0)
+                )
+                previous_paths = set((evidence.path / "sessions").glob("*.zip"))
+                task.mode.setCurrentIndex(
+                    task.mode.findData("continuous" if label == "continuous" else "discrete")
+                )
+                if label != "continuous":
+                    task.sub_mode.setCurrentIndex(task.sub_mode.findData(label))
+                    task.trial_count.setValue(2)
+                    task.strategy.setCurrentIndex(task.strategy.findData("sequential"))
+                    task.generate_button.click()
+                task.start_button.click()
+                wait(task.stop_button.isEnabled, timeout=60)
+                started = latest[(ProcessRole.P2_EMG, StatusEventType.SESSION_STARTED)]
+                phase["p2_start"] = started
+                if label == "continuous":
+                    end = time.monotonic() + continuous_seconds
+                    wait(lambda end=end: time.monotonic() >= end, timeout=continuous_seconds + 5)
+                    task.stop_button.click()
+                wait(
+                    lambda previous_paths=previous_paths: bool(
+                        set((evidence.path / "sessions").glob("*.zip")) - previous_paths
+                    ),
+                    timeout=120,
+                )
+                wait(task.start_button.isEnabled)
+                stopped = latest[(ProcessRole.P2_EMG, StatusEventType.SESSION_STOPPED)]
+                stored = latest[(ProcessRole.P4_STORAGE, StatusEventType.SESSION_STOPPED)]
+                artifact = inspect_bundle(Path(stored["bundle_summary"]["zip_path"]))
+                p2_count = (
+                    stopped["sample_accounting"]["enqueued"]
+                    - started["sample_accounting"]["enqueued"]
+                )
+                p4_count = (
+                    stored["queue_accounting"]["emg_sample_accounting"]["consumed"] - p4_before
+                )
+                artifact["checks"]["p2_p4_csv_equal"] = (
+                    p2_count == p4_count == artifact["csv_rows"]["emg.csv"]
+                )
+                artifact["checks"]["p2_no_overflow"] = (
+                    stopped["sample_accounting"]["drop_overflow"]
+                    == started["sample_accounting"]["drop_overflow"]
+                )
+                artifact["checks"]["source_kind"] = (
+                    artifact["quality"]["source_kind"] == config.emg.source_kind
+                )
+                if "notification_accounting" in stopped:
+                    before = started["notification_accounting"]
+                    after = stopped["notification_accounting"]
+                    artifact["checks"]["ble_notifications_preserved"] = (
+                        after["overflow"] == before["overflow"]
+                        and after["discarded"] == before["discarded"]
+                        and after["pending"] == 0
+                    )
+                if label != "continuous":
+                    artifact["checks"]["all_trials_recorded"] = (
+                        artifact["quality"]["discrete_events_received"] == 2
+                    )
+                phase.update(
+                    p2_stop=stopped,
+                    p4_stop=stored,
+                    p2_enqueued_delta=p2_count,
+                    p4_consumed_delta=p4_count,
+                    artifact_path=artifact["path"],
+                )
+                evidence.report["artifacts"].append(artifact)
+                if not all(artifact["checks"].values()):
+                    raise AcceptanceFailure(
+                        "artifact_invalid", "Bundle structure or counters differ"
+                    )
+
+        if keep_open:
+            print(
+                "三份采集包已生成。可在“实验数据”中登录、上传和打开回放；关闭窗口结束并保存报告。",
+                flush=True,
+            )
+            # Qt keeps polling acquisition and uploads while the operator uses the normal UI.
+            while window.isVisible():
+                app.processEvents()
+                time.sleep(0.02)
+    finally:
+        try:
+            window.close()
+            wait(lambda: not window.isVisible(), timeout=45, closing=True)
+            evidence.report["cleanup"]["workers"] = {
+                role.value: worker.process.exitcode for role, worker in supervisor.workers.items()
+            }
+            if any(code != 0 for code in evidence.report["cleanup"]["workers"].values()):
+                raise AcceptanceFailure("cleanup_failed", "A worker exited with a nonzero status")
+        finally:
+            if any(worker.process.is_alive() for worker in supervisor.workers.values()):
+                evidence.report["cleanup"]["forced_worker_shutdown"] = True
+                supervisor.shutdown_all(timeout_sec=5)
+            window.deleteLater()
+            QCoreApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+            app.processEvents()
+            review = review_run(evidence.path)
+            existing = {artifact["path"] for artifact in evidence.report["artifacts"]}
+            evidence.report["artifacts"].extend(
+                artifact for artifact in review["artifacts"] if artifact["path"] not in existing
+            )
+            evidence.report.update(
+                {key: value for key, value in review.items() if key != "artifacts"}
+            )
+            evidence.save()

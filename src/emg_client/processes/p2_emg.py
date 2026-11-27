@@ -17,7 +17,12 @@ from emg_client.contracts.ipc import (
     StatusEvent,
     StatusEventType,
 )
-from emg_client.emg.ble_source import BleakEmgSource, BleakGattTransport, BleDiscoveredDevice
+from emg_client.emg.ble_source import (
+    BleakEmgSource,
+    BleakGattTransport,
+    BleDiscoveredDevice,
+    BleGattTransport,
+)
 from emg_client.emg.contracts import BleConstants, BleDeviceConfig, EmgBatch
 from emg_client.emg.filter_config import EmgPipelineConfig, FilterEpochEvent
 from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID, MockEmgSource
@@ -34,7 +39,7 @@ def build_emg_source_from_config(
     ble_adapter: BleAdapter | None = None,
     realtime_pacing: bool = True,
     segments_per_packet: int = 10,
-    ble_transport: BleakGattTransport | None = None,
+    ble_transport: BleGattTransport | None = None,
 ) -> EmgDeviceSource:
     """Instantiate MockEmgSource or BleakEmgSource from top-level EmgConfig."""
     adapter = ble_adapter or get_platform_bundle().ble
@@ -76,6 +81,7 @@ class P2EmgRuntime:
         emg_data_queue: Any | None = None,
         emg_gui_queue: Any | None = None,
         source: EmgDeviceSource | None = None,
+        ble_transport: BleGattTransport | None = None,
         pipeline: EmgPipeline | None = None,
         heartbeat_interval_sec: float = 0.5,
         read_timeout_sec: float = 0.005,
@@ -98,7 +104,7 @@ class P2EmgRuntime:
         self._bundle = get_platform_bundle()
         self._realtime_mock_pacing = realtime_mock_pacing
         self._segments_per_packet = segments_per_packet
-        self._ble_transport = BleakGattTransport(self._bundle.ble)
+        self._ble_transport = ble_transport
         self._ble_devices: dict[str, BleDiscoveredDevice] = {}
 
         self._source: EmgDeviceSource = (
@@ -112,6 +118,8 @@ class P2EmgRuntime:
                 ble_transport=self._ble_transport,
             )
         )
+        if isinstance(self._source, BleakEmgSource):
+            self._ble_transport = self._source.transport
         self._pipeline: EmgPipeline = (
             pipeline
             if pipeline is not None
@@ -170,6 +178,7 @@ class P2EmgRuntime:
         }
         if isinstance(self._source, BleakEmgSource):
             payload["ble_link_diagnostics"] = self._source.link_diagnostics.to_dict()
+            payload["notification_accounting"] = self._source.notification_accounting()
         payload.update(extra)
         return payload
 
@@ -299,7 +308,7 @@ class P2EmgRuntime:
                 ble_adapter=self._bundle.ble,
                 realtime_pacing=self._realtime_mock_pacing,
                 segments_per_packet=self._segments_per_packet,
-                ble_transport=self._ble_transport,
+                ble_transport=self._get_ble_transport() if config.source_kind == "ble" else None,
             )
             if isinstance(candidate, BleakEmgSource):
                 discovered = self._ble_devices.get(candidate.device_id)
@@ -315,16 +324,35 @@ class P2EmgRuntime:
         if self._source.is_connected:
             return
         try:
+            if isinstance(self._source, BleakEmgSource):
+                target = self._source.device_id
+                if target not in self._ble_devices:
+                    discovered = self._source.discovered_device
+                    if discovered is None:
+                        discovered = self._source.transport.find_device(
+                            target, self._source.ble_config.scan_timeout_ms / 1000.0
+                        )
+                    if discovered is None:
+                        raise ConnectionError(f"BLE target was not discovered: {target}")
+                    self._ble_devices[target] = discovered
+                self._source.cache_discovered_device(self._ble_devices[target])
             self._source.connect()
         except Exception:
             # Phase 1 can fail after the underlying GATT link is established.
             self._source.disconnect()
             raise
 
+    def _get_ble_transport(self) -> BleGattTransport:
+        if self._ble_transport is None:
+            self._ble_transport = BleakGattTransport(self._bundle.ble)
+        return self._ble_transport
+
     def _discover_devices(self) -> list[dict[str, Any]]:
         source = self._source
         if not isinstance(source, BleakEmgSource):
-            source = BleakEmgSource(ble_adapter=self._bundle.ble, transport=self._ble_transport)
+            source = BleakEmgSource(
+                ble_adapter=self._bundle.ble, transport=self._get_ble_transport()
+            )
         devices = source.discover_devices()
         self._ble_devices = {device.device_id: device for device in devices}
         return [
@@ -406,6 +434,12 @@ class P2EmgRuntime:
             try:
                 if self._source.is_streaming:
                     self._source.stop_stream()
+                if isinstance(self._source, BleakEmgSource):
+                    # cmd=5 can leave final FAD3 packets buffered. Preserve them before P4 closes.
+                    while self._source.notification_accounting()["pending"]:
+                        batch = self._source.drain_buffered_batch()
+                        if batch is not None:
+                            self._enqueue_processed_batch(self._pipeline.process_batch(batch))
             except Exception as exc:
                 self.emit_status(
                     StatusEventType.ERROR,
@@ -445,7 +479,8 @@ class P2EmgRuntime:
             except Exception:
                 pass
             finally:
-                self._ble_transport.close()
+                if self._ble_transport is not None:
+                    self._ble_transport.close()
             self._session_active = False
             self.emit_status(
                 StatusEventType.SHUTTING_DOWN,

@@ -56,6 +56,8 @@ def configure_process_logging(
     root = logging.getLogger("emg_client")
     root.setLevel(level)
     root.propagate = False
+    if log_dir is None and os.environ.get("EMG_LOG_DIR"):
+        log_dir = Path(os.environ["EMG_LOG_DIR"])
 
     # Clear existing handlers to make configuration idempotent per process
     for handler in list(root.handlers):

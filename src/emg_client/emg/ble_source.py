@@ -100,6 +100,10 @@ class BleLinkDiagnostics:
     last_cmd8_sampling_rate: int | None = None
     fad2_responses: list[str] = field(default_factory=list)
     fad3_notification_count: int = 0
+    notification_enqueued_count: int = 0
+    notification_dequeued_count: int = 0
+    notification_overflow_count: int = 0
+    notification_discarded_count: int = 0
     watchdog_trigger_count: int = 0
     unexpected_disconnect_count: int = 0
     reconnect_attempt_count: int = 0
@@ -211,6 +215,15 @@ class BleGattTransport(ABC):
     def discover(self, timeout_s: float) -> list[BleDiscoveredDevice]:
         """Scan for nearby BLE devices and return raw discovered descriptors."""
 
+    def find_device(self, device_id: str, timeout_s: float) -> BleDiscoveredDevice | None:
+        """Find an exact target; transports may stop scanning at its first advertisement."""
+        target = normalize_ble_device_id(device_id)
+        return next((d for d in self.discover(timeout_s) if d.device_id == target), None)
+
+    def close(self) -> None:
+        """Release this transport after its final use."""
+        self.disconnect()
+
     @abstractmethod
     def connect(
         self,
@@ -284,7 +297,39 @@ class BleakGattTransport(BleGattTransport):
     def _run_coro(self, coro: Any, timeout_s: float = 20.0) -> Any:
         loop = self._ensure_loop()
         future = asyncio.run_coroutine_threadsafe(coro, loop)
-        return future.result(timeout=max(1.0, timeout_s))
+        try:
+            return future.result(timeout=max(1.0, timeout_s))
+        except BaseException:
+            # Timeout and Ctrl+C must not leave a scanner/connection running in the loop.
+            future.cancel()
+            raise
+
+    def find_device(self, device_id: str, timeout_s: float) -> BleDiscoveredDevice | None:
+        from bleak import BleakScanner
+
+        target = normalize_ble_device_id(device_id)
+        found: BleDiscoveredDevice | None = None
+
+        def matches(device: Any, advertisement: Any) -> bool:
+            nonlocal found
+            if not is_valid_ble_device_id(device.address):
+                return False
+            if normalize_ble_device_id(device.address) != target:
+                return False
+            found = BleDiscoveredDevice(
+                device_id=device.address,
+                name=advertisement.local_name or device.name or "unknown",
+                rssi=advertisement.rssi,
+                service_uuids=tuple(advertisement.service_uuids or ()),
+                raw_device=device,
+            )
+            return True
+
+        async def scan() -> BleDiscoveredDevice | None:
+            await BleakScanner.find_device_by_filter(matches, timeout=timeout_s)
+            return found
+
+        return self._run_coro(scan(), timeout_s=timeout_s + 5.0)
 
     def discover(self, timeout_s: float) -> list[BleDiscoveredDevice]:
         from bleak import BleakScanner
@@ -351,8 +396,13 @@ class BleakGattTransport(BleGattTransport):
                 kwargs["services"] = requested_services
 
             client = BleakClient(target, **kwargs)
-            await client.connect()
             self._client = client
+            try:
+                await client.connect()
+            except BaseException:
+                await client.disconnect()
+                self._client = None
+                raise
 
             # Resolve FADE primary vs FADD alternate service
             active_service: str | None = None
@@ -388,6 +438,15 @@ class BleakGattTransport(BleGattTransport):
     def close(self) -> None:
         """Release the worker-owned asyncio loop after the final disconnect."""
         self.disconnect()
+
+        async def cancel_pending() -> None:
+            pending = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        if self._loop is not None and self._loop.is_running():
+            self._run_coro(cancel_pending(), timeout_s=5.0)
         with self._lock:
             loop, thread = self._loop, self._loop_thread
             self._loop = None
@@ -675,11 +734,22 @@ class BleakEmgSource(EmgDeviceSource):
         config_to_start_delay_s: float | None = None,
         start_to_subscribe_delay_s: float | None = None,
         max_packets_per_read: int = 32,
+        notification_queue_size: int = 16384,
+        source_kind: EmgSourceKind = "ble",
+        event_callback: Callable[[str, int, dict[str, Any]], None] | None = None,
         clock_fn: Callable[[], int] = time.monotonic_ns,
         wall_clock_ms_fn: Callable[[], int] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         resolved_adapter = ble_adapter or get_platform_bundle().ble
+        if source_kind not in ("ble", "mock"):
+            raise ValueError("source_kind must be ble or mock")
+        if source_kind == "mock" and not isinstance(transport, SimulatedBleGattTransport):
+            raise ValueError("Mock BLE evidence requires an explicitly simulated GATT transport")
+        if notification_queue_size < 1:
+            raise ValueError("notification_queue_size must be positive")
+        self._source_kind = source_kind
+        self._event_callback = event_callback
         resolved_sample_rate = (
             ble_config.sampling_rate if ble_config is not None else sample_rate_hz
         )
@@ -738,14 +808,17 @@ class BleakEmgSource(EmgDeviceSource):
         self._uses_custom_sleep = sleep_fn is not time.sleep
 
         self._parser = EmgPacketParser(
-            source_kind="ble",
+            source_kind=self._source_kind,
             device_id=self._device_id,
             sample_rate_hz=self._sample_rate_hz,
         )
         self._link_diagnostics = BleLinkDiagnostics(
             backend_name=resolved_adapter.backend_name(),
         )
-        self._packet_queue: queue.Queue[tuple[int, bytes]] = queue.Queue(maxsize=16384)
+        self._packet_queue: queue.Queue[tuple[int, bytes]] = queue.Queue(
+            maxsize=notification_queue_size
+        )
+        self._notification_lock = threading.Lock()
         self._discovered_cache: dict[str, BleDiscoveredDevice] = {}
 
         self._manual_disconnect: bool = False
@@ -756,7 +829,7 @@ class BleakEmgSource(EmgDeviceSource):
 
     @property
     def source_kind(self) -> EmgSourceKind:
-        return "ble"
+        return self._source_kind
 
     @property
     def ble_config(self) -> BleDeviceConfig:
@@ -785,6 +858,10 @@ class BleakEmgSource(EmgDeviceSource):
     def cache_discovered_device(self, device: BleDiscoveredDevice) -> None:
         """Reuse a device descriptor scanned by the worker on this transport."""
         self._discovered_cache[device.device_id] = device
+
+    @property
+    def discovered_device(self) -> BleDiscoveredDevice | None:
+        return self._discovered_cache.get(self._device_id)
 
     def discover_devices(self, timeout_s: float | None = None) -> list[BleDiscoveredDevice]:
         """Discover nearby BLE devices prioritizing FADE/FADD service UUIDs over name."""
@@ -818,11 +895,27 @@ class BleakEmgSource(EmgDeviceSource):
     def _on_fad3_notification(self, payload: bytes) -> None:
         now_ns = self._clock_fn()
         self._last_packet_mono_ns = now_ns
-        self._link_diagnostics.fad3_notification_count += 1
-        try:
-            self._packet_queue.put_nowait((now_ns, bytes(payload)))
-        except queue.Full:
-            pass
+        with self._notification_lock:
+            self._link_diagnostics.fad3_notification_count += 1
+            try:
+                self._packet_queue.put_nowait((now_ns, bytes(payload)))
+                self._link_diagnostics.notification_enqueued_count += 1
+            except queue.Full:
+                self._link_diagnostics.notification_overflow_count += 1
+
+    def notification_accounting(self) -> dict[str, int]:
+        """Snapshot notification counts, including intentional discards between stream epochs."""
+        with self._notification_lock:
+            diag = self._link_diagnostics
+            return {
+                "received": diag.fad3_notification_count,
+                "enqueued": diag.notification_enqueued_count,
+                "dequeued": diag.notification_dequeued_count,
+                "overflow": diag.notification_overflow_count,
+                "discarded": diag.notification_discarded_count,
+                "pending": (diag.notification_enqueued_count
+                            - diag.notification_dequeued_count - diag.notification_discarded_count),
+            }
 
     def _on_transport_disconnected(self) -> None:
         self._connected = False
@@ -833,6 +926,11 @@ class BleakEmgSource(EmgDeviceSource):
         if not self._manual_disconnect:
             self._unexpected_disconnect_pending = True
             self._link_diagnostics.unexpected_disconnect_count += 1
+            self._record_event("unexpected_disconnect")
+
+    def _record_event(self, name: str, **details: Any) -> None:
+        if self._event_callback is not None:
+            self._event_callback(name, self._clock_fn(), details)
 
     def _perform_phase1_connect(self) -> None:
         """Execute Phase 1 GATT connection, FAD2 subscription, and optional battery/cmd=7."""
@@ -873,6 +971,7 @@ class BleakEmgSource(EmgDeviceSource):
         self._link_diagnostics.connected = True
         self._link_diagnostics.phase1_ready = True
         self._link_diagnostics.phase = BleConnectionPhase.CONNECTED_PHASE1
+        self._record_event("phase1_connected")
 
     def _perform_phase2_start(self) -> None:
         """Execute Phase 2 acquisition handshake (cmd=8 -> delay -> cmd=3 -> delay -> FAD3)."""
@@ -885,6 +984,8 @@ class BleakEmgSource(EmgDeviceSource):
         while True:
             try:
                 self._packet_queue.get_nowait()
+                with self._notification_lock:
+                    self._link_diagnostics.notification_discarded_count += 1
             except queue.Empty:
                 break
 
@@ -919,6 +1020,7 @@ class BleakEmgSource(EmgDeviceSource):
         self._streaming = True
         self._link_diagnostics.phase2_streaming = True
         self._link_diagnostics.phase = BleConnectionPhase.STREAMING
+        self._record_event("phase2_started")
 
     def connect(self) -> None:
         """Establish Phase 1 persistent BLE GATT connection."""
@@ -1010,6 +1112,7 @@ class BleakEmgSource(EmgDeviceSource):
             self._link_diagnostics.reconnect_attempt_count += 1
             self._link_diagnostics.last_reconnect_delay_ms = delay_ms
             self._link_diagnostics.reconnect_backoff_delays_ms.append(delay_ms)
+            self._record_event("reconnect_attempt", attempt=attempt, delay_ms=delay_ms)
 
             self._sleep_fn(delay_ms / 1000.0)
 
@@ -1019,13 +1122,17 @@ class BleakEmgSource(EmgDeviceSource):
                     self._perform_phase2_start()
                 self._link_diagnostics.reconnect_success_count += 1
                 self._link_diagnostics.last_error = None
+                self._record_event("reconnect_succeeded")
                 return True
             except Exception as exc:
                 self._link_diagnostics.reconnect_failure_count += 1
                 self._link_diagnostics.last_error = str(exc)
+                # A failure after connect (e.g. FAD2 subscription) still owns a GATT link.
+                self._transport.disconnect()
                 self._connected = False
                 self._link_diagnostics.connected = False
                 self._link_diagnostics.phase1_ready = False
+                self._record_event("reconnect_failed", error=str(exc))
 
         self._link_diagnostics.phase = BleConnectionPhase.IDLE
         return False
@@ -1036,7 +1143,7 @@ class BleakEmgSource(EmgDeviceSource):
             return batches[0]
         first = batches[0]
         return EmgBatch(
-            source_kind="ble",
+            source_kind=first.source_kind,
             device_id=first.device_id,
             seq_start=first.seq_start,
             t_host_mono_ns=np.concatenate([b.t_host_mono_ns for b in batches]),
@@ -1071,7 +1178,21 @@ class BleakEmgSource(EmgDeviceSource):
                 packets.append(self._packet_queue.get_nowait())
             except queue.Empty:
                 break
+        with self._notification_lock:
+            self._link_diagnostics.notification_dequeued_count += len(packets)
         return packets
+
+    def drain_buffered_batch(self) -> EmgBatch | None:
+        """Decode queued notifications after cmd=5, without sending heartbeats or reconnecting."""
+        return self._decode_packets(self._drain_pending_packets(0.0))
+
+    def _decode_packets(self, packets: list[tuple[int, bytes]]) -> EmgBatch | None:
+        batches: list[EmgBatch] = []
+        for pkt_ns, raw_bytes in packets:
+            batch = self._parser.parse_packet_to_batch(raw_bytes, t_host_mono_ns=pkt_ns)
+            if batch is not None:
+                batches.append(batch)
+        return self._concat_batches(batches) if batches else None
 
     def read_batch(self, timeout_s: float = 0.05) -> EmgBatch | None:
         """Read next decoded EmgBatch while driving 5s cmd=4 heartbeat and stall watchdog."""
@@ -1117,12 +1238,4 @@ class BleakEmgSource(EmgDeviceSource):
             if not packets:
                 return None
 
-        batches: list[EmgBatch] = []
-        for pkt_ns, raw_bytes in packets:
-            batch = self._parser.parse_packet_to_batch(raw_bytes, t_host_mono_ns=pkt_ns)
-            if batch is not None:
-                batches.append(batch)
-
-        if not batches:
-            return None
-        return self._concat_batches(batches)
+        return self._decode_packets(packets)

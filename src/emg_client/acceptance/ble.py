@@ -1,0 +1,446 @@
+"""Phased BLE acceptance using the product source, parser and P2 preprocessing runtime."""
+
+from __future__ import annotations
+
+import queue
+import sys
+import time
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from typing import Any
+
+import numpy as np
+
+from emg_client.acceptance.evidence import AcceptanceFailure, EvidenceRun
+from emg_client.config.models import AppConfig
+from emg_client.contracts.ipc import (
+    ControlCommand,
+    ControlCommandType,
+    ProcessRole,
+    StatusEventType,
+)
+from emg_client.emg.ble_source import (
+    BleakEmgSource,
+    BleakGattTransport,
+    BleDiscoveredDevice,
+    BleGattTransport,
+    SimulatedBleGattTransport,
+    filter_and_rank_discovered_devices,
+)
+from emg_client.emg.contracts import BleConstants, BleDeviceConfig, EmgBatch
+from emg_client.emg.mock_source import MockEmgSource
+from emg_client.processes.p2_emg import P2EmgRuntime
+
+
+@dataclass(frozen=True)
+class LinkOptions:
+    mode: str = "mock"
+    device_id: str | None = None
+    device_name: str = "wristband2"
+    sample_rate: int = 2000
+    scan_seconds: float = 30
+    duration_seconds: float = 300
+    restart_seconds: float = 10
+    stop_seconds: float = 5
+    recovery_seconds: float = 90
+    skip_disconnect: bool = False
+
+
+class VirtualClock:
+    """Explicit simulated time; wall runtime is recorded separately in every phase."""
+
+    def __init__(self) -> None:
+        self.ns = 1_000_000_000
+
+    def now(self) -> int:
+        return self.ns
+
+    def sleep(self, seconds: float) -> None:
+        self.ns += int(seconds * 1_000_000_000)
+
+
+class WindowSamples:
+    def __init__(self) -> None:
+        self.samples = 0
+        self.first_host_ns: int | None = None
+        self.last_host_ns: int | None = None
+        self.first_tick_ms: int | None = None
+        self.last_tick_ms: int | None = None
+        self.max_host_gap_ms = 0.0
+        self.max_tick_gap_ms = 0.0
+
+    def add(self, batch: EmgBatch) -> None:
+        host = batch.t_host_mono_ns
+        ticks = batch.tick_ms
+        self.samples += batch.sample_count
+        if self.first_host_ns is None:
+            self.first_host_ns = int(host[0])
+        host_diffs = np.diff(host, prepend=self.last_host_ns if self.last_host_ns else host[0])
+        self.max_host_gap_ms = max(self.max_host_gap_ms, float(host_diffs.max()) / 1_000_000)
+        self.last_host_ns = int(host[-1])
+        if ticks is not None:
+            if self.first_tick_ms is None:
+                self.first_tick_ms = int(ticks[0])
+            diffs = np.diff(
+                ticks.astype(np.int64),
+                prepend=(self.last_tick_ms if self.last_tick_ms is not None else int(ticks[0])),
+            )
+            self.max_tick_gap_ms = max(self.max_tick_gap_ms, float(diffs.max()))
+            self.last_tick_ms = int(ticks[-1])
+
+
+def counter_delta(before: dict, after: dict) -> dict:
+    """Only counters are subtracted; rates, timestamps, maxima and flags remain raw snapshots."""
+    return {
+        key: after[key] - value
+        for key, value in before.items()
+        if type(value) is int
+        and type(after.get(key)) is int
+        and (
+            key.endswith("_count")
+            or key
+            in {
+                "total_packets",
+                "valid_packets",
+                "malformed_packets",
+                "empty_packets",
+                "valid_samples",
+                "estimated_missing_samples",
+                "produced",
+                "enqueued",
+                "consumed",
+                "drop_overflow",
+                "received",
+                "dequeued",
+                "overflow",
+                "discarded",
+            }
+        )
+    }
+
+
+class LinkAcceptance:
+    def __init__(
+        self,
+        options: LinkOptions,
+        evidence: EvidenceRun,
+        *,
+        transport: BleGattTransport | None = None,
+        input_fn: Callable[[str], str] = input,
+        phase_hook: Callable[[str, LinkAcceptance], None] | None = None,
+    ):
+        self.options = options
+        self.evidence = evidence
+        self.clock = VirtualClock() if options.mode == "mock" else None
+        self.now = self.clock.now if self.clock else time.monotonic_ns
+        self.sleep = self.clock.sleep if self.clock else time.sleep
+        if options.mode == "mock":
+            if transport is not None and not isinstance(transport, SimulatedBleGattTransport):
+                raise ValueError("Mock mode only accepts SimulatedBleGattTransport")
+            self.transport = (
+                transport
+                if transport is not None
+                else SimulatedBleGattTransport(
+                    discovered_devices=[
+                        BleDiscoveredDevice(
+                            "AA:BB:CC:DD:EE:01",
+                            "wristband2-mock",
+                            -40,
+                            (BleConstants.SERVICE_UUID_PRIMARY,),
+                            raw_device=object(),
+                        )
+                    ],
+                )
+            )
+        else:
+            self.transport = transport if transport is not None else BleakGattTransport()
+        self.input = input_fn
+        self.phase_hook = phase_hook
+        self.source: BleakEmgSource | None = None
+        self.runtime: P2EmgRuntime | None = None
+        self.data_queue: queue.Queue = queue.Queue(maxsize=256)
+        self.status_queue: queue.Queue = queue.Queue()
+        self.mock_packets = MockEmgSource(sample_rate_hz=options.sample_rate)
+        self.emit_mock_packets = True
+
+    def snapshot(self) -> dict[str, Any]:
+        if self.source is None:
+            return {}
+        result = {
+            "stream": asdict(self.source.diagnostics),
+            "link": self.source.link_diagnostics.to_dict(),
+            "notifications": self.source.notification_accounting(),
+        }
+        if self.runtime:
+            result["p2_samples"] = asdict(self.runtime.sample_accounting)
+        return result
+
+    @contextmanager
+    def phase(self, name: str):
+        with self.evidence.phase(name) as phase:
+            started = self.now()
+            wall_started = time.monotonic_ns()
+            before = self.snapshot()
+            phase.update(
+                start_mono_ns=started,
+                before=before,
+                clock="virtual" if self.clock else "host_monotonic",
+            )
+            try:
+                if self.phase_hook:
+                    self.phase_hook(name, self)
+                yield phase
+            finally:
+                after = self.snapshot()
+                phase.update(
+                    end_mono_ns=self.now(),
+                    elapsed_s=(self.now() - started) / 1e9,
+                    wall_elapsed_s=(time.monotonic_ns() - wall_started) / 1e9,
+                    after=after,
+                    counter_deltas={
+                        key: counter_delta(value, after.get(key, {}))
+                        for key, value in before.items()
+                    },
+                )
+
+    def command(self, command: ControlCommandType) -> None:
+        assert self.runtime is not None
+        self.runtime.handle_command(
+            ControlCommand(
+                command,
+                ProcessRole.P2_EMG,
+                command.value,
+                {"session_id": "ble-link-diagnostics"},
+            )
+        )
+        while not self.status_queue.empty():
+            status = self.status_queue.get_nowait()
+            self.evidence.event("p2_status", payload=asdict(status))
+            if status.event_type == StatusEventType.ERROR:
+                raise AcceptanceFailure("connection_failed", status.payload["error"])
+        self.drain()
+
+    def drain(self, samples: WindowSamples | None = None) -> None:
+        assert self.runtime is not None
+        while not self.data_queue.empty():
+            batch = self.data_queue.get_nowait()
+            if samples is not None:
+                samples.add(batch)
+            self.runtime.data_accounting.record_get()
+            self.runtime.sample_accounting.record_get(batch.sample_count)
+
+    def read(self, samples: WindowSamples) -> None:
+        assert self.source is not None and self.runtime is not None
+        if self.clock:
+            self.sleep(0.01)
+            if self.emit_mock_packets and self.transport.is_connected():
+                assert isinstance(self.transport, SimulatedBleGattTransport)
+                count = self.options.sample_rate // 100
+                self.transport.push_fad3_packet(self.mock_packets.build_next_fad3_packet(count))
+        self.runtime.acquire_and_process_once(read_timeout_s=0.01)
+        self.drain(samples)
+        diag = self.source.link_diagnostics
+        if not self.source.is_connected and diag.reconnect_failure_count:
+            raise AcceptanceFailure("reconnect_exhausted", diag.last_error or "Reconnect exhausted")
+
+    def collect(self, name: str, seconds: float, *, recovery: bool = False) -> None:
+        with self.phase(name) as phase:
+            assert self.source is not None
+            samples = WindowSamples()
+            started = self.now()
+            deadline = started + int(seconds * 1e9)
+            next_snapshot = started + 1_000_000_000
+            disconnects = self.source.link_diagnostics.unexpected_disconnect_count
+            successes = self.source.link_diagnostics.reconnect_success_count
+            samples_at_reconnect: int | None = None
+            if recovery:
+                self.evidence.event(
+                    "user_disconnect_requested", self.now(), interval_excluded_from_stable_rate=True
+                )
+                print(
+                    "模拟一次断链恢复。"
+                    if self.clock
+                    else "请现在将腕带断电，保持 3 秒，再恢复供电与广播；无需按 Enter。",
+                    flush=True,
+                )
+                if isinstance(self.transport, SimulatedBleGattTransport):
+                    self.transport.simulate_unexpected_disconnect()
+            try:
+                while self.now() < deadline:
+                    samples_before_read = samples.samples
+                    self.read(samples)
+                    if (
+                        recovery
+                        and samples_at_reconnect is None
+                        and self.source.link_diagnostics.reconnect_success_count > successes
+                    ):
+                        samples_at_reconnect = samples_before_read
+                    if recovery and (
+                        self.source.link_diagnostics.unexpected_disconnect_count > disconnects
+                        and self.source.link_diagnostics.reconnect_success_count > successes
+                        and samples_at_reconnect is not None
+                        and samples.samples > samples_at_reconnect
+                    ):
+                        phase["recovery_observed"] = True
+                        break
+                    if self.now() >= next_snapshot:
+                        self.evidence.event(
+                            "link_snapshot",
+                            self.now(),
+                            phase=name,
+                            snapshot=self.snapshot(),
+                            samples=samples.samples,
+                        )
+                        phase["progress_samples"] = samples.samples
+                        self.evidence.save()
+                        next_snapshot = self.now() + 1_000_000_000
+                if not samples.samples:
+                    raise AcceptanceFailure("zero_samples", f"{name}: no valid EMG samples")
+                if recovery and not phase.get("recovery_observed"):
+                    raise AcceptanceFailure(
+                        "disconnect_not_observed", "No complete recovery observed"
+                    )
+            finally:
+                elapsed = (self.now() - started) / 1e9
+                phase.update(vars(samples))
+                phase["arrival_hz"] = samples.samples / elapsed if elapsed else 0.0
+                phase["stable_rate_window"] = not recovery
+
+    def run(self) -> str:
+        selected: BleDiscoveredDevice | None = None
+        try:
+            with self.phase("discovery") as phase:
+                print(
+                    "正在使用模拟广播和模拟 GATT。"
+                    if self.clock
+                    else "扫描即将开始：请现在开启腕带广播。已知地址会在发现后立即连接。",
+                    flush=True,
+                )
+                if self.options.device_id:
+                    item = self.transport.find_device(
+                        self.options.device_id, self.options.scan_seconds
+                    )
+                    devices = [item] if item else []
+                else:
+                    devices = filter_and_rank_discovered_devices(
+                        self.transport.discover(self.options.scan_seconds),
+                        target_device_name=self.options.device_name,
+                    )
+                rows = [
+                    {
+                        "device_id": device.device_id,
+                        "name": device.name,
+                        "rssi": device.rssi,
+                        "service_uuids": device.service_uuids,
+                        "matched_by_service": device.matched_by_service,
+                    }
+                    for device in devices
+                ]
+                phase["discovered_devices"] = rows
+                self.evidence.save()
+                if not devices:
+                    raise AcceptanceFailure(
+                        "no_target", "No matching wristband advertisement received"
+                    )
+                index = 0
+                if len(devices) > 1:
+                    for number, row in enumerate(rows, 1):
+                        print(f"{number}: {row['name']}  {row['device_id']}  RSSI={row['rssi']}")
+                    try:
+                        index = int(self.input("请选择腕带序号（多设备不会自动选择）：")) - 1
+                    except ValueError as exc:
+                        raise AcceptanceFailure(
+                            "multiple_targets", "Invalid target selection"
+                        ) from exc
+                    if not 0 <= index < len(devices):
+                        raise AcceptanceFailure("multiple_targets", "Target selection out of range")
+                selected = devices[index]
+                self.evidence.report["device"] = rows[index]
+                kwargs: dict[str, Any] = {}
+                if self.clock:
+                    kwargs.update(
+                        clock_fn=self.now,
+                        sleep_fn=self.sleep,
+                        wall_clock_ms_fn=lambda: self.now() // 1_000_000,
+                    )
+                self.source = BleakEmgSource(
+                    selected.device_id,
+                    transport=self.transport,
+                    source_kind="mock" if self.options.mode == "mock" else "ble",
+                    ble_config=BleDeviceConfig(sampling_rate=self.options.sample_rate),
+                    max_reconnect_attempts=3,
+                    event_callback=lambda name, at, details: self.evidence.event(
+                        name, at, **details
+                    ),
+                    **kwargs,
+                )
+                self.source.cache_discovered_device(selected)
+                config = AppConfig()
+                config.emg.source_kind = self.source.source_kind
+                config.emg.target_device_id = selected.device_id
+                config.emg.sample_rate_hz = self.options.sample_rate
+                self.runtime = P2EmgRuntime(
+                    config,
+                    queue.Queue(),
+                    self.status_queue,
+                    source=self.source,
+                    emg_data_queue=self.data_queue,
+                    ble_transport=self.transport,
+                )
+                self.evidence.report["ble_config"] = asdict(self.source.ble_config)
+                self.evidence.report["link_scope"] = (
+                    "BLE state machine + in-process P2; P4 in product suite"
+                )
+            with self.phase("connect_start"):
+                self.command(ControlCommandType.START_SESSION)
+            print(
+                f"稳定采集 {self.options.duration_seconds:g} 秒，自动记录心跳与逐阶段统计。",
+                flush=True,
+            )
+            self.collect("stable_stream", self.options.duration_seconds)
+            with self.phase("stop_hold") as phase:
+                self.command(ControlCommandType.STOP_SESSION)
+                start = self.now()
+                while (self.now() - start) / 1e9 < self.options.stop_seconds:
+                    if not self.transport.is_connected():
+                        raise AcceptanceFailure(
+                            "stop_disconnected", "Link lost during stopped interval"
+                        )
+                    self.sleep(0.05)
+                phase["still_connected"] = self.transport.is_connected()
+            with self.phase("restart"):
+                self.command(ControlCommandType.START_SESSION)
+            self.collect("restart_stream", self.options.restart_seconds)
+            if not self.options.skip_disconnect:
+                self.collect("controlled_disconnect", self.options.recovery_seconds, recovery=True)
+                self.collect("recovered_stream", self.options.restart_seconds)
+            else:
+                self.evidence.report["recovery_validation"] = "skipped_by_operator"
+            with self.phase("final_stop"):
+                self.command(ControlCommandType.STOP_SESSION)
+            return selected.device_id
+        finally:
+            active_error = sys.exc_info()[0] is not None
+            errors = []
+            if self.source is not None:
+                try:
+                    self.source.disconnect()
+                except Exception as exc:
+                    errors.append(str(exc))
+            try:
+                self.transport.close()
+            except Exception as exc:
+                errors.append(str(exc))
+            self.evidence.report["link_final"] = self.snapshot()
+            self.evidence.report["cleanup"]["ble"] = {
+                "disconnected": not self.transport.is_connected(),
+                "errors": errors,
+            }
+            self.evidence.save()
+            if errors:
+                failure = AcceptanceFailure("cleanup_failed", "; ".join(errors))
+                if active_error:
+                    self.evidence.error(failure)
+                else:
+                    raise failure
