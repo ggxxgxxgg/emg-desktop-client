@@ -47,6 +47,7 @@ class LinkOptions:
     stop_seconds: float = 5
     recovery_seconds: float = 90
     skip_disconnect: bool = False
+    scan_adapter: str | None = None
 
 
 class VirtualClock:
@@ -156,7 +157,8 @@ class LinkAcceptance:
                 )
             )
         else:
-            self.transport = transport if transport is not None else BleakGattTransport()
+            self.transport = (transport if transport is not None
+                              else BleakGattTransport(bluez_adapter=options.scan_adapter))
         self.input = input_fn
         self.phase_hook = phase_hook
         self.source: BleakEmgSource | None = None

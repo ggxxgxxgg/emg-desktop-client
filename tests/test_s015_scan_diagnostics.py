@@ -206,7 +206,8 @@ def test_scan_only_report_distinguishes_empty_from_rejected(
     result = cli.main(["--mode", "mock", "--suite", "scan", "--output-root", str(tmp_path)])
     (report_path,) = tmp_path.glob("*/report.json")
     report = json.loads(report_path.read_text())
-    assert result == 0 and report["outcome"] == "scan_completed"
+    assert result == 2
+    assert report["outcome"] == ("no_advertisements" if not raw_devices else "no_target")
     assert report["scan"]["classification"] == classification
     assert len(report["scan"]["raw_devices"]) == len(raw_devices)
     assert report["scan"]["matched_devices"] == []

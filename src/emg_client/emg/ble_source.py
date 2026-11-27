@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import queue
+import re
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -302,8 +303,15 @@ class BleGattTransport(ABC):
 class BleakGattTransport(BleGattTransport):
     """Real `bleak`-backed cross-platform GATT transport (BlueZ / WinRT / CoreBluetooth)."""
 
-    def __init__(self, ble_adapter: BleAdapter | None = None) -> None:
+    def __init__(self, ble_adapter: BleAdapter | None = None, *,
+                 bluez_adapter: str | None = None) -> None:
         self._ble_adapter = ble_adapter or get_platform_bundle().ble
+        if bluez_adapter is not None and (
+            self._ble_adapter.platform != HostPlatform.LINUX
+            or not re.fullmatch(r"hci\d+", bluez_adapter)
+        ):
+            raise ValueError("bluez_adapter requires Linux and an hciN controller name")
+        self._bluez_adapter = bluez_adapter
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
         self._client: Any = None
@@ -415,11 +423,16 @@ class BleakGattTransport(BleGattTransport):
 
             emit("scan_requested", {"timeout_s": timeout_s, "device_id": target,
                                     "backend": self._ble_adapter.backend_name()})
-            scanner = BleakScanner(detection_callback=on_detection, scanning_mode="active")
+            backend_args = (
+                {"bluez": {"adapter": self._bluez_adapter}} if self._bluez_adapter else {}
+            )
+            scanner = BleakScanner(detection_callback=on_detection, scanning_mode="active",
+                                   **backend_args)
             try:
                 await scanner.start()
                 emit("scan_ready", {"scanning_mode": "active",
-                                    "backend": self._ble_adapter.backend_name()})
+                                    "backend": self._ble_adapter.backend_name(),
+                                    "controller": self._bluez_adapter or "system_default"})
                 try:
                     await asyncio.wait_for(finished.wait(), timeout=float(timeout_s))
                 except TimeoutError:
@@ -467,6 +480,8 @@ class BleakGattTransport(BleGattTransport):
             }
             if self._ble_adapter.platform == HostPlatform.WINDOWS or requested_services:
                 kwargs["services"] = requested_services
+            if self._bluez_adapter:
+                kwargs["bluez"] = {"adapter": self._bluez_adapter}
 
             client = BleakClient(target, **kwargs)
             self._client = client

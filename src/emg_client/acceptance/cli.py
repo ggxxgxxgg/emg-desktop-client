@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 import sys
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -12,6 +13,7 @@ from pathlib import Path
 
 from emg_client.acceptance.ble import LinkAcceptance, LinkOptions
 from emg_client.acceptance.evidence import EvidenceRun, review_run, write_json
+from emg_client.acceptance.host_scan import HciMonitor, host_bluetooth_snapshot, inspect_hci_trace
 
 
 def positive_seconds(value: str) -> float:
@@ -40,6 +42,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device-name", default="wristband2")
     parser.add_argument("--sample-rate", type=int, choices=(1000, 2000), default=2000)
     parser.add_argument("--scan-seconds", type=positive_seconds, default=30)
+    parser.add_argument("--scan-adapter", help="Linux scan suite only: controller such as hci0")
+    parser.add_argument(
+        "--hci-monitor",
+        action="store_true",
+        help="Real Linux scan only: capture btmon; first run sudo -v in this terminal",
+    )
     parser.add_argument("--duration-seconds", type=positive_seconds, default=300)
     parser.add_argument("--restart-seconds", type=positive_seconds, default=10)
     parser.add_argument("--stop-seconds", type=positive_seconds, default=5)
@@ -90,6 +98,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.mode == "real" and args.suite == "product" and not args.device_id:
         parser.error("real product suite requires --device-id (from the link report)")
+    if args.scan_adapter and (
+        args.suite != "scan"
+        or sys.platform != "linux"
+        or not re.fullmatch(r"hci\d+", args.scan_adapter)
+    ):
+        parser.error("--scan-adapter requires Linux --suite scan and an hciN name")
+    if args.hci_monitor:
+        if args.mode != "real" or args.suite != "scan" or sys.platform != "linux":
+            parser.error("--hci-monitor requires --mode real --suite scan on Linux")
+        args.scan_adapter = args.scan_adapter or "hci0"
     options = LinkOptions(
         **{name: getattr(args, name) for name in LinkOptions.__dataclass_fields__}
     )
@@ -107,11 +125,27 @@ def main(argv: list[str] | None = None) -> int:
     old_log_dir = os.environ.get("EMG_LOG_DIR")
     os.environ["EMG_LOG_DIR"] = str(evidence.path / "process-logs")
     outcome, exit_code = "completed", 0
+    monitor = None
     try:
+        if args.mode == "real" and sys.platform == "linux":
+            evidence.report["host_bluetooth"] = host_bluetooth_snapshot()
+            evidence.save()
+        if args.hci_monitor:
+            print("准备只读 HCI 抓包（需本终端先 sudo -v）；就绪后才启动扫描。", flush=True)
+            monitor = HciMonitor(evidence.path, args.scan_adapter, args.scan_seconds)
+            monitor.start()
+            evidence.event("hci_monitor_ready", controller=args.scan_adapter)
         device_id = args.device_id
         if args.suite == "scan":
             LinkAcceptance(options, evidence).run(scan_only=True)
-            outcome = "scan_completed"
+            classification = evidence.report["scan"]["classification"]
+            if classification == "no_advertisements":
+                outcome, exit_code = "no_advertisements", 2
+                print("扫描未收到任何广播；UUID 匹配尚未获得输入。", flush=True)
+            elif classification == "advertisements_without_match":
+                outcome, exit_code = "no_target", 2
+            else:
+                outcome = "scan_completed"
         elif args.suite in ("all", "link"):
             device_id = LinkAcceptance(options, evidence).run()
         if args.suite in ("all", "product"):
@@ -133,6 +167,30 @@ def main(argv: list[str] | None = None) -> int:
         outcome, exit_code = getattr(exc, "outcome", "error"), 2
         evidence.error(exc)
     finally:
+        if monitor is not None:
+            monitor.stop()
+            evidence.report["hci_monitor"] = monitor.result
+            if monitor.ready and monitor.result.get("stopped"):
+                evidence.report["hci_analysis"] = inspect_hci_trace(
+                    monitor.path,
+                    controller=args.scan_adapter,
+                    application_advertisements=evidence.report.get("scan", {}).get(
+                        "advertisement_count", 0
+                    ),
+                )
+                if monitor.result.get("exit_code") not in (0, 130) or monitor.result.get(
+                    "cleanup_error"
+                ):
+                    evidence.report["hci_analysis"]["classification"] = "capture_incomplete"
+                    if exit_code == 0:
+                        outcome, exit_code = "monitor_capture_failed", 2
+                print(
+                    "控制器诊断: " + evidence.report["hci_analysis"]["classification"], flush=True
+                )
+            elif monitor.ready:
+                evidence.report["hci_analysis"] = {"classification": "capture_not_finalized"}
+            if monitor.result.get("cleanup_error") and exit_code == 0:
+                outcome, exit_code = "monitor_cleanup_failed", 2
         if old_log_dir is None:
             os.environ.pop("EMG_LOG_DIR", None)
         else:
