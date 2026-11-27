@@ -143,6 +143,7 @@ class LinkAcceptance:
         *,
         transport: BleGattTransport | None = None,
         input_fn: Callable[[str], str] = input,
+        confirmation_fn: Callable[[str], str] | None = None,
         phase_hook: Callable[[str, LinkAcceptance], None] | None = None,
     ):
         self.options = options
@@ -175,6 +176,9 @@ class LinkAcceptance:
                 else BleakGattTransport(bluez_adapter=options.scan_adapter)
             )
         self.input = input_fn
+        self.confirm_disconnect = confirmation_fn
+        if self.confirm_disconnect is None and options.mode == "real":
+            self.confirm_disconnect = input_fn
         self.phase_hook = phase_hook
         self.source: BleakEmgSource | None = None
         self.runtime: P2EmgRuntime | None = None
@@ -273,6 +277,27 @@ class LinkAcceptance:
         if not self.source.is_connected and diag.reconnect_failure_count:
             raise AcceptanceFailure("reconnect_exhausted", diag.last_error or "Reconnect exhausted")
 
+    def prepare_disconnect_test(self) -> None:
+        """Wait for the operator with acquisition stopped, then verify a fresh live baseline."""
+        with self.phase("disconnect_readiness") as phase:
+            self.command(ControlCommandType.STOP_SESSION)
+            phase["acquisition_stopped"] = not self.source.is_streaming
+            phase["operator_ready"] = False
+            phase["confirmation_mode"] = "operator" if self.confirm_disconnect else "mock"
+            self.evidence.event("waiting_for_disconnect_readiness", self.now())
+            self.evidence.save()
+            if self.confirm_disconnect is not None:
+                self.confirm_disconnect(
+                    "\n即将进行断电恢复测试。当前已停采，恢复计时尚未开始。\n"
+                    "先保持腕带供电；准备好操作后按 Enter，等下一条“现在断电”提示再断电："
+                )
+            phase["operator_ready"] = True
+            self.evidence.event("disconnect_readiness_confirmed", self.now())
+        with self.phase("disconnect_resume"):
+            self.command(ControlCommandType.START_SESSION)
+        # Recheck data after an arbitrarily long wait, outside the controlled recovery window.
+        self.collect("disconnect_baseline", min(2.0, self.options.restart_seconds))
+
     def collect(self, name: str, seconds: float, *, recovery: bool = False) -> None:
         with self.phase(name) as phase:
             assert self.source is not None
@@ -291,7 +316,7 @@ class LinkAcceptance:
                 print(
                     "模拟一次断链恢复。"
                     if self.clock
-                    else "请现在将腕带断电，保持 3 秒，再恢复供电与广播；无需按 Enter。",
+                    else "现在断电：请将腕带断电，保持 3 秒，再恢复供电与广播；无需再次按 Enter。",
                     flush=True,
                 )
                 if isinstance(self.transport, SimulatedBleGattTransport):
@@ -570,6 +595,7 @@ class LinkAcceptance:
                 self.command(ControlCommandType.START_SESSION)
             self.collect("restart_stream", self.options.restart_seconds)
             if not self.options.skip_disconnect:
+                self.prepare_disconnect_test()
                 self.collect("controlled_disconnect", self.options.recovery_seconds, recovery=True)
                 self.collect("recovered_stream", self.options.restart_seconds)
             else:
