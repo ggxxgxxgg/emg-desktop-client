@@ -97,7 +97,9 @@ class BleLinkDiagnostics:
     backend_name: str = "unknown"
     active_service_uuid: str | None = None
     requested_services: tuple[str, ...] = ()
-    negotiated_mtu: int = 23
+    negotiated_mtu: int | None = None
+    mtu_observation: str = "not_observed"
+    mtu_error: str | None = None
     battery_level: int | None = None
     fad2_subscribed: bool = False
     fad3_subscribed: bool = False
@@ -109,6 +111,7 @@ class BleLinkDiagnostics:
     last_cmd8_sampling_rate: int | None = None
     fad2_responses: list[str] = field(default_factory=list)
     fad3_notification_count: int = 0
+    max_notification_bytes: int = 0
     notification_enqueued_count: int = 0
     notification_dequeued_count: int = 0
     notification_overflow_count: int = 0
@@ -255,6 +258,10 @@ class BleGattTransport(ABC):
         """Release this transport after its final use."""
         self.disconnect()
 
+    @property
+    def mtu_details(self) -> dict[str, Any]:
+        return {"observation": "transport_reported", "error": None}
+
     @abstractmethod
     def connect(
         self,
@@ -264,7 +271,7 @@ class BleGattTransport(ABC):
         timeout_s: float = 15.0,
         services: Sequence[str] = (),
         disconnect_cb: Callable[[], None] | None = None,
-    ) -> tuple[str, int]:
+    ) -> tuple[str, int | None]:
         """Connect to device, validate FADE/FADD service, and return (active_service_uuid, mtu)."""
 
     @abstractmethod
@@ -316,6 +323,11 @@ class BleakGattTransport(BleGattTransport):
         self._loop_thread: threading.Thread | None = None
         self._client: Any = None
         self._lock = threading.Lock()
+        self._mtu_details: dict[str, Any] = {"observation": "not_observed", "error": None}
+
+    @property
+    def mtu_details(self) -> dict[str, Any]:
+        return dict(self._mtu_details)
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._lock:
@@ -460,7 +472,7 @@ class BleakGattTransport(BleGattTransport):
         timeout_s: float = 15.0,
         services: Sequence[str] = (),
         disconnect_cb: Callable[[], None] | None = None,
-    ) -> tuple[str, int]:
+    ) -> tuple[str, int | None]:
         from bleak import BleakClient
 
         target = raw_device if raw_device is not None else device_id
@@ -473,7 +485,7 @@ class BleakGattTransport(BleGattTransport):
             if disconnect_cb is not None:
                 disconnect_cb()
 
-        async def _do_connect() -> tuple[str, int]:
+        async def _do_connect() -> tuple[str, int | None]:
             kwargs: dict[str, Any] = {
                 "disconnected_callback": _on_disconnected,
                 "timeout": max(1.0, float(timeout_s)),
@@ -509,7 +521,23 @@ class BleakGattTransport(BleGattTransport):
             else:
                 active_service = BleConstants.SERVICE_UUID_PRIMARY
 
-            mtu = int(getattr(client, "mtu_size", BleConstants.REQUEST_MTU) or 23)
+            self._mtu_details = {"observation": "not_observed", "error": None}
+            if self._ble_adapter.platform == HostPlatform.LINUX:
+                # Bleak's documented BlueZ workaround queries the negotiated MTU before notify.
+                # It does not request a particular MTU or prove any sample-rate guarantee.
+                acquire = getattr(getattr(client, "_backend", None), "_acquire_mtu", None)
+                if acquire is None:
+                    self._mtu_details["error"] = "BlueZ MTU acquisition unavailable"
+                    return active_service, None
+                try:
+                    await asyncio.wait_for(acquire(), timeout=3.0)
+                except Exception as exc:
+                    self._mtu_details["error"] = f"{type(exc).__name__}: {exc}"
+                    return active_service, None
+                self._mtu_details["observation"] = "bluez_acquired"
+            else:
+                self._mtu_details["observation"] = "backend_reported"
+            mtu = int(client.mtu_size)
             return active_service, mtu
 
         return self._run_coro(_do_connect(), timeout_s=timeout_s + 5.0)
@@ -825,6 +853,7 @@ class BleakEmgSource(EmgDeviceSource):
         notification_queue_size: int = 16384,
         source_kind: EmgSourceKind = "ble",
         event_callback: Callable[[str, int, dict[str, Any]], None] | None = None,
+        packet_observer: Callable[[int, bytes], None] | None = None,
         clock_fn: Callable[[], int] = time.monotonic_ns,
         wall_clock_ms_fn: Callable[[], int] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -838,6 +867,7 @@ class BleakEmgSource(EmgDeviceSource):
             raise ValueError("notification_queue_size must be positive")
         self._source_kind = source_kind
         self._event_callback = event_callback
+        self._packet_observer = packet_observer
         resolved_sample_rate = (
             ble_config.sampling_rate if ble_config is not None else sample_rate_hz
         )
@@ -865,6 +895,7 @@ class BleakEmgSource(EmgDeviceSource):
                 stall_timeout_ms=ble_config.stall_timeout_ms,
                 reconnect_backoff_base_ms=ble_config.reconnect_backoff_base_ms,
                 reconnect_backoff_max_ms=ble_config.reconnect_backoff_max_ms,
+                tick_unit=ble_config.tick_unit,
             )
         else:
             self._ble_config = ble_config or BleDeviceConfig(sampling_rate=resolved_sample_rate)
@@ -899,6 +930,7 @@ class BleakEmgSource(EmgDeviceSource):
             source_kind=self._source_kind,
             device_id=self._device_id,
             sample_rate_hz=self._sample_rate_hz,
+            tick_unit=self._ble_config.tick_unit,
         )
         self._link_diagnostics = BleLinkDiagnostics(
             backend_name=resolved_adapter.backend_name(),
@@ -985,6 +1017,9 @@ class BleakEmgSource(EmgDeviceSource):
         self._last_packet_mono_ns = now_ns
         with self._notification_lock:
             self._link_diagnostics.fad3_notification_count += 1
+            self._link_diagnostics.max_notification_bytes = max(
+                self._link_diagnostics.max_notification_bytes, len(payload)
+            )
             try:
                 self._packet_queue.put_nowait((now_ns, bytes(payload)))
                 self._link_diagnostics.notification_enqueued_count += 1
@@ -1043,7 +1078,9 @@ class BleakEmgSource(EmgDeviceSource):
         self._transport.subscribe_fad2(self._on_fad2_notification)
         self._link_diagnostics.fad2_subscribed = True
         self._link_diagnostics.active_service_uuid = active_service
-        self._link_diagnostics.negotiated_mtu = int(mtu)
+        self._link_diagnostics.negotiated_mtu = int(mtu) if mtu is not None else None
+        self._link_diagnostics.mtu_observation = self._transport.mtu_details["observation"]
+        self._link_diagnostics.mtu_error = self._transport.mtu_details["error"]
 
         battery = self._transport.read_battery_level()
         if battery is not None:
@@ -1067,6 +1104,10 @@ class BleakEmgSource(EmgDeviceSource):
             raise RuntimeError("Cannot start Phase 2 stream before Phase 1 connect()")
 
         self._link_diagnostics.phase = BleConnectionPhase.STARTING_PHASE2
+        self._parser.begin_clock_epoch(
+            "initial_start" if self._link_diagnostics.cmd3_start_sent_count == 0
+            else "stream_restart_or_reconnect"
+        )
 
         # Clear any stale notification frames from previous stream epoch
         while True:
@@ -1238,6 +1279,9 @@ class BleakEmgSource(EmgDeviceSource):
             t_device_s=np.concatenate([b.t_device_s for b in batches]),
             raw_uv=np.vstack([b.raw_uv for b in batches]),
             tick_ms=np.concatenate([b.tick_ms for b in batches if b.tick_ms is not None]),
+            tick_raw=np.concatenate([b.tick_raw for b in batches]),
+            tick_unit=first.tick_unit, clock_epoch_id=first.clock_epoch_id,
+            t_stream_s=np.concatenate([b.t_stream_s for b in batches]),
         )
 
     def _drain_pending_packets(self, timeout_s: float) -> list[tuple[int, bytes]]:
@@ -1277,6 +1321,8 @@ class BleakEmgSource(EmgDeviceSource):
     def _decode_packets(self, packets: list[tuple[int, bytes]]) -> EmgBatch | None:
         batches: list[EmgBatch] = []
         for pkt_ns, raw_bytes in packets:
+            if self._packet_observer is not None:
+                self._packet_observer(pkt_ns, raw_bytes)
             batch = self._parser.parse_packet_to_batch(raw_bytes, t_host_mono_ns=pkt_ns)
             if batch is not None:
                 batches.append(batch)

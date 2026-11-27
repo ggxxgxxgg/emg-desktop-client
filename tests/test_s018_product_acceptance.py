@@ -37,6 +37,8 @@ def test_mock_cli_four_process_bundles_and_read_only_review(tmp_path):
         "mock",
         "--suite",
         "all",
+        "--tick-unit",
+        "us",
         "--duration-seconds",
         "6",
         "--restart-seconds",
@@ -55,6 +57,7 @@ def test_mock_cli_four_process_bundles_and_read_only_review(tmp_path):
     report = json.loads(report_path.read_text())
     assert result.returncode == 0, (result.stdout, result.stderr, report["errors"])
     assert report["outcome"] == "completed" and report["simulated"]
+    assert report["product_config"]["emg"]["tick_unit"] == "us"
     assert len(report["artifacts"]) == 3
     assert [a["manifest"]["mode"] for a in report["artifacts"]] == [
         "continuous",
@@ -64,6 +67,7 @@ def test_mock_cli_four_process_bundles_and_read_only_review(tmp_path):
     for artifact in report["artifacts"]:
         assert all(artifact["checks"].values())
         assert artifact["quality"]["source_kind"] == "mock"
+        assert artifact["quality"]["emg_quality_metrics"]["tick_unit"] == "us"
         if artifact["manifest"]["mode"] == "discrete":
             # Synthetic hands stay still. Both no-motion trials are in quality, not event rows.
             assert artifact["csv_rows"]["events.csv"] == 0

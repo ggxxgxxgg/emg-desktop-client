@@ -54,6 +54,9 @@ SIDECAR_RAW_EMG_FILENAME = "emg_raw.csv"
 HAND_LANDMARKS_FILENAME = "hand_landmarks.csv"
 EVENTS_FILENAME = "events.csv"
 QUALITY_FILENAME = "quality.json"
+EMG_TIMING_FILENAME = "emg_timing.csv"
+EMG_TIMING_COLUMNS = ("seq", "host_mono_ns", "clock_epoch", "tick_raw", "tick_unit",
+                      "device_seconds", "stream_seconds")
 
 EMG_CHANNEL_COUNT = BleConstants.EMG_CHANNEL_COUNT
 EMG_CSV_COLUMNS: tuple[str, ...] = (
@@ -235,6 +238,8 @@ class QualityReport:
     queue_accounting: dict[str, dict[str, Any]] = field(default_factory=dict)
     video_recording: dict[str, Any] | None = None
     offline_backfill: dict[str, Any] | None = None
+    emg_timestamp_mapping: str = "device_seconds_plus_epoch_offset_from_host_gap"
+    emg_timing_file: str = EMG_TIMING_FILENAME
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -371,6 +376,7 @@ class SessionBundleWriter:
 
         self._emg_filtered_fh: TextIO | None = None
         self._emg_raw_fh: TextIO | None = None
+        self._emg_timing_fh: TextIO | None = None
         self._hand_fh: TextIO | None = None
         self._events_fh: TextIO | None = None
 
@@ -476,6 +482,10 @@ class SessionBundleWriter:
             "w", encoding="utf-8", buffering=131072
         )
         self._emg_raw_fh.write(emg_header)
+        self._emg_timing_fh = (self._partial_dir / EMG_TIMING_FILENAME).open(
+            "w", encoding="utf-8", buffering=131072
+        )
+        self._emg_timing_fh.write(",".join(EMG_TIMING_COLUMNS) + "\n")
 
         if self._mode == "continuous":
             hand_header = ",".join(HAND_LANDMARK_CSV_COLUMNS) + "\n"
@@ -510,8 +520,15 @@ class SessionBundleWriter:
         self._device_id = batch.device_id
         self._emg_batches_written += 1
 
-        t_dev = batch.t_device_s
+        t_dev = batch.t_stream_s
         t_host = batch.t_host_mono_ns
+        assert self._emg_timing_fh is not None
+        self._emg_timing_fh.writelines(
+            f"{batch.seq_start + i},{int(t_host[i])},{batch.clock_epoch_id},"
+            f"{int(batch.tick_raw[i])},{batch.tick_unit},"
+            f"{batch.t_device_s[i]:.9f},{t_dev[i]:.9f}\n"
+            for i in range(n)
+        )
         if self._first_emg_ts is None:
             self._first_emg_ts = float(t_dev[0])
             self._first_emg_host_ns = int(t_host[0])
@@ -758,7 +775,8 @@ class SessionBundleWriter:
 
     def _close_and_fsync_csv_streams(self) -> None:
         self.flush()
-        for fh in (self._emg_filtered_fh, self._emg_raw_fh, self._hand_fh, self._events_fh):
+        for fh in (self._emg_filtered_fh, self._emg_raw_fh, self._emg_timing_fh,
+                   self._hand_fh, self._events_fh):
             if fh is not None:
                 _fsync_file_safely(fh)
                 try:
@@ -767,6 +785,7 @@ class SessionBundleWriter:
                     pass
         self._emg_filtered_fh = None
         self._emg_raw_fh = None
+        self._emg_timing_fh = None
         self._hand_fh = None
         self._events_fh = None
 
@@ -909,6 +928,12 @@ class SessionBundleWriter:
             ),
         ]
 
+        timing_size, timing_sha = compute_file_sha256(self._partial_dir / EMG_TIMING_FILENAME)
+        descriptors.append(BundleFileDescriptor(
+            stream="emg_timing", path=EMG_TIMING_FILENAME, columns=list(EMG_TIMING_COLUMNS),
+            rows=self._emg_rows_written, size_bytes=timing_size, sha256=timing_sha,
+        ))
+
         if self._mode == "continuous":
             hand_path = self._partial_dir / HAND_LANDMARKS_FILENAME
             hand_size, hand_sha = compute_file_sha256(hand_path)
@@ -1041,7 +1066,8 @@ class SessionBundleWriter:
 
     def abort(self, *, clean_partial: bool = False) -> None:
         """Close open file handles without finalizing into a `.zip`."""
-        for fh in (self._emg_filtered_fh, self._emg_raw_fh, self._hand_fh, self._events_fh):
+        for fh in (self._emg_filtered_fh, self._emg_raw_fh, self._emg_timing_fh,
+                   self._hand_fh, self._events_fh):
             if fh is not None:
                 try:
                     fh.close()
@@ -1049,6 +1075,7 @@ class SessionBundleWriter:
                     pass
         self._emg_filtered_fh = None
         self._emg_raw_fh = None
+        self._emg_timing_fh = None
         self._hand_fh = None
         self._events_fh = None
         self._filtered_pending_chunks.clear()

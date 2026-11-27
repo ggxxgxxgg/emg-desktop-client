@@ -58,6 +58,7 @@ class MockEmgSource(EmgDeviceSource):
         ble_adapter: BleAdapter | None = None,
         clock_fn: Callable[[], int] = time.monotonic_ns,
         sleep_fn: Callable[[float], None] = time.sleep,
+        tick_unit: str = "ms",
     ) -> None:
         super().__init__(
             device_id=device_id,
@@ -74,6 +75,7 @@ class MockEmgSource(EmgDeviceSource):
 
         self._segments_per_packet = int(segments_per_packet)
         self._start_tick_ms = int(start_tick_ms)
+        self._tick_multiplier = 1000 if tick_unit == "us" else 1
         self._realtime_pacing = bool(realtime_pacing)
         self._waveform_config = waveform_config or MockWaveformConfig()
         self._clock_fn = clock_fn
@@ -84,6 +86,7 @@ class MockEmgSource(EmgDeviceSource):
             source_kind="mock",
             device_id=self._device_id,
             sample_rate_hz=self._sample_rate_hz,
+            tick_unit=tick_unit,
         )
 
         self._stream_start_mono_ns: int = 0
@@ -266,7 +269,8 @@ class MockEmgSource(EmgDeviceSource):
         return uv
 
     def _sample_index_to_tick_ms(self, sample_index: int) -> int:
-        return self._start_tick_ms + (sample_index * 1000) // self._sample_rate_hz
+        return (self._start_tick_ms * self._tick_multiplier
+                + (sample_index * 1000 * self._tick_multiplier) // self._sample_rate_hz)
 
     def build_next_fad3_packet(self, n_segments: int | None = None) -> bytes:
         """Build the next big-endian FAD3 packet (including any queued fault injection)."""
@@ -292,7 +296,7 @@ class MockEmgSource(EmgDeviceSource):
                 tick_ms = self._pending_non_positive_ticks.pop(0)
             elif self._pending_tick_regressions:
                 backstep = self._pending_tick_regressions.pop(0)
-                tick_ms = max(1, normal_tick - backstep)
+                tick_ms = max(1, normal_tick - backstep * self._tick_multiplier)
             else:
                 tick_ms = normal_tick
 
@@ -353,6 +357,9 @@ class MockEmgSource(EmgDeviceSource):
             t_device_s=np.concatenate([b.t_device_s for b in batches]),
             raw_uv=np.vstack([b.raw_uv for b in batches]),
             tick_ms=np.concatenate([b.tick_ms for b in batches if b.tick_ms is not None]),
+            tick_raw=np.concatenate([b.tick_raw for b in batches]),
+            tick_unit=first.tick_unit, clock_epoch_id=first.clock_epoch_id,
+            t_stream_s=np.concatenate([b.t_stream_s for b in batches]),
         )
 
     def read_batch(self, timeout_s: float = 0.05) -> EmgBatch | None:

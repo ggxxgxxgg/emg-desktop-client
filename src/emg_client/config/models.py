@@ -26,6 +26,7 @@ class EmgConfig:
     sample_rate_hz: int = 2000
     channels: int = 16
     target_device_id: str | None = None
+    tick_unit: str = "ms"
     bandpass_low_hz: float = 20.0
     bandpass_high_hz: float = 450.0
     bandpass_order: int = 4
@@ -39,6 +40,8 @@ class EmgConfig:
     rectify_mode: str | None = None
 
     def validate(self) -> None:
+        if self.tick_unit not in ("ms", "us"):
+            raise ConfigValidationError("emg.tick_unit must be ms or us")
         if self.source_kind not in VALID_EMG_SOURCES:
             raise ConfigValidationError(
                 f"Invalid emg.source_kind={self.source_kind!r}; expected one of {VALID_EMG_SOURCES}"

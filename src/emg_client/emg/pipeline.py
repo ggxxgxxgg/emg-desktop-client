@@ -390,4 +390,6 @@ class EmgPipeline:
             raw_uv=batch.raw_uv,
             tick_ms=batch.tick_ms,
             filtered_uv=filtered_uv,
+            tick_raw=batch.tick_raw, tick_unit=batch.tick_unit, clock_epoch_id=batch.clock_epoch_id,
+            t_stream_s=batch.t_stream_s,
         )

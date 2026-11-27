@@ -280,12 +280,12 @@ class P4StorageRuntime:
         if n > 0:
             self._time_aligner.record_anchor(
                 int(batch.t_host_mono_ns[0]),
-                float(batch.t_device_s[0]),
+                float(batch.t_stream_s[0]),
             )
             if n > 1 and int(batch.t_host_mono_ns[-1]) != int(batch.t_host_mono_ns[0]):
                 self._time_aligner.record_anchor(
                     int(batch.t_host_mono_ns[-1]),
-                    float(batch.t_device_s[-1]),
+                    float(batch.t_stream_s[-1]),
                 )
 
         if self._session_active and self._writer is not None and not self._writer.is_finalized:

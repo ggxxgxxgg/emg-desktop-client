@@ -51,10 +51,11 @@ def build_emg_source_from_config(
             segments_per_packet=segments_per_packet,
             realtime_pacing=realtime_pacing,
             ble_adapter=adapter,
+            tick_unit=emg_cfg.tick_unit,
         )
     if emg_cfg.source_kind == "ble":
         device_id = emg_cfg.target_device_id or "AA:BB:CC:DD:EE:01"
-        ble_cfg = BleDeviceConfig(sampling_rate=emg_cfg.sample_rate_hz)
+        ble_cfg = BleDeviceConfig(sampling_rate=emg_cfg.sample_rate_hz, tick_unit=emg_cfg.tick_unit)
         return BleakEmgSource(
             device_id=device_id,
             sample_rate_hz=emg_cfg.sample_rate_hz,
@@ -300,8 +301,9 @@ class P2EmgRuntime:
         )
         target_id = self._bundle.ble.normalize_device_id(target_id)
         current = self._source
-        if (current.source_kind, current.device_id, current.sample_rate_hz) != (
-            config.source_kind, target_id, config.sample_rate_hz
+        if (current.source_kind, current.device_id, current.sample_rate_hz,
+            current.diagnostics.tick_unit) != (
+            config.source_kind, target_id, config.sample_rate_hz, config.tick_unit
         ):
             candidate = build_emg_source_from_config(
                 config,

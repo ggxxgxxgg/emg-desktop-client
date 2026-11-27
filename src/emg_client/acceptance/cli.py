@@ -14,6 +14,8 @@ from pathlib import Path
 from emg_client.acceptance.ble import LinkAcceptance, LinkOptions
 from emg_client.acceptance.evidence import EvidenceRun, review_run, write_json
 from emg_client.acceptance.host_scan import HciMonitor, host_bluetooth_snapshot, inspect_hci_trace
+from emg_client.platform_adapters.base import HostPlatform
+from emg_client.platform_adapters.registry import detect_host_platform
 
 
 def positive_seconds(value: str) -> float:
@@ -41,6 +43,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--device-name", default="wristband2")
     parser.add_argument("--sample-rate", type=int, choices=(1000, 2000), default=2000)
+    parser.add_argument("--tick-unit", choices=("ms", "us"), default="ms",
+                        help="FAD3 wire timestamp unit; new CQUT BCI firmware uses us")
     parser.add_argument("--scan-seconds", type=positive_seconds, default=30)
     parser.add_argument("--scan-adapter", help="Linux scan suite only: controller such as hci0")
     parser.add_argument(
@@ -87,6 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    linux_host = detect_host_platform() == HostPlatform.LINUX
     if args.review_run:
         path = args.review_run.expanduser().resolve()
         if not (path / "report.json").is_file():
@@ -100,12 +105,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("real product suite requires --device-id (from the link report)")
     if args.scan_adapter and (
         args.suite != "scan"
-        or sys.platform != "linux"
+        or not linux_host
         or not re.fullmatch(r"hci\d+", args.scan_adapter)
     ):
         parser.error("--scan-adapter requires Linux --suite scan and an hciN name")
     if args.hci_monitor:
-        if args.mode != "real" or args.suite != "scan" or sys.platform != "linux":
+        if args.mode != "real" or args.suite != "scan" or not linux_host:
             parser.error("--hci-monitor requires --mode real --suite scan on Linux")
         args.scan_adapter = args.scan_adapter or "hci0"
     options = LinkOptions(
@@ -127,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     outcome, exit_code = "completed", 0
     monitor = None
     try:
-        if args.mode == "real" and sys.platform == "linux":
+        if args.mode == "real" and linux_host:
             evidence.report["host_bluetooth"] = host_bluetooth_snapshot()
             evidence.save()
         if args.hci_monitor:
@@ -156,6 +161,7 @@ def main(argv: list[str] | None = None) -> int:
                 mode=args.mode,
                 device_id=device_id,
                 sample_rate=args.sample_rate,
+                tick_unit=args.tick_unit,
                 config_path=args.config,
                 continuous_seconds=args.product_seconds or (0.5 if args.mode == "mock" else 15),
                 keep_open=args.mode == "real" and not args.close_after_product,

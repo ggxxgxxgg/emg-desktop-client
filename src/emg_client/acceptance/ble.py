@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import struct
 import sys
 import time
 from collections.abc import Callable
@@ -48,6 +49,7 @@ class LinkOptions:
     recovery_seconds: float = 90
     skip_disconnect: bool = False
     scan_adapter: str | None = None
+    tick_unit: str = "ms"
 
 
 class VirtualClock:
@@ -68,8 +70,12 @@ class WindowSamples:
         self.samples = 0
         self.first_host_ns: int | None = None
         self.last_host_ns: int | None = None
-        self.first_tick_ms: int | None = None
-        self.last_tick_ms: int | None = None
+        self.first_tick_ms: float | None = None
+        self.last_tick_ms: float | None = None
+        self.first_tick_raw: int | None = None
+        self.last_tick_raw: int | None = None
+        self.tick_unit: str | None = None
+        self.clock_epochs: list[int] = []
         self.max_host_gap_ms = 0.0
         self.max_tick_gap_ms = 0.0
 
@@ -84,13 +90,19 @@ class WindowSamples:
         self.last_host_ns = int(host[-1])
         if ticks is not None:
             if self.first_tick_ms is None:
-                self.first_tick_ms = int(ticks[0])
+                self.first_tick_ms = float(ticks[0])
+                self.first_tick_raw = int(batch.tick_raw[0])
+            same_epoch = bool(self.clock_epochs and self.clock_epochs[-1] == batch.clock_epoch_id)
+            if not same_epoch:
+                self.clock_epochs.append(batch.clock_epoch_id)
             diffs = np.diff(
-                ticks.astype(np.int64),
-                prepend=(self.last_tick_ms if self.last_tick_ms is not None else int(ticks[0])),
+                ticks.astype(np.float64),
+                prepend=(self.last_tick_ms if same_epoch else float(ticks[0])),
             )
             self.max_tick_gap_ms = max(self.max_tick_gap_ms, float(diffs.max()))
-            self.last_tick_ms = int(ticks[-1])
+            self.last_tick_ms = float(ticks[-1])
+            self.last_tick_raw = int(batch.tick_raw[-1])
+            self.tick_unit = batch.tick_unit
 
 
 def counter_delta(before: dict, after: dict) -> dict:
@@ -157,16 +169,29 @@ class LinkAcceptance:
                 )
             )
         else:
-            self.transport = (transport if transport is not None
-                              else BleakGattTransport(bluez_adapter=options.scan_adapter))
+            self.transport = (
+                transport
+                if transport is not None
+                else BleakGattTransport(bluez_adapter=options.scan_adapter)
+            )
         self.input = input_fn
         self.phase_hook = phase_hook
         self.source: BleakEmgSource | None = None
         self.runtime: P2EmgRuntime | None = None
         self.data_queue: queue.Queue = queue.Queue(maxsize=256)
         self.status_queue: queue.Queue = queue.Queue()
-        self.mock_packets = MockEmgSource(sample_rate_hz=options.sample_rate)
+        self.mock_packets = MockEmgSource(
+            sample_rate_hz=options.sample_rate, tick_unit=options.tick_unit
+        )
         self.emit_mock_packets = True
+        self._raw_packets_file = None
+        self._raw_packets_count = 0
+
+    def _record_packet(self, received_ns: int, payload: bytes) -> None:
+        assert self._raw_packets_file is not None
+        self._raw_packets_file.write(struct.pack("<QI", received_ns, len(payload)))
+        self._raw_packets_file.write(payload)
+        self._raw_packets_count += 1
 
     def snapshot(self) -> dict[str, Any]:
         if self.source is None:
@@ -258,6 +283,7 @@ class LinkAcceptance:
             disconnects = self.source.link_diagnostics.unexpected_disconnect_count
             successes = self.source.link_diagnostics.reconnect_success_count
             samples_at_reconnect: int | None = None
+            notifications_at_reconnect: int | None = None
             if recovery:
                 self.evidence.event(
                     "user_disconnect_requested", self.now(), interval_excluded_from_stable_rate=True
@@ -273,6 +299,7 @@ class LinkAcceptance:
             try:
                 while self.now() < deadline:
                     samples_before_read = samples.samples
+                    notifications_before_read = self.source.link_diagnostics.fad3_notification_count
                     self.read(samples)
                     if (
                         recovery
@@ -280,6 +307,7 @@ class LinkAcceptance:
                         and self.source.link_diagnostics.reconnect_success_count > successes
                     ):
                         samples_at_reconnect = samples_before_read
+                        notifications_at_reconnect = notifications_before_read
                     if recovery and (
                         self.source.link_diagnostics.unexpected_disconnect_count > disconnects
                         and self.source.link_diagnostics.reconnect_success_count > successes
@@ -299,17 +327,46 @@ class LinkAcceptance:
                         phase["progress_samples"] = samples.samples
                         self.evidence.save()
                         next_snapshot = self.now() + 1_000_000_000
+                if recovery and not phase.get("recovery_observed"):
+                    diag = self.source.link_diagnostics
+                    if diag.unexpected_disconnect_count <= disconnects:
+                        failure = "disconnect_not_observed"
+                    elif diag.reconnect_success_count <= successes:
+                        failure = "reconnect_not_completed"
+                    elif diag.fad3_notification_count <= (notifications_at_reconnect or 0):
+                        failure = "reconnected_no_notifications"
+                    else:
+                        failure = "reconnected_without_valid_samples"
+                    raise AcceptanceFailure(
+                        failure, "See disconnect/reconnect/notification/sample evidence separately"
+                    )
                 if not samples.samples:
                     raise AcceptanceFailure("zero_samples", f"{name}: no valid EMG samples")
-                if recovery and not phase.get("recovery_observed"):
-                    raise AcceptanceFailure(
-                        "disconnect_not_observed", "No complete recovery observed"
-                    )
             finally:
                 elapsed = (self.now() - started) / 1e9
                 phase.update(vars(samples))
                 phase["arrival_hz"] = samples.samples / elapsed if elapsed else 0.0
                 phase["stable_rate_window"] = not recovery
+                if recovery:
+                    phase.update(
+                        disconnect_observed=(
+                            self.source.link_diagnostics.unexpected_disconnect_count > disconnects
+                        ),
+                        reconnect_observed=(
+                            self.source.link_diagnostics.reconnect_success_count > successes
+                        ),
+                        post_reconnect_samples=(
+                            samples.samples - samples_at_reconnect
+                            if samples_at_reconnect is not None
+                            else 0
+                        ),
+                        post_reconnect_notifications=(
+                            self.source.link_diagnostics.fad3_notification_count
+                            - notifications_at_reconnect
+                            if notifications_at_reconnect is not None
+                            else 0
+                        ),
+                    )
 
     def _scan_event(self, name: str, details: dict[str, Any]) -> None:
         scan = self.evidence.report["scan"]
@@ -444,6 +501,15 @@ class LinkAcceptance:
                         raise AcceptanceFailure("multiple_targets", "Target selection out of range")
                 selected = devices[index]
                 self.evidence.report["device"] = rows[index]
+                self._raw_packets_file = (self.evidence.path / "fad3-packets.bin").open("xb")
+                self._raw_packets_file.write(b"EMGFAD3\x01")
+                self.evidence.report["raw_fad3_capture"] = {
+                    "file": "fad3-packets.bin",
+                    "format": ("EMGFAD3 version 1; repeated uint64 LE host_ns, "
+                               "uint32 LE length, bytes"),
+                    "tick_unit": self.options.tick_unit,
+                    "scope": "dequeued notifications before parsing, including malformed packets",
+                }
                 kwargs: dict[str, Any] = {}
                 if self.clock:
                     kwargs.update(
@@ -455,11 +521,14 @@ class LinkAcceptance:
                     selected.device_id,
                     transport=self.transport,
                     source_kind="mock" if self.options.mode == "mock" else "ble",
-                    ble_config=BleDeviceConfig(sampling_rate=self.options.sample_rate),
+                    ble_config=BleDeviceConfig(
+                        sampling_rate=self.options.sample_rate, tick_unit=self.options.tick_unit
+                    ),
                     max_reconnect_attempts=3,
                     event_callback=lambda name, at, details: self.evidence.event(
                         name, at, **details
                     ),
+                    packet_observer=self._record_packet,
                     **kwargs,
                 )
                 self.source.cache_discovered_device(selected)
@@ -467,6 +536,7 @@ class LinkAcceptance:
                 config.emg.source_kind = self.source.source_kind
                 config.emg.target_device_id = selected.device_id
                 config.emg.sample_rate_hz = self.options.sample_rate
+                config.emg.tick_unit = self.options.tick_unit
                 self.runtime = P2EmgRuntime(
                     config,
                     queue.Queue(),
@@ -519,6 +589,10 @@ class LinkAcceptance:
                 self.transport.close()
             except Exception as exc:
                 errors.append(str(exc))
+            if self._raw_packets_file is not None:
+                self._raw_packets_file.close()
+                self._raw_packets_file = None
+                self.evidence.report["raw_fad3_capture"]["packet_count"] = self._raw_packets_count
             self.evidence.report["link_final"] = self.snapshot()
             self.evidence.report["cleanup"]["ble"] = {
                 "disconnected": not self.transport.is_connected(),

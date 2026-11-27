@@ -43,7 +43,7 @@ def uv_to_raw_uint16(uv: np.ndarray | Sequence[float]) -> np.ndarray:
 
 @dataclass(frozen=True, slots=True)
 class Fad3Segment:
-    """Single FAD3 segment (tick_ms, channel_count, raw uint16 channel codes)."""
+    """FAD3 wire segment; legacy tick_ms field holds raw ticks in the caller's configured unit."""
 
     tick_ms: int
     raw_channels: tuple[int, ...]
@@ -147,10 +147,15 @@ class EmgPacketParser:
         sample_rate_hz: int = BleConstants.DEFAULT_SAMPLE_RATE_HZ,
         diagnostics: EmgStreamDiagnostics | None = None,
         drop_invalid_tick_segments: bool = True,
+        tick_unit: str = "ms",
     ) -> None:
         if source_kind not in ("mock", "ble"):
             raise ValueError(f"Invalid source_kind {source_kind!r}")
         validate_sample_rate_hz(sample_rate_hz)
+        if tick_unit not in ("ms", "us"):
+            raise ValueError("tick_unit must be ms or us")
+        self._tick_unit = tick_unit
+        self._ticks_per_second = 1_000_000 if tick_unit == "us" else 1_000
         self._source_kind: EmgSourceKind = source_kind
         self._device_id: str = normalize_ble_device_id(device_id)
         self._sample_rate_hz: int = sample_rate_hz
@@ -160,8 +165,16 @@ class EmgPacketParser:
             else EmgStreamDiagnostics(nominal_sample_rate_hz=sample_rate_hz)
         )
         self._diagnostics.nominal_sample_rate_hz = sample_rate_hz
+        self._diagnostics.tick_unit = tick_unit
         self._drop_invalid_tick_segments = bool(drop_invalid_tick_segments)
         self._next_seq_num: int = 0
+        self._clock_epoch_id = 0
+        self._epoch_reason = "initial"
+        self._epoch_last_tick: int | None = None
+        self._epoch_open = False
+        self._stream_offset_s = 0.0
+        self._last_stream_s: float | None = None
+        self._last_stream_host_ns: int | None = None
 
     @property
     def source_kind(self) -> EmgSourceKind:
@@ -187,6 +200,43 @@ class EmgPacketParser:
         """Reset parser sequence counter and stream diagnostics."""
         self._diagnostics.reset()
         self._next_seq_num = 0
+        self._clock_epoch_id = 0
+        self._epoch_reason = "initial"
+        self._epoch_last_tick = None
+        self._epoch_open = False
+        self._stream_offset_s = 0.0
+        self._last_stream_s = None
+        self._last_stream_host_ns = None
+
+    def begin_clock_epoch(self, reason: str) -> None:
+        """Start an explicit stream boundary without clearing sequence or cumulative counters."""
+        if self._epoch_open:
+            self._clock_epoch_id += 1
+        self._epoch_open = False
+        self._epoch_last_tick = None
+        self._epoch_reason = reason
+
+    def _stream_times(self, ticks: list[int], host_ns: int) -> np.ndarray:
+        device_times = np.asarray(ticks, dtype=np.float64) / self._ticks_per_second
+        if not self._epoch_open:
+            self._stream_offset_s = 0.0
+            if self._last_stream_s is not None and self._last_stream_host_ns is not None:
+                gap_s = max(1.0 / self._sample_rate_hz,
+                            (host_ns - self._last_stream_host_ns) / 1e9)
+                self._stream_offset_s = self._last_stream_s + gap_s - device_times[0]
+            self._diagnostics.clock_epochs.append({
+                "epoch_id": self._clock_epoch_id, "reason": self._epoch_reason,
+                "seq_start": self._next_seq_num, "first_tick_raw": ticks[0],
+                "tick_unit": self._tick_unit, "first_host_mono_ns": host_ns,
+                "stream_offset_s": self._stream_offset_s,
+                "mapping": "device_seconds_plus_offset; new epoch anchored to host gap",
+            })
+            self._diagnostics.clock_epoch_count += 1
+            self._epoch_open = True
+        stream_times = device_times + self._stream_offset_s
+        self._last_stream_s = float(stream_times[-1])
+        self._last_stream_host_ns = host_ns
+        return stream_times
 
     def _parse_segments(
         self,
@@ -233,7 +283,7 @@ class EmgPacketParser:
                 break
 
             tick_raw, channel_count = _SEGMENT_HEADER_STRUCT.unpack_from(view, offset)
-            tick_ms = (
+            tick = (
                 tick_raw - _UINT64_SIGN_WRAP
                 if tick_raw >= _UINT64_SIGN_BIT
                 else tick_raw
@@ -259,18 +309,18 @@ class EmgPacketParser:
             )
             offset += BleConstants.FAD3_SEGMENT_BYTES
 
-            if tick_ms <= 0:
+            if tick <= 0:
                 diag.non_positive_tick_count += 1
                 had_anomaly = True
                 if self._drop_invalid_tick_segments:
                     continue
-            elif diag.last_tick_ms is not None and tick_ms < diag.last_tick_ms:
+            elif self._epoch_last_tick is not None and tick < self._epoch_last_tick:
                 diag.regression_tick_count += 1
                 had_anomaly = True
                 if self._drop_invalid_tick_segments:
                     continue
-            elif diag.last_tick_ms is not None:
-                delta_tick_ms = float(tick_ms - diag.last_tick_ms)
+            elif self._epoch_last_tick is not None:
+                delta_tick_ms = (tick - self._epoch_last_tick) * 1000.0 / self._ticks_per_second
                 if delta_tick_ms == 0.0:
                     diag.duplicate_tick_count += 1
                 if delta_tick_ms > diag.max_gap_ms:
@@ -283,17 +333,20 @@ class EmgPacketParser:
                     missing = max(0, int(round(delta_tick_ms / expected_step_ms)) - 1)
                     diag.estimated_missing_samples += missing
 
-            if tick_ms > 0:
+            if tick > 0:
                 if diag.first_tick_ms is None:
-                    diag.first_tick_ms = tick_ms
-                if diag.last_tick_ms is None or tick_ms >= diag.last_tick_ms:
-                    diag.last_tick_ms = tick_ms
+                    diag.first_tick_ms = tick * 1000.0 / self._ticks_per_second
+                    diag.first_tick_raw = tick
+                if self._epoch_last_tick is None or tick >= self._epoch_last_tick:
+                    self._epoch_last_tick = tick
+                    diag.last_tick_ms = tick * 1000.0 / self._ticks_per_second
+                    diag.last_tick_raw = tick
 
             uv = (
                 np.asarray(raw_channels, dtype=np.float64)
                 - float(BleConstants.EMG_RAW_MIDPOINT)
             ) * BleConstants.EMG_UV_SCALE
-            ticks.append(tick_ms)
+            ticks.append(tick)
             uv_rows.append(uv)
             diag.valid_samples += 1
 
@@ -324,9 +377,10 @@ class EmgPacketParser:
         host_ns, ticks, uv_rows = self._parse_segments(packet, t_host_mono_ns=t_host_mono_ns)
         if not ticks:
             return []
+        stream_times = self._stream_times(ticks, host_ns)
 
         samples: list[EmgSample] = []
-        for tick_ms, uv in zip(ticks, uv_rows, strict=True):
+        for tick, uv, stream_s in zip(ticks, uv_rows, stream_times, strict=True):
             seq = self._next_seq_num
             self._next_seq_num += 1
             samples.append(
@@ -335,9 +389,11 @@ class EmgPacketParser:
                     device_id=self._device_id,
                     seq_num=seq,
                     t_host_mono_ns=host_ns,
-                    t_device_s=float(tick_ms) / 1000.0,
-                    tick_ms=tick_ms,
+                    t_device_s=tick / self._ticks_per_second,
+                    tick_ms=tick * 1000.0 / self._ticks_per_second,
                     channels_uv=uv,
+                    tick_raw=tick, tick_unit=self._tick_unit,
+                    clock_epoch_id=self._clock_epoch_id, t_stream_s=float(stream_s),
                 )
             )
         return samples
@@ -353,6 +409,8 @@ class EmgPacketParser:
         if n_valid == 0:
             return None
 
+        stream_times = self._stream_times(ticks, host_ns)
+
         seq_start = self._next_seq_num
         self._next_seq_num += n_valid
 
@@ -362,7 +420,9 @@ class EmgPacketParser:
             device_id=self._device_id,
             seq_start=seq_start,
             t_host_mono_ns=np.full((n_valid,), host_ns, dtype=np.int64),
-            t_device_s=tick_arr.astype(np.float64) / 1000.0,
+            t_device_s=tick_arr.astype(np.float64) / self._ticks_per_second,
             raw_uv=np.vstack(uv_rows).astype(np.float64, copy=False),
-            tick_ms=tick_arr,
+            tick_ms=tick_arr.astype(np.float64) * 1000.0 / self._ticks_per_second,
+            tick_raw=tick_arr, tick_unit=self._tick_unit, clock_epoch_id=self._clock_epoch_id,
+            t_stream_s=stream_times,
         )

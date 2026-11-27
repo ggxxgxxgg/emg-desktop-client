@@ -27,7 +27,8 @@ class BleConstants:
     MAX_SEGMENT_CHANNELS: int = 64
 
     FAD3_SEGMENT_HEADER_BYTES: int = 10
-    FAD3_SEGMENT_BYTES: int = 42  # 8B uint64 tick_ms + 2B uint16 ch_count + 16 * 2B uint16 raw
+    # uint64 raw tick (configured ms/us), uint16 ch_count, 16xuint16 ADC.
+    FAD3_SEGMENT_BYTES: int = 42
 
     MIN_SAMPLE_RATE_HZ: int = 1000
     MAX_SAMPLE_RATE_HZ: int = 2000
@@ -119,9 +120,12 @@ class BleDeviceConfig:
     stall_timeout_ms: int = 15_000
     reconnect_backoff_base_ms: int = 2_000
     reconnect_backoff_max_ms: int = 30_000
+    tick_unit: str = "ms"
 
     def __post_init__(self) -> None:
         validate_sample_rate_hz(self.sampling_rate)
+        if self.tick_unit not in ("ms", "us"):
+            raise ValueError("tick_unit must be ms or us")
 
 
 class BleGattCommandBuilder:
@@ -193,8 +197,12 @@ class EmgSample:
     seq_num: int
     t_host_mono_ns: int
     t_device_s: float
-    tick_ms: int
+    tick_ms: float
     channels_uv: np.ndarray
+    tick_raw: int | None = None
+    tick_unit: str = "ms"
+    clock_epoch_id: int = 0
+    t_stream_s: float | None = None
 
     def __post_init__(self) -> None:
         if self.source_kind not in VALID_SOURCE_KINDS:
@@ -209,6 +217,12 @@ class EmgSample:
                 f"channels_uv must have shape ({BleConstants.EMG_CHANNEL_COUNT},), got {arr.shape}"
             )
         self.channels_uv = arr
+        if self.tick_unit not in ("ms", "us"):
+            raise ValueError("tick_unit must be ms or us")
+        if self.tick_raw is None:
+            self.tick_raw = round(self.tick_ms * (1000 if self.tick_unit == "us" else 1))
+        if self.t_stream_s is None:
+            self.t_stream_s = self.t_device_s
 
 
 @dataclass(slots=True)
@@ -223,6 +237,10 @@ class EmgBatch:
     raw_uv: np.ndarray
     tick_ms: np.ndarray | None = None
     filtered_uv: np.ndarray | None = None
+    tick_raw: np.ndarray | None = None
+    tick_unit: str = "ms"
+    clock_epoch_id: int = 0
+    t_stream_s: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         if self.source_kind not in VALID_SOURCE_KINDS:
@@ -236,6 +254,8 @@ class EmgBatch:
         self.t_host_mono_ns = np.asarray(self.t_host_mono_ns, dtype=np.int64)
         self.t_device_s = np.asarray(self.t_device_s, dtype=np.float64)
         self.raw_uv = np.asarray(self.raw_uv, dtype=np.float64)
+        if self.tick_unit not in ("ms", "us"):
+            raise ValueError("tick_unit must be ms or us")
 
         if self.raw_uv.ndim != 2 or self.raw_uv.shape[1] != BleConstants.EMG_CHANNEL_COUNT:
             raise ValueError(
@@ -251,11 +271,22 @@ class EmgBatch:
             raise ValueError(f"t_device_s shape {self.t_device_s.shape} != ({n_samples},)")
 
         if self.tick_ms is None:
-            self.tick_ms = np.rint(self.t_device_s * 1000.0).astype(np.int64)
+            self.tick_ms = self.t_device_s * 1000.0
         else:
-            self.tick_ms = np.asarray(self.tick_ms, dtype=np.int64)
+            self.tick_ms = np.asarray(self.tick_ms, dtype=np.float64)
             if self.tick_ms.shape != (n_samples,):
                 raise ValueError(f"tick_ms shape {self.tick_ms.shape} != ({n_samples},)")
+
+        self.tick_raw = (
+            np.rint(self.tick_ms * (1000 if self.tick_unit == "us" else 1)).astype(np.int64)
+            if self.tick_raw is None else np.asarray(self.tick_raw, dtype=np.int64)
+        )
+        self.t_stream_s = (
+            self.t_device_s.copy() if self.t_stream_s is None
+            else np.asarray(self.t_stream_s, dtype=np.float64)
+        )
+        if self.tick_raw.shape != (n_samples,) or self.t_stream_s.shape != (n_samples,):
+            raise ValueError("Raw tick and stream timestamp shapes must match sample count")
 
         if self.filtered_uv is not None:
             self.filtered_uv = np.asarray(self.filtered_uv, dtype=np.float64)
@@ -286,8 +317,10 @@ class EmgBatch:
                 seq_num=self.seq_start + idx,
                 t_host_mono_ns=int(self.t_host_mono_ns[idx]),
                 t_device_s=float(self.t_device_s[idx]),
-                tick_ms=int(self.tick_ms[idx]),
+                tick_ms=float(self.tick_ms[idx]),
                 channels_uv=self.raw_uv[idx].copy(),
+                tick_raw=int(self.tick_raw[idx]), tick_unit=self.tick_unit,
+                clock_epoch_id=self.clock_epoch_id, t_stream_s=float(self.t_stream_s[idx]),
             )
             for idx in range(self.sample_count)
         ]
@@ -315,6 +348,9 @@ class EmgBatch:
                 tick_ms=np.empty((0,), dtype=np.int64),
             )
         first = samples[0]
+        if any((s.tick_unit, s.clock_epoch_id) != (first.tick_unit, first.clock_epoch_id)
+               for s in samples):
+            raise ValueError("An EMG batch cannot mix clock units or epochs")
         resolved_kind = source_kind if source_kind is not None else first.source_kind
         resolved_device = device_id if device_id is not None else first.device_id
         resolved_seq = seq_start if seq_start is not None else first.seq_num
@@ -325,7 +361,10 @@ class EmgBatch:
             t_host_mono_ns=np.array([s.t_host_mono_ns for s in samples], dtype=np.int64),
             t_device_s=np.array([s.t_device_s for s in samples], dtype=np.float64),
             raw_uv=np.vstack([s.channels_uv for s in samples]).astype(np.float64, copy=False),
-            tick_ms=np.array([s.tick_ms for s in samples], dtype=np.int64),
+            tick_ms=np.array([s.tick_ms for s in samples], dtype=np.float64),
+            tick_raw=np.array([s.tick_raw for s in samples], dtype=np.int64),
+            tick_unit=first.tick_unit, clock_epoch_id=first.clock_epoch_id,
+            t_stream_s=np.array([s.t_stream_s for s in samples], dtype=np.float64),
         )
 
 
@@ -352,11 +391,16 @@ class EmgQualityMetrics:
     estimated_missing_samples: int
     max_gap_ms: float
     max_host_gap_ms: float
-    first_tick_ms: int | None
-    last_tick_ms: int | None
+    first_tick_ms: float | None
+    last_tick_ms: float | None
     first_host_mono_ns: int | None
     last_host_mono_ns: int | None
     captured_mono_ns: int = field(default_factory=time.monotonic_ns)
+    tick_unit: str = "ms"
+    first_tick_raw: int | None = None
+    last_tick_raw: int | None = None
+    clock_epoch_count: int = 0
+    clock_epochs: tuple[dict, ...] = ()
 
     @property
     def is_mock(self) -> bool:
@@ -390,9 +434,14 @@ class EmgStreamDiagnostics:
     first_host_mono_ns: int | None = None
     last_host_mono_ns: int | None = None
     first_packet_samples: int = 0
-    first_tick_ms: int | None = None
-    last_tick_ms: int | None = None
+    first_tick_ms: float | None = None
+    last_tick_ms: float | None = None
     effective_hz: float = 0.0
+    tick_unit: str = "ms"
+    first_tick_raw: int | None = None
+    last_tick_raw: int | None = None
+    clock_epoch_count: int = 0
+    clock_epochs: list[dict] = field(default_factory=list)
 
     def reset(self) -> None:
         self.total_packets = 0
@@ -416,6 +465,10 @@ class EmgStreamDiagnostics:
         self.first_tick_ms = None
         self.last_tick_ms = None
         self.effective_hz = 0.0
+        self.first_tick_raw = None
+        self.last_tick_raw = None
+        self.clock_epoch_count = 0
+        self.clock_epochs.clear()
 
     def update_effective_hz(self) -> float:
         """Recompute real-time effective arrival rate (Hz) from host or device tick span."""
@@ -431,7 +484,8 @@ class EmgStreamDiagnostics:
                 return self.effective_hz
 
         if (
-            self.first_tick_ms is not None
+            self.clock_epoch_count <= 1
+            and self.first_tick_ms is not None
             and self.last_tick_ms is not None
             and self.last_tick_ms > self.first_tick_ms
             and self.valid_samples > 1
@@ -473,4 +527,7 @@ class EmgStreamDiagnostics:
             last_tick_ms=self.last_tick_ms,
             first_host_mono_ns=self.first_host_mono_ns,
             last_host_mono_ns=self.last_host_mono_ns,
+            tick_unit=self.tick_unit, first_tick_raw=self.first_tick_raw,
+            last_tick_raw=self.last_tick_raw, clock_epoch_count=self.clock_epoch_count,
+            clock_epochs=tuple(dict(epoch) for epoch in self.clock_epochs),
         )

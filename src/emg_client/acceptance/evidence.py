@@ -144,6 +144,8 @@ def inspect_bundle(path: Path) -> dict[str, Any]:
         quality = json.loads(bundle.read("quality.json"))
         files = bundle.namelist()
         required = {"manifest.json", "quality.json", "emg.csv", "emg_raw.csv"}
+        if "emg_timing.csv" in files:
+            required.add("emg_timing.csv")
         required.add("events.csv" if manifest["mode"] == "discrete" else "hand_landmarks.csv")
         counts = {}
         for name in required & set(files):
@@ -160,6 +162,8 @@ def inspect_bundle(path: Path) -> dict[str, Any]:
                 name.lower().endswith((".avi", ".mkv", ".mp4")) for name in files
             ),
         }
+    if "emg_timing.csv" in files:
+        checks["timing_rows_equal"] = counts["emg_timing.csv"] == counts["emg.csv"]
     return {
         "path": str(path.resolve()),
         "size_bytes": size,
