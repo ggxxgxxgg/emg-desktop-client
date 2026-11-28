@@ -6,6 +6,7 @@ import logging
 import queue
 import struct
 import sys
+import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -249,7 +250,8 @@ class LinkAcceptance:
         elif name == "reconnect_failed":
             print(f"本次重连失败（{details['stage']}）：{details['error']}", flush=True)
         elif name == "reconnect_succeeded":
-            print("重连与开流完成，等待有效样本。", flush=True)
+            print("重连与开流完成，等待有效样本。" if details.get("recovered_stream", True)
+                  else "连接已恢复，保持待采集。", flush=True)
 
     def _record_packet(self, received_ns: int, payload: bytes) -> None:
         assert self._raw_packets_file is not None
@@ -352,6 +354,28 @@ class LinkAcceptance:
                 and not self._recovery_window_active):
             raise AcceptanceFailure("reconnect_exhausted", diag.last_error or "Reconnect exhausted")
 
+    def wait_for_operator(self, prompt: str) -> None:
+        """Read operator input without suspending the idle BLE keepalive loop."""
+        assert self.confirm_disconnect is not None and self.runtime is not None
+        completed = threading.Event()
+        errors: list[BaseException] = []
+
+        def read_confirmation() -> None:
+            try:
+                self.confirm_disconnect(prompt)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                completed.set()
+
+        # Only the main thread touches the source/runtime. A daemon input reader
+        # allows Ctrl+C to still reach normal cleanup if stdin remains blocked.
+        threading.Thread(target=read_confirmation, name="ble-operator-input", daemon=True).start()
+        while not completed.wait(0.05):
+            self.runtime.maintain_idle_connection()
+        if errors:
+            raise errors[0]
+
     def prepare_disconnect_test(self) -> None:
         """Wait for the operator with acquisition stopped, then verify a fresh live baseline."""
         with self.phase("disconnect_readiness") as phase:
@@ -365,7 +389,7 @@ class LinkAcceptance:
             self.evidence.event("waiting_for_disconnect_readiness", self.now())
             self.evidence.save()
             if self.confirm_disconnect is not None:
-                self.confirm_disconnect(
+                self.wait_for_operator(
                     "\n即将进行断电恢复测试。当前已停采，恢复计时尚未开始。\n"
                     "先保持腕带供电；准备好操作后按 Enter，等下一条“现在断电”提示再断电："
                 )
@@ -716,12 +740,15 @@ class LinkAcceptance:
             self.collect("stable_stream", self.options.duration_seconds)
             with self.phase("stop_hold") as phase:
                 self.command(ControlCommandType.STOP_SESSION)
+                phase["stop_ack_required"] = False
+                phase["local_collection_stopped"] = not self.source.is_streaming
                 start = self.now()
                 while (self.now() - start) / 1e9 < self.options.stop_seconds:
                     if not self.transport.is_connected():
                         raise AcceptanceFailure(
                             "stop_disconnected", "Link lost during stopped interval"
                         )
+                    self.runtime.maintain_idle_connection()
                     self.sleep(0.05)
                 phase["still_connected"] = self.transport.is_connected()
             with self.phase("restart"):

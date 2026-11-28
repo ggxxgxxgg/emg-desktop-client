@@ -125,7 +125,8 @@ def test_load_config_ack_finishes_before_config_write_and_unrelated_acks_are_ign
         source.start_stream()
         assert not pending and source.is_streaming
         source.stop_stream()
-        assert not pending and not source.is_streaming
+        assert [command["cmd"] for command in pending] == [5]
+        assert not source.is_streaming and source.is_connected
     finally:
         source.disconnect()
 
@@ -187,16 +188,19 @@ def test_phase2_failure_during_reconnect_does_not_disable_later_auto_reconnect()
         source.disconnect()
 
 
-def test_unacknowledged_stop_releases_link_instead_of_claiming_device_is_idle():
+def test_unacknowledged_stop_keeps_link_without_claiming_device_acknowledgement():
     transport = SimulatedBleGattTransport()
     source, _ = make_source(transport)
     source.start_stream()
     transport.auto_ack_fad2 = False
-    with pytest.raises(TimeoutError, match="cmd=5"):
+    try:
         source.stop_stream()
-    assert not source.is_streaming and not source.is_connected
-    assert not transport.is_connected()
-    assert source.link_diagnostics.command_ack_timeout_count == 1
+        assert not source.is_streaming and source.is_connected
+        assert transport.is_connected()
+        assert source.link_diagnostics.command_ack_timeout_count == 0
+        assert source.link_diagnostics.stop_response_status == "unconfirmed"
+    finally:
+        source.disconnect()
 
 
 def test_disconnect_during_heartbeat_ack_enters_recovery_instead_of_aborting_read():

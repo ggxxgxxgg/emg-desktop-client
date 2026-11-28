@@ -329,8 +329,17 @@ class P2EmgRuntime:
         try:
             if isinstance(self._source, BleakEmgSource):
                 target = self._source.device_id
+                recovering = bool(
+                    self._source.link_diagnostics.unexpected_disconnect_count
+                    or self._source.link_diagnostics.reconnect_attempt_count
+                )
+                if recovering:
+                    # The operator may press Start before the next idle retry.
+                    # Do not reinsert P2's stale pre-power-cycle native descriptor.
+                    self._ble_devices.pop(target, None)
+                    self._source.transport.disconnect()
                 if target not in self._ble_devices:
-                    discovered = self._source.discovered_device
+                    discovered = None if recovering else self._source.discovered_device
                     if discovered is None:
                         discovered = self._source.transport.find_device(
                             target, self._source.ble_config.scan_timeout_ms / 1000.0
@@ -455,8 +464,8 @@ class P2EmgRuntime:
                 )
             try:
                 if isinstance(self._source, BleakEmgSource):
-                    # stop_stream closes the sample gate even on failure. Its missing
-                    # ACK must not prevent already received tail samples reaching P4.
+                    # stop_stream closes the sample gate even on write failure;
+                    # already received tail samples still belong to this session.
                     while self._source.notification_accounting()["pending"]:
                         batch = self._source.drain_buffered_batch()
                         if batch is not None:
@@ -471,6 +480,12 @@ class P2EmgRuntime:
                 )
             self._session_active = False
             payload = self.build_telemetry_payload()
+            if isinstance(self._source, BleakEmgSource):
+                payload["quality_metrics"]["stop_command"] = {
+                    "ack_required": False,
+                    "response_status": self._source.link_diagnostics.stop_response_status,
+                    "connected_after_local_stop": self._source.is_connected,
+                }
             if stop_errors:
                 # The final snapshot is persisted in quality.json by the normal P4 path.
                 # SESSION_STOPPED marks producer completion, not a successful device ACK.
@@ -550,6 +565,11 @@ class P2EmgRuntime:
             return True
         return False
 
+    def maintain_idle_connection(self) -> None:
+        """Keep the selected BLE link alive while no collection session is active."""
+        if not self._session_active and isinstance(self._source, BleakEmgSource):
+            self._source.maintain_connection()
+
     def run_forever(self) -> None:
         """Execute the main P2 EMG worker event loop until SHUTDOWN command."""
         logger = configure_process_logging(process_role=self._role.value)
@@ -581,6 +601,7 @@ class P2EmgRuntime:
                     ):
                         logger.info("P2 EMG worker shutting down cleanly from idle state")
                         break
+                    self.maintain_idle_connection()
 
 
 def run_p2_emg_worker(

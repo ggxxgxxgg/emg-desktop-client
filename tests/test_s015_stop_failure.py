@@ -58,7 +58,7 @@ def _runtime(config, failure):
     return runtime, source, transport, statuses, data, write
 
 
-@pytest.mark.parametrize("failure", ["timeout", "rejected", "write", None])
+@pytest.mark.parametrize("failure", ["missing_ack", "rejected", "write", None])
 def test_p2_stop_preserves_queued_tail_even_when_device_confirmation_fails(tmp_path, failure):
     config = AppConfig(data_root_dir=str(tmp_path))
     runtime, source, transport, statuses, data, write = _runtime(config, failure)
@@ -66,7 +66,7 @@ def test_p2_stop_preserves_queued_tail_even_when_device_confirmation_fails(tmp_p
         runtime.handle_command(ControlCommand(Command.STOP_SESSION, Role.P2_EMG, "stop"))
         events = list(statuses.queue)
         assert events[-1].event_type == Event.SESSION_STOPPED
-        assert [e.event_type for e in events[:-1]] == ([Event.ERROR] if failure else [])
+        assert [e.event_type for e in events[:-1]] == ([Event.ERROR] if failure == "write" else [])
         assert source.notification_accounting()["pending"] == 0
         assert source.notification_accounting()["discarded"] == 0
         batches = list(data.queue)
@@ -75,15 +75,17 @@ def test_p2_stop_preserves_queued_tail_even_when_device_confirmation_fails(tmp_p
         assert all(b.raw_uv.shape == b.filtered_uv.shape for b in batches)
         stopped = events[-1].payload
         assert stopped["sample_accounting"]["enqueued"] == 200
-        assert stopped["is_connected"] is (failure is None)
+        assert stopped["is_connected"]
         assert not stopped["is_streaming"] and not runtime.session_active
         errors = stopped["quality_metrics"].get("stop_errors", [])
-        assert len(errors) == (1 if failure else 0)
-        if failure:
+        assert len(errors) == (1 if failure == "write" else 0)
+        if failure == "write":
             assert errors[0]["operation"] == "stop_stream"
-            assert errors[0]["error_type"] == {
-                "timeout": "TimeoutError", "rejected": "RuntimeError", "write": "OSError",
-            }[failure]
+            assert errors[0]["error_type"] == "OSError"
+        assert stopped["quality_metrics"]["stop_command"]["response_status"] == {
+            None: "acknowledged", "missing_ack": "unconfirmed",
+            "rejected": "rejected", "write": "write_failed",
+        }[failure]
         transport.write_fad1 = write
         transport.auto_ack_fad2 = True
         runtime.handle_command(ControlCommand(Command.START_SESSION, Role.P2_EMG, "restart"))
@@ -95,7 +97,7 @@ def test_p2_stop_preserves_queued_tail_even_when_device_confirmation_fails(tmp_p
         source.disconnect()
 
 
-@pytest.mark.parametrize("failure", ["timeout", "drain"])
+@pytest.mark.parametrize("failure", ["write", "drain"])
 def test_acceptance_records_terminal_snapshot_and_accounts_tail_before_raising(tmp_path, failure):
     evidence = EvidenceRun(tmp_path, "mock", {})
 
@@ -104,8 +106,15 @@ def test_acceptance_records_terminal_snapshot_and_accounts_tail_before_raising(t
             return
         for _ in range(18):
             runner.transport.push_fad3_packet(runner.mock_packets.build_next_fad3_packet())
-        if failure == "timeout":
-            runner.transport.auto_ack_fad2 = False
+        if failure == "write":
+            write = runner.transport.write_fad1
+
+            def fail_stop(payload, **kwargs):
+                if json.loads(payload)["cmd"] == 5:
+                    raise OSError("Injected stop write failure")
+                write(payload, **kwargs)
+
+            runner.transport.write_fad1 = fail_stop
         else:
             drain = runner.source.drain_buffered_batch
 
@@ -121,7 +130,7 @@ def test_acceptance_records_terminal_snapshot_and_accounts_tail_before_raising(t
     with pytest.raises(AcceptanceFailure) as caught:
         runner.run()
     assert caught.value.outcome == (
-        "stream_stop_failed" if failure == "timeout" else "stream_drain_failed"
+        "stream_stop_failed" if failure == "write" else "stream_drain_failed"
     )
     final = evidence.report["link_final"]
     assert final["notifications"]["pending"] == 0
@@ -131,7 +140,7 @@ def test_acceptance_records_terminal_snapshot_and_accounts_tail_before_raising(t
               (evidence.path / "timeline.jsonl").read_text().splitlines()]
     assert any("session_stopped" in json.dumps(event) and "stop_errors" in json.dumps(event)
                for event in events)
-    expected_error = "Injected tail read failure" if failure == "drain" else "cmd=5"
+    expected_error = "Injected tail read failure" if failure == "drain" else "stop write failure"
     assert expected_error in str(caught.value)
 
 
@@ -166,12 +175,13 @@ def workbench(tmp_path, monkeypatch):
     QCoreApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
 
 
-def test_failed_ble_stop_reaches_real_zip_and_returns_gui_to_idle(workbench):
+@pytest.mark.parametrize("failure", ["missing_ack", "write"])
+def test_failed_ble_stop_reaches_real_zip_and_returns_gui_to_idle(workbench, failure):
     from emg_client.processes.p4_storage import P4StorageRuntime
 
     controller, supervisor = workbench
     config = controller.config
-    runtime, source, transport, statuses, data, write = _runtime(config, "timeout")
+    runtime, source, transport, statuses, data, write = _runtime(config, failure)
     storage_status = queue.Queue()
     storage = P4StorageRuntime(config, queue.Queue(), storage_status, emg_data_queue=data)
     storage.handle_command(ControlCommand(Command.START_SESSION, Role.P4_STORAGE, "save-start",
@@ -195,13 +205,20 @@ def test_failed_ble_stop_reaches_real_zip_and_returns_gui_to_idle(workbench):
             for name in ("emg.csv", "emg_raw.csv", "emg_timing.csv"):
                 assert len(bundle.read(name).splitlines()) == 201
             metrics = json.loads(bundle.read("quality.json"))["emg_quality_metrics"]
-            assert metrics["stop_errors"][0]["error_type"] == "TimeoutError"
+            if failure == "write":
+                assert metrics["stop_errors"][0]["error_type"] == "OSError"
+            else:
+                assert "stop_errors" not in metrics
+                assert metrics["stop_command"]["response_status"] == "unconfirmed"
+                assert metrics["stop_command"]["ack_required"] is False
         controller.handle_status(saved)
         assert controller._state == "idle"
         assert not controller._pending
         assert controller.window.task_panel.start_button.isEnabled()
         controller.window.session_panel.refresh.assert_called_once()
-        assert controller.window.show_notice.call_args.kwargs["error"] is True
+        assert controller.window.show_notice.call_args.kwargs.get("error", False) is (
+            failure == "write"
+        )
         assert "已保存" in controller.window.show_notice.call_args.args[0]
     finally:
         transport.write_fad1 = write
