@@ -307,6 +307,7 @@ class LinkAcceptance:
                 {"session_id": "ble-link-diagnostics"},
             )
         )
+        failure: AcceptanceFailure | None = None
         while not self.status_queue.empty():
             status = self.status_queue.get_nowait()
             self.evidence.event("p2_status", payload=asdict(status))
@@ -316,9 +317,15 @@ class LinkAcceptance:
                         log.write(status.payload["traceback"] + "\n")
                 outcome = {
                     "start_stream": "stream_start_failed", "stop_stream": "stream_stop_failed",
+                    "drain_buffered_stream": "stream_drain_failed",
                 }.get(status.payload.get("operation"), "connection_failed")
-                raise AcceptanceFailure(outcome, status.payload["error"])
+                if failure is None:
+                    failure = AcceptanceFailure(outcome, status.payload["error"])
+        # A producer may emit ERROR then SESSION_STOPPED with preserved tail data.
+        # Record both and consume its output before reporting the original failure.
         self.drain()
+        if failure is not None:
+            raise failure
 
     def drain(self, samples: WindowSamples | None = None) -> None:
         assert self.runtime is not None

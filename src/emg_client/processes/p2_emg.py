@@ -441,28 +441,44 @@ class P2EmgRuntime:
 
         if cmd.command_type == ControlCommandType.STOP_SESSION:
             # Stop collection while keeping the device connection alive (cmd=5 persistent link)
+            stop_errors: list[dict[str, str]] = []
             try:
                 if self._source.is_streaming:
                     self._source.stop_stream()
+            except Exception as exc:
+                error = {"error": f"Error stopping EMG stream ({type(exc).__name__}): {exc}",
+                         "operation": "stop_stream", "error_type": type(exc).__name__}
+                stop_errors.append(error)
+                self.emit_status(
+                    StatusEventType.ERROR, correlation_id=cmd.command_id,
+                    payload={**error, "traceback": traceback.format_exc()},
+                )
+            try:
                 if isinstance(self._source, BleakEmgSource):
-                    # cmd=5 can leave final FAD3 packets buffered. Preserve them before P4 closes.
+                    # stop_stream closes the sample gate even on failure. Its missing
+                    # ACK must not prevent already received tail samples reaching P4.
                     while self._source.notification_accounting()["pending"]:
                         batch = self._source.drain_buffered_batch()
                         if batch is not None:
                             self._enqueue_processed_batch(self._pipeline.process_batch(batch))
             except Exception as exc:
+                error = {"error": f"Error draining EMG tail ({type(exc).__name__}): {exc}",
+                         "operation": "drain_buffered_stream", "error_type": type(exc).__name__}
+                stop_errors.append(error)
                 self.emit_status(
-                    StatusEventType.ERROR,
-                    correlation_id=cmd.command_id,
-                    payload={"error": f"Error stopping EMG stream ({type(exc).__name__}): {exc}",
-                             "operation": "stop_stream", "error_type": type(exc).__name__,
-                             "traceback": traceback.format_exc()},
+                    StatusEventType.ERROR, correlation_id=cmd.command_id,
+                    payload={**error, "traceback": traceback.format_exc()},
                 )
             self._session_active = False
+            payload = self.build_telemetry_payload()
+            if stop_errors:
+                # The final snapshot is persisted in quality.json by the normal P4 path.
+                # SESSION_STOPPED marks producer completion, not a successful device ACK.
+                payload["quality_metrics"]["stop_errors"] = stop_errors
             self.emit_status(
                 StatusEventType.SESSION_STOPPED,
                 correlation_id=cmd.command_id,
-                payload=self.build_telemetry_payload(),
+                payload=payload,
             )
             return True
 

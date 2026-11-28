@@ -320,7 +320,12 @@ class WorkbenchController(QObject):
     def handle_status(self, status: StatusEvent) -> None:
         self.status_received.emit(status)
         role, event, payload = status.source_role, status.event_type, status.payload
-        request = self._pending.pop(status.correlation_id, None)
+        request = self._pending.get(status.correlation_id)
+        # Producers report a stop error before their final drained snapshot. Keep
+        # the request until SESSION_STOPPED so P4 can save the received data.
+        if not (event == Event.ERROR and request == Command.STOP_SESSION
+                and role in (Role.P2_EMG, Role.P3_VISION)):
+            self._pending.pop(status.correlation_id, None)
         if role == Role.P2_EMG and "filter_epochs" in payload:
             self._filter_epochs = payload["filter_epochs"]
         if role == Role.P2_EMG and "is_connected" in payload:
@@ -373,12 +378,16 @@ class WorkbenchController(QObject):
                 self._refresh_controls()
         elif event == Event.SESSION_STOPPED:
             if role == Role.P4_STORAGE and request == Command.STOP_SESSION:
-                if (
-                    not self._session_error and not self._failed_roles
-                    and (summary := payload.get("bundle_summary"))
-                ):
-                    self.window.show_notice(f"已保存实验  {Path(summary['zip_path']).name}")
+                if summary := payload.get("bundle_summary"):
                     self.window.session_panel.refresh()
+                    filename = Path(summary['zip_path']).name
+                    if self._session_error or self._failed_roles:
+                        self.window.show_notice(
+                            f"已保存已接收数据  {filename}；采集停止异常，请检查质量记录与日志。",
+                            error=True,
+                        )
+                    else:
+                        self.window.show_notice(f"已保存实验  {filename}")
                 self._return_to_idle()
             elif request == Command.STOP_SESSION and self._state == "stopping":
                 self._stops[role] = payload
