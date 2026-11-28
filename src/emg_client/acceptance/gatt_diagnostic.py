@@ -28,7 +28,9 @@ def preflight(args):
             raise ValueError("Selected physical controller does not exist")
         if args.expected_usb_id and matches[0].get("usb_id") != args.expected_usb_id:
             raise ValueError("Controller USB identity differs from --expected-usb-id")
-        if args.config is None or not Path(config.vision.model_asset_path).is_file():
+        if not args.direct_only and (
+            args.config is None or not Path(config.vision.model_asset_path).is_file()
+        ):
             raise ValueError("Real product probe requires a config with an existing model asset")
         snapshot["selected_controller"] = matches[0]
         snapshot["visible_connection_entries"] = sorted(
@@ -37,7 +39,8 @@ def preflight(args):
             "adapter": args.adapter, "config": str(args.config) if args.config else None,
             "host": snapshot, "scan_seconds": 20, "connect_seconds": 15,
             "hold_seconds": 12, "read_seconds": 3, "hci_limit_seconds": 120,
-            "max_application_connect_calls": 2, "order": ["L", "P"],
+            "max_application_connect_calls": 1 if args.direct_only else 2,
+            "order": ["L"] if args.direct_only else ["L", "P"],
             "backend_retries": "Bleak may retry internally; multiple HCI Creates are incomparable"}
 
 
@@ -124,6 +127,8 @@ def main(argv=None):
     parser.add_argument("--expected-usb-id",
                         help="Optional controller identity check, e.g. 10d7:b012")
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--direct-only", action="store_true",
+                        help="One headless GATT hold/read probe; no product GUI or camera")
     parser.add_argument("--check", action="store_true", help="Read configuration/identity only")
     parser.add_argument("--output-root", type=Path,
                         default=Path(__file__).resolve().parents[3] / "logs" / "gatt-diagnostic")
@@ -141,9 +146,11 @@ def main(argv=None):
         return 0
     if args.mode == "mock":
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    print("最多 L→P 两次入口调用；失败或证据不足停止，不做应用重连或断电。", flush=True)
+    routes = ("L",) if args.direct_only else ("L", "P")
+    print("本轮只执行一次L链路诊断，不启动GUI或相机。" if args.direct_only else
+          "最多 L→P 两次入口调用；失败或证据不足停止，不做应用重连或断电。", flush=True)
     results = []
-    for route in ("L", "P"):
+    for route in routes:
         if route == "P" and args.mode == "real":
             try:
                 response = input(
@@ -174,5 +181,6 @@ def main(argv=None):
                            reason="failure_insufficient_evidence_or_counterexample")
             print("本批停止，请回传报告目录；不重复旧入口。", flush=True)
             return 130 if evidence.report["outcome"] == "cancelled" else 2
-    print("本次 L/P 短期诊断完成；真实产品三包与平台验收仍需后续证据。", flush=True)
+    label = "L" if args.direct_only else "L/P"
+    print(f"本次 {label} 短期诊断完成；真实产品三包与平台验收仍需后续证据。", flush=True)
     return 0
