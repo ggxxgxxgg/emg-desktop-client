@@ -7,6 +7,8 @@ import queue
 import pytest
 
 from emg_client.acceptance import cli, product
+from emg_client.acceptance.evidence import AcceptanceFailure, EvidenceRun
+from emg_client.acceptance.host_scan import host_bluetooth_snapshot
 from emg_client.config.models import AppConfig, ConfigValidationError, EmgConfig
 from emg_client.emg.ble_source import BleakGattTransport
 from emg_client.platform_adapters.base import HostPlatform
@@ -83,3 +85,83 @@ def test_product_cli_forwards_controller_without_invoking_link_suite(tmp_path, m
                      "FA:05:9D:5C:23:C4", "--scan-adapter", "hci1", "--output-root",
                      str(tmp_path)]) == 0
     assert captured[0]["scan_adapter"] == "hci1"
+
+
+@pytest.mark.parametrize("controller", ["hci0", "hci1"])
+@pytest.mark.parametrize("failure", [None, "product", "cancel", "monitor"])
+def test_product_hci_trace_covers_startup_failure_and_stops_after_workers(
+    tmp_path, monkeypatch, controller, failure,
+):
+    events = []
+    evidence = EvidenceRun(tmp_path, "real", {})
+
+    class Monitor:
+        def __init__(self, directory, adapter, seconds):
+            assert adapter == controller
+            assert 15 < seconds <= 1800
+            self.ready = False
+            self.path = directory / "hci-monitor.txt"
+            self.result = {"ready": False}
+
+        def start(self):
+            events.append("monitor_start")
+            if failure == "monitor":
+                raise AcceptanceFailure("monitor_unavailable", "offline monitor failure")
+            self.ready = True
+            self.result["ready"] = True
+
+        def stop(self):
+            events.append("monitor_stop")
+            self.result.update(stopped=True, exit_code=0)
+
+    def run(evidence, **kwargs):
+        assert kwargs["scan_adapter"] == controller
+        assert kwargs["keep_open"] is False
+        assert events == ["monitor_start"]
+        try:
+            events.append("product")
+            if failure == "product":
+                raise AcceptanceFailure("product_error", "failed to discover services")
+            if failure == "cancel":
+                raise KeyboardInterrupt()
+        finally:
+            events.append("workers_closed")
+
+    monkeypatch.setattr(cli, "detect_host_platform", lambda: HostPlatform.LINUX)
+    monkeypatch.setattr(cli, "host_bluetooth_snapshot", lambda: {})
+    monkeypatch.setattr(cli, "EvidenceRun", lambda *a: evidence)
+    monkeypatch.setattr(cli, "HciMonitor", Monitor)
+    monkeypatch.setattr(cli, "LinkAcceptance", lambda *a, **k: pytest.fail("No link rerun"))
+    monkeypatch.setattr(product, "run_product", run)
+    code = cli.main(["--mode", "real", "--suite", "product", "--device-id",
+                     "FA:05:9D:5C:23:C4", "--scan-adapter", controller, "--hci-monitor",
+                     "--close-after-product", "--output-root", str(tmp_path)])
+    assert code == (0 if failure is None else 130 if failure == "cancel" else 2)
+    assert events == (["monitor_start", "monitor_stop"] if failure == "monitor" else
+                      ["monitor_start", "product", "workers_closed", "monitor_stop"])
+    assert evidence.report["hci_scope"] == "product_collection"
+    if failure != "monitor":
+        assert evidence.report["hci_analysis"]["classification"] == "product_trace_recorded"
+    if failure == "product":
+        assert evidence.report["outcome"] == "product_error"
+
+
+@pytest.mark.parametrize("mode, close", [("mock", True), ("real", False)])
+def test_product_hci_does_not_run_in_mock_or_unbounded_gui(tmp_path, mode, close):
+    args = ["--mode", mode, "--suite", "product", "--device-id", "AA:BB:CC:DD:EE:01",
+            "--hci-monitor", "--output-root", str(tmp_path)]
+    if close:
+        args.append("--close-after-product")
+    with pytest.raises(SystemExit) as error:
+        cli.main(args)
+    assert error.value.code == 2
+    assert not list(tmp_path.iterdir())
+
+
+def test_host_inventory_lists_physical_controllers_without_brand_filter(tmp_path):
+    root = tmp_path / "class/bluetooth"
+    for name in ("hci0", "hci1", "hci0:2048"):
+        (root / name).mkdir(parents=True)
+    assert [row["name"] for row in host_bluetooth_snapshot(sysfs_root=tmp_path)["controllers"]] == [
+        "hci0", "hci1",
+    ]

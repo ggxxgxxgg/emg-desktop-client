@@ -30,6 +30,8 @@ def host_bluetooth_snapshot(*, sysfs_root: Path = Path("/sys")) -> dict[str, Any
     """Read existing sysfs metadata; do not open Bluetooth sockets or D-Bus connections."""
     controllers = []
     for path in sorted((sysfs_root / "class/bluetooth").glob("hci*")):
+        if not re.fullmatch(r"hci\d+", path.name):
+            continue  # hciN:handle is a connection, not another controller.
         row: dict[str, Any] = {"name": path.name, "sysfs_path": str(path.resolve())}
         usb = (path / "device").resolve()
         for ancestor in [usb, *list(usb.parents)[:5]]:

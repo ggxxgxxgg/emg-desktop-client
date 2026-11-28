@@ -12,6 +12,12 @@ or use `null` for backend selection. A non-null value requires Linux; it does
 not change the system default controller or other devices' connections.
 The acceptance CLI's `--scan-adapter hci1` also applies to `--suite product`
 and is saved in `product-settings.json` for the normal four-process workbench.
+Actions and UGREEN controllers use this same path; controller selection does
+not imply that a particular host/adapter/peripheral combination has passed
+hardware acceptance. For operator-run Linux product diagnostics, combine
+`--hci-monitor --close-after-product` to capture startup through worker cleanup
+without an unbounded upload/UI wait. This requires the existing `sudo -v`
+authorization for `btmon` and never changes PHY, drivers, or controller defaults.
 
 The `data_root_dir` value may contain spaces or non-ASCII characters. Model
 assets are loaded through `model_asset_buffer`, so a configured model path does

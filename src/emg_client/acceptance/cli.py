@@ -51,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--hci-monitor",
         action="store_true",
-        help="Real Linux: capture before scanning; link adds recovery unless --skip-disconnect",
+        help="Real Linux: capture scan/connect/link or an automatically closed product run",
     )
     parser.add_argument("--duration-seconds", type=positive_seconds, default=300)
     parser.add_argument("--restart-seconds", type=positive_seconds, default=10)
@@ -111,9 +111,11 @@ def main(argv: list[str] | None = None) -> int:
     ):
         parser.error("--scan-adapter requires Linux and an hciN name")
     if args.hci_monitor:
-        if (args.mode != "real" or args.suite not in ("scan", "connect", "link")
+        if (args.mode != "real" or args.suite not in ("scan", "connect", "link", "product")
                 or not linux_host):
-            parser.error("--hci-monitor requires real Linux scan/connect/link")
+            parser.error("--hci-monitor requires real Linux scan/connect/link/product")
+        if args.suite == "product" and not args.close_after_product:
+            parser.error("product --hci-monitor requires --close-after-product to bound capture")
         args.scan_adapter = args.scan_adapter or "hci0"
     options = LinkOptions(
         **{name: getattr(args, name) for name in LinkOptions.__dataclass_fields__}
@@ -141,18 +143,22 @@ def main(argv: list[str] | None = None) -> int:
             evidence.report["host_bluetooth"] = host_bluetooth_snapshot()
             evidence.save()
         if args.hci_monitor:
-            initial_scope = args.suite in ("scan", "connect")
+            initial_scope = args.suite in ("scan", "connect", "product")
             capture_seconds = args.scan_seconds if initial_scope else args.recovery_seconds
             if args.suite == "link":
                 capture_seconds += args.restart_seconds + 30  # baseline, recovered stream, stop
             if args.suite == "connect":
                 # Include native connect + MTU query; HciMonitor adds a cleanup margin.
                 capture_seconds += BleDeviceConfig().connect_timeout_ms / 1000.0 + 5
+            elif args.suite == "product":
+                # Worker startup/connect, three starts/stops and two 120s discrete
+                # waits plus cleanup. Upload/indefinite operator waits are excluded.
+                capture_seconds = (args.product_seconds or 15) + 600
             if initial_scope or not args.skip_disconnect:
                 monitor = HciMonitor(evidence.path, args.scan_adapter, capture_seconds)
                 evidence.report["hci_scope"] = {
                     "scan": "scan", "connect": "initial_connection",
-                    "link": "controlled_disconnect",
+                    "link": "controlled_disconnect", "product": "product_collection",
                 }[args.suite]
             if initial_scope:
                 print("准备只读 HCI 抓包（需本终端先 sudo -v）；就绪后才启动扫描。", flush=True)
@@ -242,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
                     ) if args.suite == "scan" else {
                         "classification": (
                             "connection_trace_recorded" if args.suite == "connect"
+                            else "product_trace_recorded" if args.suite == "product"
                             else "recovery_trace_recorded" if any(
                                 p["name"] == "controlled_disconnect"
                                 for p in evidence.report["phases"]
