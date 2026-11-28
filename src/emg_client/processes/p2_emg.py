@@ -110,6 +110,7 @@ class P2EmgRuntime:
         self._ble_transport = ble_transport
         self._bluez_adapter = config.emg.bluez_adapter
         self._ble_devices: dict[str, BleDiscoveredDevice] = {}
+        self._acceptance_single_connection = False
 
         self._source: EmgDeviceSource = (
             source
@@ -184,6 +185,8 @@ class P2EmgRuntime:
         if isinstance(self._source, BleakEmgSource):
             payload["ble_link_diagnostics"] = self._source.link_diagnostics.to_dict()
             payload["notification_accounting"] = self._source.notification_accounting()
+            if self._acceptance_single_connection:
+                payload["acceptance_transport_errors"] = self._source.transport.async_errors
         payload.update(extra)
         return payload
 
@@ -343,9 +346,12 @@ class P2EmgRuntime:
 
     def _connect_source(
         self, *, gatt_probe=None, scan_seconds=None, on_scan_event=None, on_device_selected=None,
+        continue_after_probe=False,
     ) -> None:
         if self._source.is_connected:
             return
+        if self._acceptance_single_connection and gatt_probe is None:
+            raise ConnectionError("Acceptance link was lost; another connection is not allowed")
         try:
             if isinstance(self._source, BleakEmgSource):
                 target = self._source.device_id
@@ -381,7 +387,8 @@ class P2EmgRuntime:
             if gatt_probe is None:
                 self._source.connect()
             else:
-                self._source.connect(gatt_probe=gatt_probe)
+                self._source.connect(gatt_probe=gatt_probe,
+                                     continue_after_probe=continue_after_probe)
         except Exception:
             # Phase 1 can fail after the underlying GATT link is established.
             if gatt_probe is None:

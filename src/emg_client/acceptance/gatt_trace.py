@@ -44,11 +44,16 @@ def anchor(row):
     }
 
 
-def extract_trace(path: Path, *, device_id: str, adapter: str, probe: dict) -> dict:
+def extract_trace(
+    path: Path, *, device_id: str, adapter: str, probe: dict, att_until_utc: str | None = None,
+) -> dict:
+    cutoff = datetime.fromisoformat(att_until_utc).timestamp() * 1e6 if att_until_utc else None
     result = {"classification": "incomparable", "issues": [], "creates": [],
               "connections": [], "phy": [], "updates": [], "disconnects": [],
               "att": [], "parameter_commands": [], "other_connection_events": 0,
               "scope": "Host HCI reports; not air-interface parameters or hardware causation"}
+    if cutoff is not None:
+        result.update(att_until_utc=att_until_utc, later_att_messages_omitted=0)
     try:
         records, result["input"] = read_records(path)
         selected = [row for row in records if row["index"] == int(adapter[3:])]
@@ -138,6 +143,9 @@ def extract_trace(path: Path, *, device_id: str, adapter: str, probe: dict) -> d
                 if len(packet) != u16(packet, 0) + 4:
                     raise ValueError("Invalid L2CAP length")
                 if u16(packet, 2) == 4 and len(packet) > 4:
+                    if cutoff is not None and first["unix_us"] > cutoff:
+                        result["later_att_messages_omitted"] += 1
+                        continue
                     att = packet[4:]
                     result["att"].append(anchor(first) | {
                         "direction": "tx" if kind == 4 else "rx", "handle": active_handle,

@@ -29,6 +29,7 @@ def run_product(
     continuous_seconds: float = 15,
     keep_open: bool = False,
     gatt_probe: dict | None = None,
+    probe_before_product: bool = False,
 ) -> None:
     # Imported only for the product suite: link diagnostics also work without a display server.
     from PySide6.QtCore import QCoreApplication, QEvent
@@ -38,10 +39,22 @@ def run_product(
     from emg_client.gui.controller import WorkbenchController
     from emg_client.processes.supervisor import ProcessSupervisor
 
+    if probe_before_product:
+        if gatt_probe is not None or keep_open:
+            raise ValueError("Probe-to-product requires its own bounded product run")
+        device_id = device_id or ("AA:BB:CC:DD:EE:01" if mode == "mock" else None)
+        gatt_probe = {"directory": str(evidence.path), "mode": mode,
+                      "device_id": device_id, "adapter": scan_adapter or "hci0",
+                      "continue_to_product": True}
+        evidence.report["same_connection_acceptance"] = {
+            "requested": True, "status": "pending", "application_reconnect": False,
+            "hci_validation": "pending_until_final_capture",
+        }
     config = AppConfig.load_json(config_path) if config_path else AppConfig()
     config.data_root_dir = str(evidence.path / "sessions")
     config.emg.source_kind = "mock" if mode == "mock" else "ble"
-    config.emg.target_device_id = None if mode == "mock" else device_id
+    config.emg.target_device_id = (
+        None if mode == "mock" and not probe_before_product else device_id)
     config.emg.sample_rate_hz = sample_rate
     config.emg.tick_unit = tick_unit
     if scan_adapter is not None:
@@ -78,9 +91,11 @@ def run_product(
     app = QApplication.instance() or QApplication([])
     window = EmgMainWindow(config)
     class ProbeSupervisor(ProcessSupervisor):
-        def shutdown_all(self, timeout_sec=35.0):
+        def shutdown_all(self, timeout_sec=None):
             # A cancelled native scan/connect can take longer than the normal 5s shutdown.
-            # Let P2 finish its bounded operation and write evidence before forcing exit.
+            # Continuing phase1 also includes bounded subscribe/battery/cmd7 operations.
+            if timeout_sec is None:
+                timeout_sec = 60.0 if probe_before_product else 35.0
             return super().shutdown_all(timeout_sec=timeout_sec)
 
     supervisor_class = ProbeSupervisor if gatt_probe is not None else ProcessSupervisor
@@ -88,6 +103,7 @@ def run_product(
     controller = WorkbenchController(window, supervisor, settings)
     latest: dict[tuple, dict] = {}
     errors: list[str] = []
+    phase1_ready = False
 
     def observe(status):
         latest[(status.source_role, status.event_type)] = status.payload
@@ -95,6 +111,9 @@ def run_product(
             stream.write(json.dumps(asdict(status), ensure_ascii=False) + "\n")
         if status.event_type == StatusEventType.ERROR:
             errors.append(str(status.payload.get("error")))
+        if (probe_before_product and phase1_ready and status.source_role == ProcessRole.P2_EMG
+                and status.payload.get("is_connected") is False):
+            errors.append("The retained diagnostic connection was lost; stopping this run")
 
     controller.status_received.connect(observe)
     window.show()
@@ -137,20 +156,26 @@ def run_product(
                 })
                 wait(lambda: "gatt_probe" in latest.get((
                     ProcessRole.P2_EMG, StatusEventType.DEVICE_CONFIGURED,
-                ), {}), timeout=65)
+                ), {}), timeout=90 if probe_before_product else 65)
                 result = latest[(ProcessRole.P2_EMG, StatusEventType.DEVICE_CONFIGURED)][
                     "gatt_probe"
                 ]
                 evidence.report["gatt_probe"] = result
                 evidence.save()
-                if result["outcome"] != "gatt_hold_completed":
+                expected = "product_phase1_ready" if probe_before_product else "gatt_hold_completed"
+                if result["outcome"] != expected:
                     raise AcceptanceFailure(result["outcome"], result.get("error", "GATT failed"))
-                return
+                if not probe_before_product:
+                    return
+                phase1_ready = True
+                evidence.event("product_resuming_on_existing_connection")
+                window.setEnabled(True)
             print(
                 "产品采集：保持右手在摄像头内。离散第 1 个动作移动后停稳，第 2 个保持静止。",
                 flush=True,
             )
-            window.ble_panel.connect_button.click()
+            if not probe_before_product:
+                window.ble_panel.connect_button.click()
             wait(lambda: window.ble_panel.connect_button.text() == "断开", timeout=60)
 
         for label in ("continuous", "fast_transition", "fixed_window"):
@@ -245,10 +270,18 @@ def run_product(
                 # P2 polls this during scan/hold and at the connect/read boundaries.
                 (evidence.path / "cancel-probe").touch()
             window.close()
-            wait(lambda: not window.isVisible(), timeout=45, closing=True)
+            wait(lambda: not window.isVisible(), timeout=70 if probe_before_product else 45,
+                 closing=True)
             evidence.report["cleanup"]["workers"] = {
                 role.value: worker.process.exitcode for role, worker in supervisor.workers.items()
             }
+            if probe_before_product:
+                evidence.report["same_connection_acceptance"]["worker_cleanup"] = dict(
+                    evidence.report["cleanup"]["workers"])
+                for status in supervisor.received_events:
+                    if (status.source_role == ProcessRole.P2_EMG
+                            and status.event_type == StatusEventType.SHUTTING_DOWN):
+                        evidence.report["same_connection_acceptance"]["p2_final"] = status.payload
             if any(code != 0 for code in evidence.report["cleanup"]["workers"].values()):
                 raise AcceptanceFailure("cleanup_failed", "A worker exited with a nonzero status")
         finally:

@@ -99,3 +99,19 @@ def test_longer_supervision_window_does_not_get_three_window_credit(tmp_path):
     result = extract_trace(trace(tmp_path, supervision=600), device_id=TARGET,
                            adapter="hci0", probe=probe())
     assert result["hold_supervision_windows"] == 2
+
+
+def test_product_trace_limits_att_payloads_after_probe_but_still_checks_disconnect(tmp_path):
+    path = trace(tmp_path)
+    raw = path.read_bytes()
+    packet = bytes.fromhex("00260a00060004001b2300010203")
+    # Correct the ACL length to match the six-byte ATT payload plus L2CAP header.
+    record = struct.pack(">IIIIQ", len(packet), len(packet), 5, 0,
+                         EPOCH_DELTA + BASE + 14_500_000) + packet
+    path.write_bytes(raw[:-30] + record + raw[-30:])
+    result = extract_trace(path, device_id=TARGET, adapter="hci0", probe=probe(),
+                           att_until_utc=utc(14.3))
+    assert result["classification"] == "target_trace_recorded"
+    assert result["later_att_messages_omitted"] == 1
+    assert len(result["att"]) == 2 and result["fresh_read_confirmed"]
+    assert result["disconnects"][0]["reason"] == 0x16

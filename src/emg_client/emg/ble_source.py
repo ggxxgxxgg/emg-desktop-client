@@ -1294,6 +1294,7 @@ class BleakEmgSource(EmgDeviceSource):
     def _perform_phase1_connect(
         self, *, timeout_s: float | None = None,
         gatt_probe: Callable[[str, int | None], None] | None = None,
+        continue_after_probe: bool = False,
     ) -> None:
         """Execute Phase 1 GATT connection, FAD2 subscription, and optional battery/cmd=7."""
         self._link_diagnostics.phase = BleConnectionPhase.CONNECTING
@@ -1316,9 +1317,10 @@ class BleakEmgSource(EmgDeviceSource):
         )
 
         if gatt_probe is not None:
-            # Acceptance only: no FAD notifications, commands, idle heartbeat or recovery.
+            # Acceptance may stop here or resume phase1 on this exact native link.
             gatt_probe(active_service, mtu)
-            return
+            if not continue_after_probe:
+                return
 
         self._transport.subscribe_fad2(self._on_fad2_notification)
         self._link_diagnostics.fad2_subscribed = True
@@ -1421,11 +1423,15 @@ class BleakEmgSource(EmgDeviceSource):
         self._link_diagnostics.phase = BleConnectionPhase.STREAMING
         self._record_event("phase2_started")
 
-    def connect(self, *, gatt_probe: Callable[[str, int | None], None] | None = None) -> None:
+    def connect(
+        self, *, gatt_probe: Callable[[str, int | None], None] | None = None,
+        continue_after_probe: bool = False,
+    ) -> None:
         """Establish Phase 1 persistent BLE GATT connection."""
         self._manual_disconnect = False
-        self._perform_phase1_connect(gatt_probe=gatt_probe)
-        self._keep_connection = gatt_probe is None
+        self._perform_phase1_connect(gatt_probe=gatt_probe,
+                                     continue_after_probe=continue_after_probe)
+        self._keep_connection = gatt_probe is None or continue_after_probe
 
     def start_stream(self) -> None:
         """Execute Phase 2 handshake (cmd=8 -> cmd=3 -> FAD3) on an active Phase 1 link."""

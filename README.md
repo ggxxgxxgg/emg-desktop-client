@@ -31,7 +31,7 @@ QT_QPA_PLATFORM=offscreen PYTHONPATH=src python -m emg_client --self-check --pla
 
 ## 手动蓝牙验收工具（S018）
 
-**S015 当前诊断入口**为 `scripts/gatt_diagnostic.py`，默认 Mock；用户真实运行方式见
+已完成的 **S015 L/P诊断入口**为 `scripts/gatt_diagnostic.py`，默认 Mock；用户真实运行方式见
 [本机操作说明](../../docs/AI%20dev%20docs/1.0.0/手动测试/S015真实蓝牙测试操作说明.md)。
 L 直接调用传输，P 走正常 GUI/spawn/P2 到 Source 的 GATT 停点；均在 FAD2/cmd7 前
 保持 12 秒，再做一次 3 秒有界、非缓存的只读探测，随后清理。两组均扫描 20 秒、
@@ -46,6 +46,18 @@ BlueZ 对象补查被 FADE/FADD 服务过滤隐藏的 Battery 特征；不改变
 后端特征句柄不直接等于 ATT 值句柄，HCI 按连接、读取时间窗及请求/响应字节交叉验证。
 这项诊断没有改变正式产品握手；短期保持通过也不等于根因已修复或产品三包验收完成。
 下面的既有 scan/connect/link/product 入口留作分阶段使用，当前不重复旧测试。
+
+第二十一轮普通产品再次在服务发现前失联。当前下一轮使用验收专用
+`scripts/ble_acceptance.py --suite product --probe-before-product --close-after-product`：
+正常四进程启动到P诊断边界，应用保持/非缓存读取成功后，在同一原生连接继续
+FAD2/cmd7以及正常连续/两种离散三包；不再先关闭诊断连接再另建产品连接。
+真实Linux模式必须带`--hci-monitor`，用户完整命令见操作说明；默认仍是Mock。
+这个显式验收模式禁止应用自动重连，断链即结束本轮并保全已有产物；普通客户端恢复
+行为不变。Bleak内部的重试仍由最终HCI多次Create检查识别，不宣称底层绝对一次建链。
+保持阶段与采集阶段的原件共用一个run，新增`gatt-hci-analysis.json`在收尾后核对
+同一连接、末端ATT读取和清理；若证据不完整，保留ZIP但不将整体报告写成通过。
+高频采样后的ATT原件保留于btsnoop，摘要只展开到末端诊断读，避免复制整段采样负载。
+这是一项诊断衔接，不是已证实的蓝牙故障修复，也没有将12秒等待加到正常产品默认连接。
 
 入口为 `scripts/ble_acceptance.py`，默认 `--mode mock --suite all`。
 Mock 使用模拟 GATT 验证同一 BLE 状态机，并通过正常四进程客户端生成连续、快速离散、

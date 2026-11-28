@@ -77,6 +77,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Close GUI after capture; default real mode keeps it open for upload",
     )
     parser.add_argument(
+        "--probe-before-product", action="store_true",
+        help="Bounded product run: hold/read at GATT, then collect on that same connection",
+    )
+    parser.add_argument(
         "--output-root",
         type=Path,
         default=(Path(__file__).resolve().parents[3] / "logs" / "ble-acceptance"),
@@ -105,6 +109,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.mode == "real" and args.suite == "product" and not args.device_id:
         parser.error("real product suite requires --device-id (from the link report)")
+    if args.probe_before_product:
+        if args.suite != "product" or not args.close_after_product:
+            parser.error("--probe-before-product requires --suite product --close-after-product")
+        if args.mode == "real" and (not linux_host or not args.hci_monitor):
+            parser.error("real --probe-before-product requires Linux --hci-monitor")
     if args.scan_adapter and (
         not linux_host
         or not re.fullmatch(r"hci\d+", args.scan_adapter)
@@ -200,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.suite in ("all", "product"):
             from emg_client.acceptance.product import run_product
 
+            product_options = {"probe_before_product": True} if args.probe_before_product else {}
             run_product(
                 evidence,
                 mode=args.mode,
@@ -210,6 +220,7 @@ def main(argv: list[str] | None = None) -> int:
                 config_path=args.config,
                 continuous_seconds=args.product_seconds or (0.5 if args.mode == "mock" else 15),
                 keep_open=args.mode == "real" and not args.close_after_product,
+                **product_options,
             )
     except (KeyboardInterrupt, EOFError) as exc:
         outcome, exit_code = "cancelled", 130
@@ -275,6 +286,12 @@ def main(argv: list[str] | None = None) -> int:
                 }
             if monitor.result.get("cleanup_error") and exit_code == 0:
                 outcome, exit_code = "monitor_cleanup_failed", 2
+        if args.probe_before_product:
+            from emg_client.acceptance.gatt_probe import finalize_product_probe
+
+            probe_outcome = finalize_product_probe(evidence, args.scan_adapter or "hci0")
+            if exit_code == 0 and probe_outcome is not None:
+                outcome, exit_code = probe_outcome, 2
         if old_log_dir is None:
             os.environ.pop("EMG_LOG_DIR", None)
         else:
