@@ -8,8 +8,6 @@ from unittest.mock import Mock
 from zipfile import ZipFile
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent
-from PySide6.QtWidgets import QApplication
 
 from emg_client.acceptance.ble import LinkAcceptance, LinkOptions, VirtualClock
 from emg_client.acceptance.evidence import AcceptanceFailure, EvidenceRun
@@ -21,10 +19,7 @@ from emg_client.contracts.ipc import StatusEventType as Event
 from emg_client.emg.ble_source import BleakEmgSource, SimulatedBleGattTransport
 from emg_client.emg.contracts import BleDeviceConfig
 from emg_client.emg.mock_source import MockEmgSource
-from emg_client.gui.app import EmgMainWindow
-from emg_client.gui.controller import WorkbenchController
 from emg_client.processes.p2_emg import P2EmgRuntime
-from emg_client.processes.p4_storage import P4StorageRuntime
 
 
 def _runtime(config, failure):
@@ -142,6 +137,13 @@ def test_acceptance_records_terminal_snapshot_and_accounts_tail_before_raising(t
 
 @pytest.fixture
 def workbench(tmp_path, monkeypatch):
+    # The remote BLE-only environment runs the source/report cases without GUI/cloud extras.
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtWidgets import QApplication
+
+    from emg_client.gui.app import EmgMainWindow
+    from emg_client.gui.controller import WorkbenchController
+
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
     window = EmgMainWindow(AppConfig(data_root_dir=str(tmp_path / "sessions")))
@@ -165,6 +167,8 @@ def workbench(tmp_path, monkeypatch):
 
 
 def test_failed_ble_stop_reaches_real_zip_and_returns_gui_to_idle(workbench):
+    from emg_client.processes.p4_storage import P4StorageRuntime
+
     controller, supervisor = workbench
     config = controller.config
     runtime, source, transport, statuses, data, write = _runtime(config, "timeout")
