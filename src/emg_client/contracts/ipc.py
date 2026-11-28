@@ -5,6 +5,7 @@ from __future__ import annotations
 import struct
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -99,6 +100,7 @@ class StatusEvent:
     accounting: QueueAccounting | None = None
     payload: dict[str, Any] = field(default_factory=dict)
     created_mono_ns: int = field(default_factory=time.monotonic_ns)
+    created_utc: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
 SHM_PREVIEW_MAGIC = b"EMGV"

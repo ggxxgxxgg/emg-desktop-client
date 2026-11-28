@@ -10,6 +10,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -165,6 +166,7 @@ class P3VisionRuntime:
                 realtime_synthetic_pacing=realtime_synthetic_pacing,
             )
         )
+        model_started = time.monotonic_ns()
         backend: LandmarkDetectorBackend = (
             detector_backend
             if detector_backend is not None
@@ -173,6 +175,11 @@ class P3VisionRuntime:
                 use_real_mediapipe=use_real_mediapipe,
             )
         )
+        self._model_initialization = {
+            "started_mono_ns": model_started, "finished_mono_ns": time.monotonic_ns(),
+            "finished_utc": datetime.now(UTC).isoformat(),
+            "backend_type": type(backend).__name__,
+        }
         self._offline_backfill_backend: LandmarkDetectorBackend | None = (
             offline_backfill_backend
         )
@@ -1037,7 +1044,8 @@ class P3VisionRuntime:
                 )
                 self.emit_status(
                     StatusEventType.READY,
-                    payload=self.build_telemetry_payload(),
+                    payload={**self.build_telemetry_payload(),
+                             "model_initialization": self._model_initialization},
                 )
                 self._last_heartbeat_mono = time.monotonic()
 

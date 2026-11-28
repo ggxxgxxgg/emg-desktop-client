@@ -341,7 +341,9 @@ class P2EmgRuntime:
             self._pipeline.update_config(pipeline_config)
         self._config.emg = config
 
-    def _connect_source(self) -> None:
+    def _connect_source(
+        self, *, gatt_probe=None, scan_seconds=None, on_scan_event=None, on_device_selected=None,
+    ) -> None:
         if self._source.is_connected:
             return
         try:
@@ -357,19 +359,33 @@ class P2EmgRuntime:
                     self._ble_devices.pop(target, None)
                     self._source.transport.disconnect()
                 if target not in self._ble_devices:
-                    discovered = None if recovering else self._source.discovered_device
+                    discovered = (None if recovering or gatt_probe is not None
+                                  else self._source.discovered_device)
                     if discovered is None:
-                        discovered = self._source.transport.find_device(
-                            target, self._source.ble_config.scan_timeout_ms / 1000.0
-                        )
+                        if gatt_probe is None:
+                            discovered = self._source.transport.find_device(
+                                target, self._source.ble_config.scan_timeout_ms / 1000.0
+                            )
+                        else:
+                            discovered = next((item for item in self._source.transport.scan_devices(
+                                scan_seconds, device_id=target, on_event=on_scan_event,
+                            ) if item.device_id == target), None)
                     if discovered is None:
+                        if on_device_selected is not None:
+                            on_device_selected(None)
                         raise ConnectionError(f"BLE target was not discovered: {target}")
                     self._ble_devices[target] = discovered
                 self._source.cache_discovered_device(self._ble_devices[target])
-            self._source.connect()
+                if on_device_selected is not None:
+                    on_device_selected(self._ble_devices[target])
+            if gatt_probe is None:
+                self._source.connect()
+            else:
+                self._source.connect(gatt_probe=gatt_probe)
         except Exception:
             # Phase 1 can fail after the underlying GATT link is established.
-            self._source.disconnect()
+            if gatt_probe is None:
+                self._source.disconnect()
             raise
 
     def _get_ble_transport(self) -> BleGattTransport:
@@ -402,6 +418,15 @@ class P2EmgRuntime:
                 payload = self.build_telemetry_payload(devices=devices)
             else:
                 if cmd.payload["connect"]:
+                    if "gatt_probe" in cmd.payload:
+                        from emg_client.acceptance.gatt_probe import run_p2_probe
+
+                        result = run_p2_probe(self, cmd.payload["gatt_probe"])
+                        self.emit_status(
+                            StatusEventType.DEVICE_CONFIGURED, correlation_id=cmd.command_id,
+                            payload=self.build_telemetry_payload(gatt_probe=result),
+                        )
+                        return
                     self._configure_source(EmgConfig(**cmd.payload["emg_config"]))
                     self._connect_source()
                 else:

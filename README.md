@@ -31,6 +31,22 @@ QT_QPA_PLATFORM=offscreen PYTHONPATH=src python -m emg_client --self-check --pla
 
 ## 手动蓝牙验收工具（S018）
 
+**S015 当前诊断入口**为 `scripts/gatt_diagnostic.py`，默认 Mock；用户真实运行方式见
+[本机操作说明](../../docs/AI%20dev%20docs/1.0.0/手动测试/S015真实蓝牙测试操作说明.md)。
+L 直接调用传输，P 走正常 GUI/spawn/P2 到 Source 的 GATT 停点；均在 FAD2/cmd7 前
+保持 12 秒，再做一次 3 秒有界、非缓存的只读探测，随后清理。两组均扫描 20 秒、
+连接 15 秒，使用相同 DEBUG 日志与带 UTC/单调时间/PID 的边界事件。
+`--check` 只读配置和控制器身份；真实模式要求精确设备 ID 和配置，抓包上限 120 秒。
+L 失败或证据不足会停止；最多 L→P 两次应用 connect 调用，无应用自动重连。
+Bleak 内部可能重试，HCI 若出现多次目标 Create 则不可比较，不继续下一入口。
+
+每轮结果在 `logs/gatt-diagnostic/`，保留原始 HCI、解析结果与阶段日志；P 记录启动
+READY/P3 模型初始化完成时间，相机保持关闭。只读探测显式绕过值缓存，Linux 从已解析
+BlueZ 对象补查被 FADE/FADD 服务过滤隐藏的 Battery 特征；不改变连接过滤条件。
+后端特征句柄不直接等于 ATT 值句柄，HCI 按连接、读取时间窗及请求/响应字节交叉验证。
+这项诊断没有改变正式产品握手；短期保持通过也不等于根因已修复或产品三包验收完成。
+下面的既有 scan/connect/link/product 入口留作分阶段使用，当前不重复旧测试。
+
 入口为 `scripts/ble_acceptance.py`，默认 `--mode mock --suite all`。
 Mock 使用模拟 GATT 验证同一 BLE 状态机，并通过正常四进程客户端生成连续、快速离散、
 固定窗口离散三份包。真实测试由用户手动加 `--mode real` 启动。
@@ -46,9 +62,10 @@ Mock 使用模拟 GATT 验证同一 BLE 状态机，并通过正常四进程客�
 取消等待会保留已完成阶段和清理结果；Mock 自动确认，`--skip-disconnect` 跳过此等待。
 
 FAD3订阅现在随GATT连接保留，同一连接反复开停不会再次调用StartNotify/StopNotify。
-停采通过cmd=5确认后关闭样本接收入口；已接收尾包正常排空，停采后的迟到通知仅计入
+停采只写一次cmd=5，写返回后关闭样本接收入口；已接收尾包正常排空，迟到通知仅计入
 `notifications.inactive`，不积压、不进入下一会话。重连后重新订阅。
-cmd=7/8/3/5串行等待对应cmd/req的FAD2成功响应；配置响应提供sr时必须与请求一致。
+按P008，cmd=5回复仅观测，缺失不阻止本地停止/保存，也不导致自动断连；硬件开关由用户操作。
+cmd=7/8/3串行等待对应cmd/req的FAD2成功响应；配置响应提供sr时必须与请求一致。
 缺失确认会明确超时，拒绝/不匹配会报错，不把命令写出当成设备已完成配置。
 成功响应也不等同于真实2000Hz达标，仍须测量原始tick与主机到达率。
 

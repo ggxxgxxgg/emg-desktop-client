@@ -237,6 +237,16 @@ def filter_and_rank_discovered_devices(
 class BleGattTransport(ABC):
     """Injectable GATT client transport interface for BleakEmgSource."""
 
+    diagnostic_callback: Callable[[str, dict[str, Any]], None] | None = None
+
+    def _diagnostic_event(self, name: str, **details: Any) -> None:
+        if self.diagnostic_callback is not None:
+            self.diagnostic_callback(name, details)
+
+    def read_gatt_probe(self, timeout_s: float = 3.0) -> dict[str, Any] | None:
+        """Optional fresh read for acceptance; unsupported transports provide no evidence."""
+        return None
+
     @abstractmethod
     def discover(self, timeout_s: float) -> list[BleDiscoveredDevice]:
         """Scan for nearby BLE devices and return raw discovered descriptors."""
@@ -534,6 +544,7 @@ class BleakGattTransport(BleGattTransport):
                     logger.debug("Ignoring inactive/connecting client's disconnect: %s", device_id)
                     return
                 ready = False
+                self._diagnostic_event("native_disconnected")
                 if disconnect_cb is not None:
                     disconnect_cb()
 
@@ -550,7 +561,16 @@ class BleakGattTransport(BleGattTransport):
             self._client = client
             try:
                 logger.debug("GATT connect/services begin: %s", device_id)
+                if self.diagnostic_callback is not None:
+                    details = getattr(raw_device, "details", None)
+                    self._diagnostic_event(
+                        "native_connect_started", device_id=device_id,
+                        timeout_s=timeout_s, services=requested_services,
+                        controller=self._bluez_adapter,
+                        descriptor_path=details.get("path") if isinstance(details, dict) else None,
+                    )
                 await client.connect()
+                self._diagnostic_event("native_connect_finished")
                 logger.debug("GATT services resolved: %s", device_id)
 
                 # Resolve FADE primary vs FADD alternate service
@@ -569,26 +589,32 @@ class BleakGattTransport(BleGattTransport):
                     active_service = BleConstants.SERVICE_UUID_PRIMARY
 
                 self._mtu_details = {"observation": "not_observed", "error": None}
+                self._diagnostic_event("mtu_started", timeout_s=3.0)
                 if self._ble_adapter.platform == HostPlatform.LINUX:
                     # Query the actual MTU before notify; this does not request a particular MTU.
                     acquire = getattr(getattr(client, "_backend", None), "_acquire_mtu", None)
                     if acquire is None:
                         self._mtu_details["error"] = "BlueZ MTU acquisition unavailable"
+                        self._diagnostic_event("mtu_finished", mtu=None, **self._mtu_details)
                         ready = True
                         return active_service, None
                     try:
                         await asyncio.wait_for(acquire(), timeout=3.0)
                     except Exception as exc:
                         self._mtu_details["error"] = f"{type(exc).__name__}: {exc}"
+                        self._diagnostic_event("mtu_finished", mtu=None, **self._mtu_details)
                         ready = True
                         return active_service, None
                     self._mtu_details["observation"] = "bluez_acquired"
                 else:
                     self._mtu_details["observation"] = "backend_reported"
                 mtu = int(client.mtu_size)
+                self._diagnostic_event("mtu_finished", mtu=mtu, **self._mtu_details)
                 ready = True
                 return active_service, mtu
-            except BaseException:
+            except BaseException as exc:
+                self._diagnostic_event("native_connect_failed", error_type=type(exc).__name__,
+                                       error=str(exc))
                 logger.debug("GATT connection failed: %s", device_id, exc_info=True)
                 # Detach before cleanup: neither a late callback nor a cleanup error may
                 # overwrite another client or hide the original service-discovery failure.
@@ -708,6 +734,32 @@ class BleakGattTransport(BleGattTransport):
         except Exception:
             return None
         return None
+
+    def read_gatt_probe(self, timeout_s: float = 3.0) -> dict[str, Any] | None:
+        client = self._client
+        if client is None or not client.is_connected:
+            raise ConnectionError("GATT disconnected before fresh read")
+
+        async def read():
+            services = client.services
+            characteristic = services.get_characteristic(BleConstants.CHAR_BATTERY_LEVEL)
+            if characteristic is None and self._ble_adapter.platform == HostPlatform.LINUX:
+                from bleak.backends.bluezdbus.manager import get_global_bluez_manager
+
+                # Bleak 3.1 filters the collection to FADE/FADD. Build metadata from
+                # already resolved BlueZ objects without changing the connect filter.
+                manager = await get_global_bluez_manager()
+                services = await manager.get_services(client._backend._device_path, False, None)
+                characteristic = services.get_characteristic(BleConstants.CHAR_BATTERY_LEVEL)
+            if characteristic is None or "read" not in characteristic.properties:
+                return None
+            # Explicitly call ReadValue, never the BlueZ Value cache. Errors propagate.
+            raw = await client.read_gatt_char(characteristic, use_cached=False)
+            return {"uuid": characteristic.uuid, "handle": characteristic.handle,
+                    "handle_scope": "backend characteristic; HCI value handle may differ",
+                    "value_hex": bytes(raw).hex(), "use_cached": False}
+
+        return self._run_coro(read(), timeout_s=timeout_s)
 
 
 class SimulatedBleGattTransport(BleGattTransport):
@@ -865,6 +917,14 @@ class SimulatedBleGattTransport(BleGattTransport):
         if not self._connected:
             return None
         return self.battery_level
+
+    def read_gatt_probe(self, timeout_s: float = 3.0) -> dict[str, Any] | None:
+        if not self._connected:
+            raise ConnectionError("Simulated link disconnected")
+        if self.battery_level is None:
+            return None
+        return {"uuid": BleConstants.CHAR_BATTERY_LEVEL, "handle": 12,
+                "value_hex": bytes([self.battery_level]).hex(), "use_cached": False}
 
     def push_fad3_packet(self, packet: bytes) -> None:
         """Push a raw FAD3 notification frame into the active FAD3 subscription callback."""
@@ -1231,7 +1291,10 @@ class BleakEmgSource(EmgDeviceSource):
         if self._event_callback is not None:
             self._event_callback(event_name, self._clock_fn(), details)
 
-    def _perform_phase1_connect(self, *, timeout_s: float | None = None) -> None:
+    def _perform_phase1_connect(
+        self, *, timeout_s: float | None = None,
+        gatt_probe: Callable[[str, int | None], None] | None = None,
+    ) -> None:
         """Execute Phase 1 GATT connection, FAD2 subscription, and optional battery/cmd=7."""
         self._link_diagnostics.phase = BleConnectionPhase.CONNECTING
         requested_services = (
@@ -1251,6 +1314,11 @@ class BleakEmgSource(EmgDeviceSource):
             services=requested_services,
             disconnect_cb=self._on_transport_disconnected,
         )
+
+        if gatt_probe is not None:
+            # Acceptance only: no FAD notifications, commands, idle heartbeat or recovery.
+            gatt_probe(active_service, mtu)
+            return
 
         self._transport.subscribe_fad2(self._on_fad2_notification)
         self._link_diagnostics.fad2_subscribed = True
@@ -1353,11 +1421,11 @@ class BleakEmgSource(EmgDeviceSource):
         self._link_diagnostics.phase = BleConnectionPhase.STREAMING
         self._record_event("phase2_started")
 
-    def connect(self) -> None:
+    def connect(self, *, gatt_probe: Callable[[str, int | None], None] | None = None) -> None:
         """Establish Phase 1 persistent BLE GATT connection."""
         self._manual_disconnect = False
-        self._perform_phase1_connect()
-        self._keep_connection = True
+        self._perform_phase1_connect(gatt_probe=gatt_probe)
+        self._keep_connection = gatt_probe is None
 
     def start_stream(self) -> None:
         """Execute Phase 2 handshake (cmd=8 -> cmd=3 -> FAD3) on an active Phase 1 link."""

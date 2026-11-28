@@ -28,6 +28,7 @@ def run_product(
     config_path: Path | None = None,
     continuous_seconds: float = 15,
     keep_open: bool = False,
+    gatt_probe: dict | None = None,
 ) -> None:
     # Imported only for the product suite: link diagnostics also work without a display server.
     from PySide6.QtCore import QCoreApplication, QEvent
@@ -76,7 +77,14 @@ def run_product(
     evidence.save()
     app = QApplication.instance() or QApplication([])
     window = EmgMainWindow(config)
-    supervisor = ProcessSupervisor(AppConfig.from_dict(config.to_dict()))
+    class ProbeSupervisor(ProcessSupervisor):
+        def shutdown_all(self, timeout_sec=35.0):
+            # A cancelled native scan/connect can take longer than the normal 5s shutdown.
+            # Let P2 finish its bounded operation and write evidence before forcing exit.
+            return super().shutdown_all(timeout_sec=timeout_sec)
+
+    supervisor_class = ProbeSupervisor if gatt_probe is not None else ProcessSupervisor
+    supervisor = supervisor_class(AppConfig.from_dict(config.to_dict()))
     controller = WorkbenchController(window, supervisor, settings)
     latest: dict[tuple, dict] = {}
     errors: list[str] = []
@@ -90,6 +98,9 @@ def run_product(
 
     controller.status_received.connect(observe)
     window.show()
+    if gatt_probe is not None:
+        # Preserve normal startup/READY/P2 dispatch but disallow unrelated operator actions.
+        window.setEnabled(False)
     controller.start()
 
     def wait(predicate, timeout=30.0, *, closing=False):
@@ -110,7 +121,31 @@ def run_product(
     try:
         task = window.task_panel
         with evidence.phase("product_startup"):
-            wait(task.start_button.isEnabled)
+            wait((lambda: controller._ready) if gatt_probe is not None
+                 else task.start_button.isEnabled)
+            if gatt_probe is not None:
+                from emg_client.contracts.ipc import ControlCommandType
+
+                for status in supervisor.received_events:
+                    observe(status)
+                    evidence.event("worker_startup_status", status.created_mono_ns,
+                                   status=asdict(status))
+                evidence.event("all_workers_ready")
+                controller._request_device(ControlCommandType.CONFIGURE_DEVICE, {
+                    "connect": True, "emg_config": asdict(config.emg),
+                    "gatt_probe": gatt_probe,
+                })
+                wait(lambda: "gatt_probe" in latest.get((
+                    ProcessRole.P2_EMG, StatusEventType.DEVICE_CONFIGURED,
+                ), {}), timeout=65)
+                result = latest[(ProcessRole.P2_EMG, StatusEventType.DEVICE_CONFIGURED)][
+                    "gatt_probe"
+                ]
+                evidence.report["gatt_probe"] = result
+                evidence.save()
+                if result["outcome"] != "gatt_hold_completed":
+                    raise AcceptanceFailure(result["outcome"], result.get("error", "GATT failed"))
+                return
             print(
                 "产品采集：保持右手在摄像头内。离散第 1 个动作移动后停稳，第 2 个保持静止。",
                 flush=True,
@@ -206,6 +241,9 @@ def run_product(
                 time.sleep(0.02)
     finally:
         try:
+            if gatt_probe is not None:
+                # P2 polls this during scan/hold and at the connect/read boundaries.
+                (evidence.path / "cancel-probe").touch()
             window.close()
             wait(lambda: not window.isVisible(), timeout=45, closing=True)
             evidence.report["cleanup"]["workers"] = {
