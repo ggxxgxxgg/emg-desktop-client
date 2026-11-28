@@ -62,8 +62,9 @@ class HciMonitor:
             raise ValueError("Controller must be hci followed by a number")
         self.directory = directory
         self.controller = controller
-        # connect suite permits 300s scanning + 20s connect/MTU; reserve a cleanup margin.
-        self.duration = min(340, int(capture_seconds) + 20)
+        # CLI durations are bounded; link combines scan/stable/stop/restart budgets.
+        # Keep an independent finite bound even if the parent is interrupted.
+        self.duration = min(1800, int(capture_seconds) + 20)
         self.path = directory / "hci-monitor.txt"
         self.trace = directory / "hci-monitor.btsnoop"
         self.process: subprocess.Popen | None = None
@@ -131,6 +132,8 @@ class HciMonitor:
             raise
 
     def stop(self) -> None:
+        if self.result.get("stopped"):
+            return
         try:
             if self.process is not None:
                 if self.process.poll() is None:

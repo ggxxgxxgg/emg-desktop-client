@@ -48,9 +48,16 @@ Mock 使用模拟 GATT 验证同一 BLE 状态机，并通过正常四进程客�
 FAD3订阅现在随GATT连接保留，同一连接反复开停不会再次调用StartNotify/StopNotify。
 停采通过cmd=5确认后关闭样本接收入口；已接收尾包正常排空，停采后的迟到通知仅计入
 `notifications.inactive`，不积压、不进入下一会话。重连后重新订阅。
-cmd=7/8/3/4/5串行等待对应cmd/req的FAD2成功响应；配置响应提供sr时必须与请求一致。
+cmd=7/8/3/5串行等待对应cmd/req的FAD2成功响应；配置响应提供sr时必须与请求一致。
 缺失确认会明确超时，拒绝/不匹配会报错，不把命令写出当成设备已完成配置。
 成功响应也不等同于真实2000Hz达标，仍须测量原始tick与主机到达率。
+
+cmd=4心跳保持5秒发送，响应异步记录，不阻塞FAD3读取。缺少心跳ACK只增加
+`heartbeat_ack_timeout_count`并记录`heartbeat_ack_missing`，不独立触发重连；
+真实断连、数据流看门狗和传输写失败仍走恢复。该计数不代表对时成功。
+自动恢复前先交付排队的旧时钟轮次样本；发生重连/断连的采集窗口标记
+`stable_rate_window=false`与原因，不能把含恢复耗时的平均值叫稳定到达率。
+所有FAD2响应另存带时间的`fad2_response`事件，便于核对丢失、延迟或不匹配。
 
 开流失败返回`stream_start_failed`并保留操作、异常类型与完整traceback；若cmd=3已经发出，
 仍尝试停止设备流并释放连接。验收收尾把异常阶段已接收但尚未处理的包写入原始捕获，
@@ -65,8 +72,10 @@ cmd=7/8/3/4/5串行等待对应cmd/req的FAD2成功响应；配置响应提供sr
 不再仅凭 `is_connected=False` 将它们遗漏。高频特征值信号不重复写文本，FAD3仍单独保存。
 
 Linux 定向恢复排查可由用户执行 `--mode real --suite link --scan-adapter hci0 --hci-monitor`
-（先在同一终端 `sudo -v`）。监控在操作员确认后、提示“现在断电”前启动，
-恢复窗口结束或取消即释放；原始 HCI 文本/btsnoop用于核对连接失败和断开的控制器原因。
+（先在同一终端 `sudo -v`）。初段监控在扫描前启动，记录到准备阶段停采完成，
+保存在`hci-initial/`；等待操作员期间停抓。确认后在提示“现在断电”前启动第二段，
+保留到恢复后流和最终清理结束。两段分别有独立有限超时；
+原始HCI文本/btsnoop用于核对初次命令、停止确认和恢复期间的控制器事件。
 `recovery_trace_recorded` 仅说明已记录，不代表重连通过。该参数不用于产品 GUI 阶段。
 
 初次GATT服务发现失败时改用`--mode real --suite connect --device-id <目标ID>`。

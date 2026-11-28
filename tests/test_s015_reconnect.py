@@ -259,7 +259,7 @@ def test_recovery_monitor_starts_after_confirmation_and_always_stops(tmp_path, m
         if phase == "controlled_disconnect":
             assert events[-1] == "monitor_started"
         if phase == "recovered_stream":
-            assert events[-1] == "monitor_stopped"
+            assert events[-1] == "monitor_started"
 
     runner = LinkAcceptance(
         LinkOptions(duration_seconds=0.1, restart_seconds=0.1, stop_seconds=0.1),

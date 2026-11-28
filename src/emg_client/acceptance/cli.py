@@ -51,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--hci-monitor",
         action="store_true",
-        help="Real Linux: scan/connect capture starts before scanning; link captures recovery",
+        help="Real Linux: capture before scanning; link adds a second window after readiness",
     )
     parser.add_argument("--duration-seconds", type=positive_seconds, default=300)
     parser.add_argument("--restart-seconds", type=positive_seconds, default=10)
@@ -134,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["EMG_LOG_DIR"] = str(evidence.path / "process-logs")
     outcome, exit_code = "completed", 0
     monitor = None
+    initial_monitor = None
     try:
         if args.mode == "real" and linux_host:
             evidence.report["host_bluetooth"] = host_bluetooth_snapshot()
@@ -141,6 +142,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.hci_monitor:
             initial_scope = args.suite in ("scan", "connect")
             capture_seconds = args.scan_seconds if initial_scope else args.recovery_seconds
+            if args.suite == "link":
+                capture_seconds += args.restart_seconds + 30  # baseline, recovered stream, stop
             if args.suite == "connect":
                 # Include native connect + MTU query; HciMonitor adds a cleanup margin.
                 capture_seconds += BleDeviceConfig().connect_timeout_ms / 1000.0 + 5
@@ -152,6 +155,18 @@ def main(argv: list[str] | None = None) -> int:
                 print("准备只读 HCI 抓包（需本终端先 sudo -v）；就绪后才启动扫描。", flush=True)
                 monitor.start()
                 evidence.event("hci_monitor_ready", controller=args.scan_adapter)
+            elif args.suite == "link":
+                directory = evidence.path / "hci-initial"
+                directory.mkdir()
+                # Cover both starts, normal stop and readiness stop; no monitor runs
+                # during an arbitrary operator wait. Recovery uses its own window.
+                budget = (args.scan_seconds + args.duration_seconds + args.stop_seconds
+                          + args.restart_seconds + 120)
+                initial_monitor = HciMonitor(directory, args.scan_adapter, budget)
+                evidence.report["hci_initial_scope"] = "scan_through_readiness_stop"
+                print("准备首次采集窗口的只读 HCI 抓包；就绪后才启动扫描。", flush=True)
+                initial_monitor.start()
+                evidence.event("hci_initial_monitor_ready", controller=args.scan_adapter)
         device_id = args.device_id
         if args.suite == "scan":
             LinkAcceptance(options, evidence).run(scan_only=True)
@@ -167,7 +182,8 @@ def main(argv: list[str] | None = None) -> int:
             device_id = LinkAcceptance(options, evidence).run(connect_only=True)
             outcome = "gatt_connected"
         elif args.suite in ("all", "link"):
-            kwargs = {"recovery_monitor": monitor} if monitor is not None else {}
+            kwargs = ({"recovery_monitor": monitor, "initial_monitor": initial_monitor}
+                      if monitor is not None else {})
             device_id = LinkAcceptance(options, evidence, **kwargs).run()
         if args.suite in ("all", "product"):
             from emg_client.acceptance.product import run_product
@@ -190,6 +206,21 @@ def main(argv: list[str] | None = None) -> int:
         evidence.error(exc)
         print(f"失败详情: {type(exc).__name__}: {exc}", flush=True)
     finally:
+        if initial_monitor is not None:
+            initial_monitor.stop()
+            evidence.report["hci_initial_monitor"] = initial_monitor.result
+            initial_ok = (initial_monitor.ready and initial_monitor.result.get("stopped")
+                          and initial_monitor.result.get("exit_code") in (0, 130)
+                          and not initial_monitor.result.get("cleanup_error"))
+            evidence.report["hci_initial_analysis"] = {
+                "classification": "initial_link_trace_recorded" if initial_ok else
+                                  "capture_incomplete" if initial_monitor.ready else
+                                  "capture_not_started_or_not_ready",
+                "directory": "hci-initial",
+                "scope": "raw HCI evidence; does not assert successful command delivery",
+            }
+            if not initial_ok and exit_code == 0:
+                outcome, exit_code = "monitor_capture_failed", 2
         if monitor is not None:
             if not monitor.result.get("stopped"):
                 monitor.stop()

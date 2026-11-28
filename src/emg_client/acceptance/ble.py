@@ -26,6 +26,7 @@ from emg_client.contracts.ipc import (
 from emg_client.emg.ble_source import (
     BleakEmgSource,
     BleakGattTransport,
+    BleConnectionPhase,
     BleDiscoveredDevice,
     BleGattTransport,
     SimulatedBleGattTransport,
@@ -147,6 +148,7 @@ class LinkAcceptance:
         confirmation_fn: Callable[[str], str] | None = None,
         phase_hook: Callable[[str, LinkAcceptance], None] | None = None,
         recovery_monitor: HciMonitor | None = None,
+        initial_monitor: HciMonitor | None = None,
     ):
         self.options = options
         self.evidence = evidence
@@ -183,6 +185,7 @@ class LinkAcceptance:
             self.confirm_disconnect = input_fn
         self.phase_hook = phase_hook
         self.recovery_monitor = recovery_monitor
+        self.initial_monitor = initial_monitor
         self.source: BleakEmgSource | None = None
         self.runtime: P2EmgRuntime | None = None
         self.data_queue: queue.Queue = queue.Queue(maxsize=256)
@@ -338,6 +341,7 @@ class LinkAcceptance:
         self.drain(samples)
         diag = self.source.link_diagnostics
         if (not self.source.is_connected and diag.reconnect_failure_count
+                and diag.phase == BleConnectionPhase.IDLE
                 and not self._recovery_window_active):
             raise AcceptanceFailure("reconnect_exhausted", diag.last_error or "Reconnect exhausted")
 
@@ -345,6 +349,9 @@ class LinkAcceptance:
         """Wait for the operator with acquisition stopped, then verify a fresh live baseline."""
         with self.phase("disconnect_readiness") as phase:
             self.command(ControlCommandType.STOP_SESSION)
+            if self.initial_monitor is not None:
+                self.initial_monitor.stop()
+                self.evidence.event("initial_hci_monitor_stopped", self.now())
             phase["acquisition_stopped"] = not self.source.is_streaming
             phase["operator_ready"] = False
             phase["confirmation_mode"] = "operator" if self.confirm_disconnect else "mock"
@@ -446,7 +453,18 @@ class LinkAcceptance:
                 elapsed = (self.now() - started) / 1e9
                 phase.update(vars(samples))
                 phase["arrival_hz"] = samples.samples / elapsed if elapsed else 0.0
-                phase["stable_rate_window"] = not recovery
+                baseline = phase["before"].get("link", {})
+                invalid = []
+                if recovery:
+                    invalid.append("controlled_recovery")
+                if (self.source.link_diagnostics.reconnect_attempt_count
+                        > baseline.get("reconnect_attempt_count", 0)):
+                    invalid.append("automatic_recovery")
+                if (self.source.link_diagnostics.unexpected_disconnect_count
+                        > baseline.get("unexpected_disconnect_count", 0)):
+                    invalid.append("link_disconnect")
+                phase["stable_rate_window"] = not invalid
+                phase["rate_window_invalid_reasons"] = invalid
                 if recovery:
                     phase.update(
                         disconnect_observed=(
@@ -703,13 +721,9 @@ class LinkAcceptance:
                 self.command(ControlCommandType.START_SESSION)
             self.collect("restart_stream", self.options.restart_seconds)
             if not self.options.skip_disconnect:
-                try:
-                    self.prepare_disconnect_test()
-                    self.collect("controlled_disconnect", self.options.recovery_seconds,
-                                 recovery=True)
-                finally:
-                    if self.recovery_monitor is not None:
-                        self.recovery_monitor.stop()
+                self.prepare_disconnect_test()
+                self.collect("controlled_disconnect", self.options.recovery_seconds,
+                             recovery=True)
                 self.collect("recovered_stream", self.options.restart_seconds)
             else:
                 self.evidence.report["recovery_validation"] = "skipped_by_operator"
@@ -729,6 +743,9 @@ class LinkAcceptance:
                 self.transport.close()
             except Exception as exc:
                 errors.append(str(exc))
+            for monitor in (self.initial_monitor, self.recovery_monitor):
+                if monitor is not None:
+                    monitor.stop()
             errors.extend(self.transport.async_errors)
             if self.source is not None:
                 # A StartNotify timeout can leave real notifications in the queue even

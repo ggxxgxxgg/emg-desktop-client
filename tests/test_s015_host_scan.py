@@ -41,7 +41,7 @@ def test_mock_cannot_request_privileged_monitor(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def test_cli_link_monitor_is_deferred_until_operator_readiness(tmp_path, monkeypatch):
+def test_cli_link_starts_initial_monitor_but_defers_recovery_until_readiness(tmp_path, monkeypatch):
     from emg_client.acceptance import host_scan
     from emg_client.acceptance.evidence import EvidenceRun
 
@@ -57,21 +57,23 @@ def test_cli_link_monitor_is_deferred_until_operator_readiness(tmp_path, monkeyp
     monkeypatch.setattr(cli, "EvidenceRun", lambda *args: evidence)
 
     class Runner:
-        def __init__(self, options, evidence, *, recovery_monitor):
-            assert options.scan_adapter == "hci2"
-            assert not created
+        def __init__(self, options, evidence, *, recovery_monitor, initial_monitor):
+            assert options.scan_adapter == "hci0"
+            assert len(created) == 1 and initial_monitor.ready
             assert not recovery_monitor.ready
             self.monitor = recovery_monitor
 
         def run(self):
-            # Simulate a run cancelled before confirmation. No privileged process is started.
+            # Cancellation before confirmation must release the initial capture too.
             raise KeyboardInterrupt()
 
     monkeypatch.setattr(cli, "LinkAcceptance", Runner)
     code = cli.main(["--mode", "real", "--suite", "link", "--hci-monitor",
-                     "--scan-adapter", "hci2", "--output-root", str(tmp_path)])
+                     "--scan-adapter", "hci0", "--output-root", str(tmp_path)])
     assert code == 130
-    assert created == []
+    assert len(created) == 1
+    assert evidence.report["hci_initial_monitor"]["ready"]
+    assert evidence.report["hci_initial_monitor"]["stopped"]
     assert evidence.report["hci_scope"] == "controlled_disconnect"
     assert evidence.report["hci_monitor"]["stopped"]
 
