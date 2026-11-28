@@ -36,6 +36,11 @@
   },
   "discrete": {
     "sub_mode": "fast_transition",
+    "motion_mode": "finger_wrist",
+    "finger_motion_on": 0.067,
+    "finger_motion_off": 0.036,
+    "image_motion_on": 0.15,
+    "image_motion_off": 0.08,
     "start_pause_sec": 1.0,
     "prepare_countdown_sec": 3.0,
     "action_window_sec": 3.0,

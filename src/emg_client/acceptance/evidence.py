@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
+import math
 import platform
 import sqlite3
 import subprocess
@@ -136,6 +139,28 @@ class EvidenceRun:
         self.save()
 
 
+def _inspect_timestamps(bundle: ZipFile, name: str) -> dict[str, Any]:
+    """Bounded row-by-row checks; empty event/hand streams remain valid observations."""
+    previous = None
+    rows = regressions = invalid = nonfinite = 0
+    with bundle.open(name) as stream:
+        for row in csv.DictReader(io.TextIOWrapper(stream, encoding="utf-8")):
+            rows += 1
+            try:
+                start = float(row["start"] if name == "events.csv" else row["timestamp"])
+                end = float(row["end"]) if name == "events.csv" else start
+                if not (math.isfinite(start) and math.isfinite(end)):
+                    nonfinite += 1
+                    continue
+                regressions += int(previous is not None and start < previous)
+                invalid += int(end < start)
+                previous = start
+            except (KeyError, ValueError, TypeError):
+                invalid += 1
+    return {"rows": rows, "regressions": regressions, "invalid_intervals_or_values": invalid,
+            "nonfinite": nonfinite, "valid": not (regressions or invalid or nonfinite)}
+
+
 def inspect_bundle(path: Path) -> dict[str, Any]:
     """Stream CSV row counts; preserve diagnostic values without inventing hardware thresholds."""
     size, digest = compute_file_sha256(path)
@@ -148,11 +173,19 @@ def inspect_bundle(path: Path) -> dict[str, Any]:
             required.add("emg_timing.csv")
         required.add("events.csv" if manifest["mode"] == "discrete" else "hand_landmarks.csv")
         counts = {}
+        timing = {}
+        for name in ("emg.csv", "emg_raw.csv", "hand_landmarks.csv", "events.csv"):
+            if name in files:
+                timing[name] = _inspect_timestamps(bundle, name)
         for name in required & set(files):
             if name.endswith(".csv"):
                 with bundle.open(name) as stream:
-                    counts[name] = max(0, sum(1 for _ in stream) - 1)
+                    counts[name] = sum(1 for _ in csv.DictReader(
+                        io.TextIOWrapper(stream, encoding="utf-8")
+                    ))
         checks = {
+            "timestamps_valid": all(item["valid"] for item in timing.values()),
+            "final_alignment_valid": quality.get("cross_stream_alignment", {}).get("valid", True),
             "required_files": required <= set(files),
             "flat_zip": all("/" not in name for name in files),
             "raw_filtered_equal_nonzero": (
@@ -171,6 +204,7 @@ def inspect_bundle(path: Path) -> dict[str, Any]:
         "manifest": manifest,
         "quality": quality,
         "csv_rows": counts,
+        "timestamp_checks": timing,
         "checks": checks,
     }
 

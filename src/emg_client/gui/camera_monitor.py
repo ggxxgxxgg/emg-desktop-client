@@ -386,7 +386,8 @@ class CameraMonitor(QWidget):
         painter.setPen(_TEXT)
         painter.setFont(self._font(9, bold=True))
         painter.drawText(bar.adjusted(9, 0, -9, 0), _ALIGN_LEFT, "运动检测")
-        text = f"{snapshot['motion_velocity_m_s']:.3f} m/s"
+        unit = "图像/s" if snapshot.get("motion_metric_unit") == "image/s" else "m/s"
+        text = f"{snapshot['motion_velocity_m_s']:.3f} {unit}"
         painter.drawText(
             bar.adjusted(9, 0, -9, 0),
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, text,

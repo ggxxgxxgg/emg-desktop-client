@@ -269,6 +269,8 @@ def test_continuous_bundle_writer_dual_emg_flat_zip_and_offline_backfill(
         names = set(zf.namelist())
         assert names == {
             "emg_timing.csv",
+            "alignment_anchors.csv",
+            "vision_timing.csv",
             MANIFEST_FILENAME,
             PRIMARY_FILTERED_EMG_FILENAME,
             SIDECAR_RAW_EMG_FILENAME,
@@ -291,7 +293,8 @@ def test_continuous_bundle_writer_dual_emg_flat_zip_and_offline_backfill(
 
         files_by_stream = {fd["stream"]: fd for fd in manifest_data["files"]}
         assert set(files_by_stream.keys()) == {
-            "emg", "emg_raw", "emg_timing", "hand_landmarks", "quality"
+            "emg", "emg_raw", "emg_timing", "hand_landmarks", "quality",
+            "alignment_anchors", "vision_timing"
         }
         assert files_by_stream["emg"]["path"] == "emg.csv"
         assert files_by_stream["emg"]["sample_rate_hz"] == 1500
@@ -425,6 +428,9 @@ def test_discrete_bundle_writer_events_csv_alignment_and_contract(tmp_path: Path
     with zipfile.ZipFile(summary.zip_path, "r") as zf:
         assert set(zf.namelist()) == {
             "emg_timing.csv",
+            "alignment_anchors.csv",
+            "events_timing.csv",
+            "motion_diagnostics.jsonl",
             MANIFEST_FILENAME,
             PRIMARY_FILTERED_EMG_FILENAME,
             SIDECAR_RAW_EMG_FILENAME,
@@ -791,6 +797,8 @@ def test_spawn_p2_p3_p4_end_to_end_pipeline_session_bundle_creation(
         with zipfile.ZipFile(zip_path, "r") as zf:
             assert set(zf.namelist()) == {
                 "emg_timing.csv",
+                "alignment_anchors.csv",
+                "vision_timing.csv",
                 MANIFEST_FILENAME,
                 PRIMARY_FILTERED_EMG_FILENAME,
                 SIDECAR_RAW_EMG_FILENAME,

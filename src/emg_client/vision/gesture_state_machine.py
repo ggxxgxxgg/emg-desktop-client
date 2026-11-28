@@ -67,6 +67,8 @@ class DiscreteUiSnapshot:
     asset_path: str | None
     t_host_mono_ns: int
     phase_duration_ms: float = 0.0
+    motion_mode: str = "finger_wrist"
+    motion_metric_unit: str = "m/s"
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -119,7 +121,14 @@ class DiscreteGestureStateMachine:
             )
         )
         self._motion_detector = (
-            motion_detector if motion_detector is not None else DtNormalizedMotionDetector()
+            motion_detector if motion_detector is not None else DtNormalizedMotionDetector(
+                motion_mode=self._config.motion_mode,
+                threshold_on_m_s=(self._config.image_motion_on
+                    if self._config.motion_mode == "whole_hand" else self._config.finger_motion_on),
+                threshold_off_m_s=(self._config.image_motion_off
+                    if self._config.motion_mode == "whole_hand"
+                    else self._config.finger_motion_off),
+            )
         )
         self._time_aligner = (
             time_aligner if time_aligner is not None else EmgTimeAnchorBuffer()
@@ -350,6 +359,8 @@ class DiscreteGestureStateMachine:
             sub_mode=self._config.sub_mode,
             asset_path=trial.asset_path,
             augmented=False,
+            motion_diagnostics={**self._motion_detector.settings(),
+                                **self._motion_detector.get_window_result().to_dict()},
         )
         event = apply_discrete_event_hook(event, self._augmentation_hook)
         self._events.append(event)
@@ -473,7 +484,18 @@ class DiscreteGestureStateMachine:
     ) -> tuple[DiscreteUiSnapshot, MotionSampleResult | None, DiscreteGestureEvent | None]:
         """Process a MediaPipe HandLandmarkFrame using its capture timestamp `t_host_mono_ns`."""
         point = self._motion_detector.extract_point_from_frame(frame)
-        return self.update(point, int(frame.t_host_mono_ns))
+        phase = self._phase.value
+        trial = self.get_current_trial()
+        result = self.update(point, int(frame.t_host_mono_ns))
+        frame.motion_diagnostics = {
+            **self._motion_detector.settings(), "phase_before": phase,
+            "phase_after": result[0].phase.value,
+            "trial_no": trial.trial_no if trial else None,
+            "feature_kind": self._motion_detector.settings()["feature"],
+            "feature": point.tolist() if point is not None else None,
+            "sample": result[1].to_dict() if result[1] else None,
+        }
+        return result
 
     def _compute_remaining_and_progress(self, now_ns: int) -> tuple[int, float, float]:
         if self._phase == DiscretePhase.START_PAUSE:
@@ -558,6 +580,8 @@ class DiscreteGestureStateMachine:
             asset_path=trial.asset_path if trial is not None else None,
             t_host_mono_ns=now_ns,
             phase_duration_ms=duration_ms,
+            motion_mode=self._motion_detector.motion_mode,
+            motion_metric_unit=self._motion_detector.metric_unit,
         )
 
     def export_events_csv_lines(self, *, include_no_motion: bool = False) -> list[str]:

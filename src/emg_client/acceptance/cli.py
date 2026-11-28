@@ -68,6 +68,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=positive_seconds,
         help="Continuous product session: default 15 real / 0.5 Mock seconds",
     )
+    parser.add_argument("--motion-modes", choices=("configured", "both"), default="configured",
+                        help="both: continuous plus four motion/transition combinations")
     parser.add_argument(
         "--config", type=Path, help="Product camera/model/platform JSON configuration"
     )
@@ -160,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
                 # Include native connect + MTU query; HciMonitor adds a cleanup margin.
                 capture_seconds += BleDeviceConfig().connect_timeout_ms / 1000.0 + 5
             elif args.suite == "product":
-                # Worker startup/connect, three starts/stops and two 120s discrete
+                # Worker startup/connect, up to five starts/stops and four discrete
                 # waits plus cleanup. Upload/indefinite operator waits are excluded.
                 capture_seconds = (args.product_seconds or 15) + 600
             if initial_scope or not args.skip_disconnect:
@@ -210,6 +212,8 @@ def main(argv: list[str] | None = None) -> int:
             from emg_client.acceptance.product import run_product
 
             product_options = {"probe_before_product": True} if args.probe_before_product else {}
+            if args.motion_modes == "both":
+                product_options["motion_modes"] = "both"
             run_product(
                 evidence,
                 mode=args.mode,

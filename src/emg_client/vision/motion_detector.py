@@ -1,4 +1,4 @@
-"""Cross-FPS (30-120Hz) dt-normalized physical velocity (m/s) motion onset/offset detector."""
+"""Cross-FPS motion detection in explicit hand-relative or normalized image coordinates."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ class MotionState(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class MotionSampleResult:
-    """Per-frame output of DtNormalizedMotionDetector."""
+    """Per-frame output. Legacy *_m_s fields use the detector's explicit metric_unit."""
 
     state: MotionState
     raw_velocity_m_s: float
@@ -43,6 +43,7 @@ class MotionSampleResult:
     offset_host_mono_ns: int | None = None
     latched: bool = False
     normalized_progress: float = 0.0
+    input_status: str = "valid"
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -73,10 +74,10 @@ class _HistoryEntry:
 
 
 class DtNormalizedMotionDetector:
-    """Physical velocity (m/s) motion onset/offset detector invariant across 30-120Hz frame rates.
+    """Motion onset/offset detector invariant across 30-120Hz frame rates.
 
     Fixes Android MotionAnalyzer.kt's per-frame displacement frame-rate coupling by:
-    1. Dividing 3D world-space meter displacement `sqrt(dx^2 + dy^2 + 0.5*dz^2)` by actual `dt_s`;
+    1. Dividing world-space or normalized image feature displacement by actual `dt_s`;
     2. Using continuous-time exponential smoothing `alpha_dt = 1 - exp(-dt_s / tau_s)`;
     3. Sub-frame linear interpolation across hysteresis thresholds;
     4. Single-window latch (`latched=True`): locks the first valid `onset -> offset` interval
@@ -94,8 +95,8 @@ class DtNormalizedMotionDetector:
         reference_fps: float = DEFAULT_REFERENCE_FPS,
         ema_tau_s: float | None = None,
         history_buffer_size: int = 16,
-        landmark_index: int = THUMB_TIP_INDEX,
         z_weight: float = 0.5,
+        motion_mode: str = "finger_wrist",
     ) -> None:
         if threshold_on_m_s <= 0.0 or threshold_off_m_s <= 0.0:
             raise ValueError("threshold_on_m_s and threshold_off_m_s must be > 0")
@@ -113,6 +114,10 @@ class DtNormalizedMotionDetector:
         if history_buffer_size < 2:
             raise ValueError("history_buffer_size must be >= 2")
 
+        if motion_mode not in {"finger_wrist", "whole_hand"}:
+            raise ValueError("Unknown motion feature mode")
+        self.motion_mode = motion_mode
+        self.metric_unit = "image/s" if motion_mode == "whole_hand" else "m/s"
         self._threshold_on_m_s = float(threshold_on_m_s)
         self._threshold_off_m_s = float(threshold_off_m_s)
         self._min_motion_duration_ns = int(round(min_motion_duration_ms * 1_000_000.0))
@@ -128,12 +133,11 @@ class DtNormalizedMotionDetector:
             raise ValueError(f"ema_tau_s must be > 0, got {self._ema_tau_s}")
 
         self._history_buffer_size = int(history_buffer_size)
-        self._landmark_index = int(landmark_index)
         self._z_weight = float(z_weight)
 
         self._current_state: MotionState = MotionState.STILL
         self._smoothed_velocity_m_s: float = 0.0
-        self._prev_point_m: tuple[float, float, float] | None = None
+        self._prev_point_m: np.ndarray | None = None
         self._prev_point_t_ns: int | None = None
         self._last_sample_t_ns: int | None = None
         self._history: deque[_HistoryEntry] = deque(maxlen=self._history_buffer_size)
@@ -182,33 +186,53 @@ class DtNormalizedMotionDetector:
         return min(1.0, max(1e-6, alpha))
 
     @staticmethod
-    def _coerce_point_3d(
-        point_m: tuple[float, float, float] | Sequence[float] | np.ndarray | None,
-    ) -> tuple[float, float, float] | None:
+    def _coerce_point_3d(point_m) -> np.ndarray | None:
         if point_m is None:
             return None
-        if isinstance(point_m, np.ndarray):
-            if point_m.size < 3:
-                return None
-            flat = point_m.reshape(-1)
-            return (float(flat[0]), float(flat[1]), float(flat[2]))
-        if len(point_m) < 3:
+        points = np.asarray(point_m, dtype=np.float64)
+        if points.ndim == 1 and points.size >= 3:
+            points = points[:3].reshape(1, 3)
+        if (points.ndim != 2 or points.shape[1] != 3 or not len(points)
+                or not np.isfinite(points).all()):
             return None
-        return (float(point_m[0]), float(point_m[1]), float(point_m[2]))
+        return points.copy()
 
-    def extract_point_from_frame(
-        self,
-        frame: HandLandmarkFrame,
-    ) -> tuple[float, float, float] | None:
-        """Extract 3D meter coordinate of target landmark (default thumb tip lm[4]) from frame."""
-        if not frame.hand_detected or frame.world_landmarks_m is None:
+    def extract_point_from_frame(self, frame: HandLandmarkFrame) -> np.ndarray | None:
+        """Return features in the selected metric, never pretend image motion is meters.
+
+        Whole-hand uses fixed palm center XY and log palm scale (a depth proxy,
+        also affected by rotation/perspective). Finger/wrist uses five wrist-relative tips.
+        """
+        if not frame.hand_detected:
             return None
-        pts = frame.world_landmarks_m
-        if pts.ndim != 2 or pts.shape[1] < 3 or pts.shape[0] == 0:
+        if self.motion_mode == "whole_hand":
+            points = frame.norm_landmarks_xy
+            if points is None or points.shape != (21, 2) or not np.isfinite(points).all():
+                return None
+            palm = points[[0, 5, 9, 13, 17]]
+            center = palm.mean(axis=0)
+            scale = float(np.sqrt(np.mean(np.sum((palm - center)**2, axis=1))))
+            if scale <= 1e-6:
+                return None
+            return np.array([[center[0], center[1], math.log(scale)]])
+        points = frame.world_landmarks_m
+        if points is None or points.shape != (21, 3) or not np.isfinite(points).all():
             return None
-        idx = self._landmark_index if 0 <= self._landmark_index < pts.shape[0] else 0
-        row = pts[idx]
-        return (float(row[0]), float(row[1]), float(row[2]))
+        return points[[4, 8, 12, 16, 20]] - points[0]
+
+    def settings(self) -> dict[str, Any]:
+        return {
+            "motion_mode": self.motion_mode, "metric_unit": self.metric_unit,
+            "threshold_on": self._threshold_on_m_s, "threshold_off": self._threshold_off_m_s,
+            "ema_tau_s": self._ema_tau_s, "min_motion_duration_ms":
+                self._min_motion_duration_ns / 1e6,
+            "feature": "palm_center_xy_log_scale" if self.motion_mode == "whole_hand"
+                else "five_wrist_relative_tips_rms",
+            "depth_proxy": self.motion_mode == "whole_hand",
+            "min_still_duration_ms": self._min_still_duration_ns / 1e6,
+            "z_weight": 0.25 if self.motion_mode == "whole_hand" else self._z_weight,
+            "max_tracking_gap_ms": 250,
+        }
 
     def update_from_landmark_frame(self, frame: HandLandmarkFrame) -> MotionSampleResult:
         """Update detector directly from a MediaPipe HandLandmarkFrame using frame capture clock."""
@@ -223,7 +247,30 @@ class DtNormalizedMotionDetector:
         """Process one timestamped 3D meter coordinate sample and update hysteresis state."""
         t_ns = int(t_host_mono_ns)
         pt = self._coerce_point_3d(point_m)
+        if self._last_sample_t_ns is not None and t_ns <= self._last_sample_t_ns:
+            return MotionSampleResult(
+                state=self._current_state, raw_velocity_m_s=0,
+                smoothed_velocity_m_s=self._smoothed_velocity_m_s, dt_s=0,
+                t_host_mono_ns=t_ns, latched=self._latched, input_status="stale_ignored",
+            )
         self._sample_count += 1
+        # A missing/invalid frame cannot prove stillness. Reacquisition starts a fresh
+        # difference segment instead of comparing against a stale pose.
+        gap = self._prev_point_t_ns is not None and t_ns - self._prev_point_t_ns > 250_000_000
+        if pt is None or gap:
+            self._prev_point_m = None
+            self._prev_point_t_ns = None
+            self._pending_onset_ns = None
+            self._current_state = MotionState.STILL
+            self._smoothed_velocity_m_s = 0.0
+            self._history.clear()
+            if pt is None:
+                self._last_sample_t_ns = t_ns
+                return MotionSampleResult(
+                    state=self._current_state, raw_velocity_m_s=0, smoothed_velocity_m_s=0,
+                    dt_s=0, t_host_mono_ns=t_ns, latched=self._latched,
+                    input_status="missing_or_invalid",
+                )
 
         if self._last_sample_t_ns is not None and t_ns > self._last_sample_t_ns:
             sample_dt_s = (t_ns - self._last_sample_t_ns) / 1_000_000_000.0
@@ -239,10 +286,11 @@ class DtNormalizedMotionDetector:
                 if point_dt_ns > 1_000:  # > 1 microsecond
                     point_dt_s = point_dt_ns / 1_000_000_000.0
                     effective_dt_s = point_dt_s
-                    dx = pt[0] - self._prev_point_m[0]
-                    dy = pt[1] - self._prev_point_m[1]
-                    dz = pt[2] - self._prev_point_m[2]
-                    disp_m = math.sqrt(dx * dx + dy * dy + self._z_weight * dz * dz)
+                    delta = pt - self._prev_point_m
+                    z_weight = 0.25 if self.motion_mode == "whole_hand" else self._z_weight
+                    disp_m = float(np.sqrt(np.mean(
+                        delta[:, 0]**2 + delta[:, 1]**2 + z_weight * delta[:, 2]**2
+                    )))
                     raw_velocity_m_s = disp_m / point_dt_s
             self._prev_point_m = pt
             self._prev_point_t_ns = t_ns

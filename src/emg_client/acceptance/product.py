@@ -30,6 +30,7 @@ def run_product(
     keep_open: bool = False,
     gatt_probe: dict | None = None,
     probe_before_product: bool = False,
+    motion_modes: str = "configured",
 ) -> None:
     # Imported only for the product suite: link diagnostics also work without a display server.
     from PySide6.QtCore import QCoreApplication, QEvent
@@ -178,8 +179,16 @@ def run_product(
                 window.ble_panel.connect_button.click()
             wait(lambda: window.ble_panel.connect_button.text() == "断开", timeout=60)
 
-        for label in ("continuous", "fast_transition", "fixed_window"):
-            with evidence.phase("product_" + label) as phase:
+        modes = ("whole_hand", "finger_wrist") if motion_modes == "both" else (
+            config.discrete.motion_mode,
+        )
+        sessions = [("continuous", None)] + [
+            (label, motion) for motion in modes for label in ("fast_transition", "fixed_window")
+        ]
+        for label, motion in sessions:
+            suffix = "_" + motion if motion_modes == "both" and motion else ""
+            with evidence.phase("product_" + label + suffix) as phase:
+                phase["motion_mode"] = motion
                 previous = latest.get((ProcessRole.P4_STORAGE, StatusEventType.SESSION_STOPPED), {})
                 p4_before = (
                     previous.get("queue_accounting", {})
@@ -191,6 +200,12 @@ def run_product(
                     task.mode.findData("continuous" if label == "continuous" else "discrete")
                 )
                 if label != "continuous":
+                    task.motion_mode.setCurrentIndex(task.motion_mode.findData(motion))
+                    instruction = ("整手左右或前后平移后停稳" if motion == "whole_hand"
+                                   else "弯曲手指或转动手腕后停稳")
+                    task.catalog.update_label(1, name=instruction)
+                    task.catalog.apply_to_config(task.config)
+                    print(f"{label} / {instruction}：第1项做动作，第2项保持静止。", flush=True)
                     task.sub_mode.setCurrentIndex(task.sub_mode.findData(label))
                     task.trial_count.setValue(2)
                     task.strategy.setCurrentIndex(task.strategy.findData("sequential"))
@@ -252,12 +267,12 @@ def run_product(
                 evidence.report["artifacts"].append(artifact)
                 if not all(artifact["checks"].values()):
                     raise AcceptanceFailure(
-                        "artifact_invalid", "Bundle structure or counters differ"
+                        "artifact_invalid", "Bundle structure, timestamps or counters differ"
                     )
 
         if keep_open:
             print(
-                "三份采集包已生成。可在“实验数据”中登录、上传和打开回放；关闭窗口结束并保存报告。",
+                "采集包已生成。可在“实验数据”中登录、上传和打开回放；关闭窗口结束并保存报告。",
                 flush=True,
             )
             # Qt keeps polling acquisition and uploads while the operator uses the normal UI.

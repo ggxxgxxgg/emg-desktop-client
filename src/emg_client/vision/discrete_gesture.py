@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -436,6 +436,7 @@ class DiscreteGestureEvent:
     sub_mode: str = "fast_transition"
     asset_path: str | None = None
     augmented: bool = False
+    motion_diagnostics: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if isinstance(self.detection_status, DiscreteDetectionStatus):
@@ -508,6 +509,7 @@ class DiscreteGestureEvent:
                 str(raw["asset_path"]) if raw.get("asset_path") is not None else None
             ),
             augmented=bool(raw.get("augmented", False)),
+            motion_diagnostics=dict(raw.get("motion_diagnostics", {})),
         )
 
 

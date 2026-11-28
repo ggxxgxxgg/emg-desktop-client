@@ -74,6 +74,7 @@ class HandLandmarkFrame:
     inference_latency_ms: float
     quality: CaptureQuality = field(default_factory=CaptureQuality.no_hand)
     augmented: bool = False
+    motion_diagnostics: dict[str, Any] | None = None
 
     def should_write_csv_row(self) -> bool:
         """Continuous mode skips no-hand frames (no empty rows or forward-filling)."""
@@ -110,6 +111,7 @@ class HandLandmarkFrame:
             "inference_latency_ms": self.inference_latency_ms,
             "quality": self.quality.to_dict(),
             "augmented": self.augmented,
+            "motion_diagnostics": self.motion_diagnostics,
         }
 
 

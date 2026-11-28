@@ -100,7 +100,9 @@ def test_retained_link_loss_cannot_trigger_a_second_product_connection(tmp_path)
     assert transport.connect_call_count == 1 and not runtime.session_active
 
 
-@pytest.mark.parametrize("case", ["success", "services", "phase1", "drop", "cancel"])
+@pytest.mark.parametrize(
+    "case", ["success", "services", "phase1", "drop", "cancel", "motion_modes"],
+)
 def test_four_process_probe_product_stays_on_one_link_and_preserves_failure(tmp_path, case):
     guard = tmp_path / "guard"
     guard.mkdir()
@@ -147,32 +149,48 @@ if os.environ["CASE"] == "cancel":
 ''')
     repo = Path(__file__).resolve().parents[1]
     out = tmp_path / "reports"
+    extra_args = ["--motion-modes", "both"] if case == "motion_modes" else []
     result = subprocess.run([
         sys.executable, str(repo / "scripts/ble_acceptance.py"), "--mode", "mock",
         "--suite", "product", "--probe-before-product", "--close-after-product",
-        "--tick-unit", "us", "--output-root", str(out),
+        "--tick-unit", "us", "--output-root", str(out), *extra_args,
     ], env={**os.environ, "CASE": case, "QT_QPA_PLATFORM": "offscreen",
             "PYTHONPATH": os.pathsep.join((str(guard), str(repo / "src")))},
         capture_output=True, text=True, timeout=60)
     (path,) = out.glob("*/report.json")
     report = json.loads(path.read_text())
-    assert result.returncode == (0 if case == "success" else 2), result.stdout + result.stderr
+    expected_exit = 0 if case in ("success", "motion_modes") else 2
+    assert result.returncode == expected_exit, result.stdout + result.stderr
     assert report["simulated"] and report["hardware_acceptance"] == "not_evaluated"
     assert report["cleanup"]["workers"] == {"P2-EMG": 0, "P3-VISION": 0, "P4-STORAGE": 0}
     final = report["same_connection_acceptance"]["p2_final"]
     assert not final["is_connected"]
     assert final["ble_link_diagnostics"]["reconnect_attempt_count"] == 0
-    if case == "success":
+    if case in ("success", "motion_modes"):
+        sessions = 5 if case == "motion_modes" else 3
         assert report["outcome"] == "completed"
         assert report["same_connection_acceptance"]["status"] == "same_connection_evidence_complete"
-        assert len(report["artifacts"]) == 3
+        assert len(report["artifacts"]) == sessions
+        if case == "motion_modes":
+            phases = [p for p in report["phases"] if p.get("motion_mode")]
+            assert [p["motion_mode"] for p in phases] == [
+                "whole_hand", "whole_hand", "finger_wrist", "finger_wrist",
+            ]
+            from zipfile import ZipFile
+            for phase, artifact in zip(phases, report["artifacts"][1:], strict=True):
+                with ZipFile(artifact["path"]) as bundle:
+                    lines = bundle.read("motion_diagnostics.jsonl").splitlines()
+                    assert lines
+                    assert all(json.loads(row)["motion_mode"] == phase["motion_mode"]
+                               for row in lines)
         for artifact in report["artifacts"]:
             assert all(artifact["checks"].values())
             assert artifact["quality"]["source_kind"] == "mock"
             assert artifact["csv_rows"]["emg.csv"] > 0
         diagnostics = final["ble_link_diagnostics"]
         assert diagnostics["cmd7_load_config_sent_count"] == 1
-        assert diagnostics["cmd3_start_sent_count"] == diagnostics["cmd5_stop_sent_count"] == 3
+        assert diagnostics["cmd3_start_sent_count"] == sessions
+        assert diagnostics["cmd5_stop_sent_count"] == sessions
         events = [json.loads(line) for line in
                   (path.parent / "gatt-timeline.jsonl").read_text().splitlines()]
         names = [item["event"] for item in events]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -163,6 +164,11 @@ class DiscreteCollectionConfig:
     """Configuration for discrete gesture state machine (DEC-001) and session bounds (CTX-008)."""
 
     sub_mode: str = "fast_transition"
+    motion_mode: str = "finger_wrist"
+    finger_motion_on: float = 0.067
+    finger_motion_off: float = 0.036
+    image_motion_on: float = 0.15
+    image_motion_off: float = 0.08
     start_pause_sec: float = 1.0
     prepare_countdown_sec: float = 3.0
     action_window_sec: float = 3.0
@@ -173,6 +179,16 @@ class DiscreteCollectionConfig:
     labels: list[GestureLabelItem] = field(default_factory=_default_gesture_labels)
 
     def validate(self) -> None:
+        if self.motion_mode not in {"finger_wrist", "whole_hand"}:
+            raise ConfigValidationError("discrete.motion_mode must be finger_wrist or whole_hand")
+        for prefix in ("finger", "image"):
+            on, off = getattr(self, f"{prefix}_motion_on"), getattr(self, f"{prefix}_motion_off")
+            if not (math.isfinite(on) and math.isfinite(off) and 0.001 <= off < on <= 10
+                    and math.isclose(on, round(on, 3), abs_tol=1e-10)
+                    and math.isclose(off, round(off, 3), abs_tol=1e-10)):
+                raise ConfigValidationError(
+                    f"{prefix} motion thresholds require 0.001 <= off < on <= 10, 3 decimals"
+                )
         if self.sub_mode not in VALID_DISCRETE_SUB_MODES:
             raise ConfigValidationError(
                 f"Invalid discrete.sub_mode={self.sub_mode!r}; "

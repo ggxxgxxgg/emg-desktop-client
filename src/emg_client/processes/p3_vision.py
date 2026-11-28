@@ -558,21 +558,6 @@ class P3VisionRuntime:
 
     def _on_landmark_result(self, frame: HandLandmarkFrame) -> None:
         with self._queue_lock:
-            if self._vision_data_queue is not None:
-                try:
-                    self._vision_data_queue.put_nowait(frame)
-                    self.data_accounting.record_put_success(1)
-                    if frame.should_write_csv_row():
-                        self.tracked_frame_accounting.record_put_success(1)
-                except queue.Full:
-                    self.data_accounting.record_put_drop(1)
-                    if frame.should_write_csv_row():
-                        self.tracked_frame_accounting.record_put_drop(1)
-            else:
-                self.data_accounting.record_put_success(1)
-                if frame.should_write_csv_row():
-                    self.tracked_frame_accounting.record_put_success(1)
-
             if self._collection_mode == "discrete" and self._discrete_state_machine.is_active:
                 _snap, _sample, emitted_event = (
                     self._discrete_state_machine.process_landmark_frame(frame)
@@ -591,6 +576,21 @@ class P3VisionRuntime:
                             self.discrete_event_accounting.record_put_drop(1)
                     else:
                         self.discrete_event_accounting.record_put_success(1)
+
+            if self._vision_data_queue is not None:
+                try:
+                    self._vision_data_queue.put_nowait(frame)
+                    self.data_accounting.record_put_success(1)
+                    if frame.should_write_csv_row():
+                        self.tracked_frame_accounting.record_put_success(1)
+                except queue.Full:
+                    self.data_accounting.record_put_drop(1)
+                    if frame.should_write_csv_row():
+                        self.tracked_frame_accounting.record_put_drop(1)
+            else:
+                self.data_accounting.record_put_success(1)
+                if frame.should_write_csv_row():
+                    self.tracked_frame_accounting.record_put_success(1)
 
             if self._vision_gui_queue is not None:
                 self._enqueue_latest_gui_update({
