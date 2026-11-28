@@ -51,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--hci-monitor",
         action="store_true",
-        help="Real Linux: capture before scanning; link adds a second window after readiness",
+        help="Real Linux: capture before scanning; link adds recovery unless --skip-disconnect",
     )
     parser.add_argument("--duration-seconds", type=positive_seconds, default=300)
     parser.add_argument("--restart-seconds", type=positive_seconds, default=10)
@@ -113,8 +113,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--scan-adapter requires Linux scan/connect/link and an hciN name")
     if args.hci_monitor:
         if (args.mode != "real" or args.suite not in ("scan", "connect", "link")
-                or not linux_host or (args.skip_disconnect and args.suite == "link")):
-            parser.error("--hci-monitor requires real Linux scan/connect or link with recovery")
+                or not linux_host):
+            parser.error("--hci-monitor requires real Linux scan/connect/link")
         args.scan_adapter = args.scan_adapter or "hci0"
     options = LinkOptions(
         **{name: getattr(args, name) for name in LinkOptions.__dataclass_fields__}
@@ -136,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
     monitor = None
     initial_monitor = None
     try:
+        if args.suite == "link" and args.skip_disconnect:
+            evidence.report["recovery_validation"] = "skipped_by_operator"
         if args.mode == "real" and linux_host:
             evidence.report["host_bluetooth"] = host_bluetooth_snapshot()
             evidence.save()
@@ -147,10 +149,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.suite == "connect":
                 # Include native connect + MTU query; HciMonitor adds a cleanup margin.
                 capture_seconds += BleDeviceConfig().connect_timeout_ms / 1000.0 + 5
-            monitor = HciMonitor(evidence.path, args.scan_adapter, capture_seconds)
-            evidence.report["hci_scope"] = {
-                "scan": "scan", "connect": "initial_connection", "link": "controlled_disconnect",
-            }[args.suite]
+            if initial_scope or not args.skip_disconnect:
+                monitor = HciMonitor(evidence.path, args.scan_adapter, capture_seconds)
+                evidence.report["hci_scope"] = {
+                    "scan": "scan", "connect": "initial_connection",
+                    "link": "controlled_disconnect",
+                }[args.suite]
             if initial_scope:
                 print("准备只读 HCI 抓包（需本终端先 sudo -v）；就绪后才启动扫描。", flush=True)
                 monitor.start()
@@ -158,12 +162,15 @@ def main(argv: list[str] | None = None) -> int:
             elif args.suite == "link":
                 directory = evidence.path / "hci-initial"
                 directory.mkdir()
-                # Cover both starts, normal stop and readiness stop; no monitor runs
-                # during an arbitrary operator wait. Recovery uses its own window.
+                # Cover starts/stops, including failures. Stop-only diagnostics keep
+                # this capture through cleanup; recovery stops it before operator input.
                 budget = (args.scan_seconds + args.duration_seconds + args.stop_seconds
                           + args.restart_seconds + 120)
                 initial_monitor = HciMonitor(directory, args.scan_adapter, budget)
-                evidence.report["hci_initial_scope"] = "scan_through_readiness_stop"
+                evidence.report["hci_initial_scope"] = (
+                    "scan_through_final_stop" if args.skip_disconnect
+                    else "scan_through_readiness_stop"
+                )
                 print("准备首次采集窗口的只读 HCI 抓包；就绪后才启动扫描。", flush=True)
                 initial_monitor.start()
                 evidence.event("hci_initial_monitor_ready", controller=args.scan_adapter)
@@ -183,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
             outcome = "gatt_connected"
         elif args.suite in ("all", "link"):
             kwargs = ({"recovery_monitor": monitor, "initial_monitor": initial_monitor}
-                      if monitor is not None else {})
+                      if monitor is not None or initial_monitor is not None else {})
             device_id = LinkAcceptance(options, evidence, **kwargs).run()
         if args.suite in ("all", "product"):
             from emg_client.acceptance.product import run_product
