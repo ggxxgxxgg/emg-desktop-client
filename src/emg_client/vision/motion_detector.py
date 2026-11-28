@@ -66,6 +66,8 @@ class MotionWindowResult:
     sample_count: int
     uncertain: bool = False
     unconfirmed_candidates: int = 0
+    rejected_transients: int = 0
+    ambiguous_candidates: int = 0
     invalid_samples: int = 0
     valid_observation_ms: float = 0.0
     def to_dict(self) -> dict[str, Any]:
@@ -161,6 +163,8 @@ class DtNormalizedMotionDetector:
         self._quiet_start_ns: int | None = None
         self._pending_offset_ns: int | None = None
         self._unconfirmed_candidates = 0
+        self._rejected_transients = 0
+        self._ambiguous_candidates = 0
         self._invalid_samples = 0
         self._valid_observation_ns = 0
         self._first_valid_host_ns: int | None = None
@@ -241,6 +245,7 @@ class DtNormalizedMotionDetector:
         return {
             "motion_mode": self.motion_mode, "metric_unit": self.metric_unit,
             "algorithm": "directional_ema_confirmed_motion_v2",
+            "rejection_policy": "resolved_short_candidates_are_not_uncertainty_v1",
             "onset_evidence": "continuous_threshold_and_net_displacement",
             "offset_evidence": "continuous_raw_and_smoothed_stillness",
             "threshold_on": self._threshold_on_m_s, "threshold_off": self._threshold_off_m_s,
@@ -381,6 +386,12 @@ class DtNormalizedMotionDetector:
                 else:
                     if self._candidate_start_ns is not None:
                         self._unconfirmed_candidates += 1
+                        if self._candidate_duration_ms < self._min_motion_duration_ns / 1e6:
+                            # A normally ended candidate below the duration requirement is
+                            # resolved by that rule, not a missing/contradictory observation.
+                            self._rejected_transients += 1
+                        else:
+                            self._ambiguous_candidates += 1
                     self._clear_candidate()
             elif self._current_state == MotionState.MOVING:
                 # Signed EMA crosses zero during reversals; raw speed must also be low.
@@ -498,7 +509,7 @@ class DtNormalizedMotionDetector:
         )
         insufficient = (
             missing_prefix or
-            self._candidate_start_ns is not None or self._unconfirmed_candidates > 0
+            self._candidate_start_ns is not None or self._ambiguous_candidates > 0
             or self._invalid_samples > 0
             or self._valid_observation_ns < (
                 self._min_motion_duration_ns + self._min_still_duration_ns
@@ -517,6 +528,8 @@ class DtNormalizedMotionDetector:
             sample_count=self._sample_count,
             uncertain=uncertain,
             unconfirmed_candidates=self._unconfirmed_candidates,
+            rejected_transients=self._rejected_transients,
+            ambiguous_candidates=self._ambiguous_candidates,
             invalid_samples=self._invalid_samples,
             valid_observation_ms=self._valid_observation_ns / 1e6,
         )
@@ -537,6 +550,8 @@ class DtNormalizedMotionDetector:
         self._quiet_start_ns = None
         self._pending_offset_ns = None
         self._unconfirmed_candidates = 0
+        self._rejected_transients = 0
+        self._ambiguous_candidates = 0
         self._invalid_samples = 0
         self._valid_observation_ns = 0
         self._first_valid_host_ns = None

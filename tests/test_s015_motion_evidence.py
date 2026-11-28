@@ -223,3 +223,54 @@ def test_unobserved_prefix_cannot_be_labeled_no_motion():
         sm.update((0, 0, 0), 2_000_000_000 + round(i / 30 * 1e9))
     assert sm.events[0].detection_status == "uncertain"
     assert not sm.events[0].should_write_csv_row()
+
+
+def test_finished_short_candidate_is_rejected_not_unresolved():
+    det = DtNormalizedMotionDetector(ema_tau_s=0.001)
+    for i in range(60):
+        det.update((0.1 if i >= 10 else 0, 0, 0), round(i / 30 * 1e9))
+    result = det.get_window_result()
+    assert not result.latched and result.active_onset_host_mono_ns is None
+    assert result.unconfirmed_candidates == 1
+    assert not result.uncertain
+    assert result.rejected_transients == 1 and result.ambiguous_candidates == 0
+
+
+def test_long_filtered_pulse_without_net_motion_remains_ambiguous():
+    det = DtNormalizedMotionDetector()
+    for i in range(60):
+        det.update((0.1 if i >= 10 else 0, 0, 0), round(i / 30 * 1e9))
+    result = det.get_window_result()
+    assert result.uncertain and not result.latched
+    assert result.ambiguous_candidates == 1
+    assert result.rejected_transients == 0
+
+
+def test_real_camera_motion_is_unchanged_and_resolved_transient_is_not_uncertain():
+    trials = json.loads(
+        gzip.decompress(
+            (Path(__file__).parent / "fixtures/s015_camera_motion.json.gz").read_bytes()
+        )
+    )
+    for trial in trials:
+        event = trial["event"]
+        settings = event["motion_diagnostics"]
+        det = DtNormalizedMotionDetector(
+            threshold_on_m_s=settings["threshold_on"],
+            threshold_off_m_s=settings["threshold_off"],
+            ema_tau_s=settings["ema_tau_s"],
+            motion_mode=settings["motion_mode"],
+        )
+        for host, feature in trial["frames"]:
+            det.update(feature, host)
+        result = det.get_window_result(
+            event["window_end_host_mono_ns"], window_start_ns=event["window_start_host_mono_ns"]
+        )
+        if event["trial_no"] == 1:
+            assert result.latched
+            assert result.onset_host_mono_ns == event["onset_host_mono_ns"]
+            assert result.offset_host_mono_ns == event["offset_host_mono_ns"]
+        else:
+            assert not result.latched and not result.uncertain
+            assert result.active_onset_host_mono_ns is None
+            assert result.rejected_transients == 1
