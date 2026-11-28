@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import threading
 import time
 import uuid
@@ -70,6 +71,21 @@ def _file_hash(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _platform_tags(tags: dict[str, str]) -> list[str]:
+    """Map optional local key/value tags to the platform's flat tag contract.
+
+    Source and session already have dedicated fields and are not duplicated as tags.
+    Preserve local values; reject unsupported entries instead of silently stripping them.
+    """
+    values = list(dict.fromkeys(f"{key.strip()}.{value.strip()}" for key, value in tags.items()))
+    if len(values) > 10:
+        raise ValueError("平台标签最多10个，请减少本地标签后上传")
+    for value in values:
+        if len(value) > 50 or not re.fullmatch(r"[A-Za-z0-9_.\-\u3400-\u9fff]+", value):
+            raise ValueError("平台标签需为50字以内的中文、字母、数字、下划线、短横线或点号")
+    return values
 
 
 class ResumableUploadWorker:
@@ -233,11 +249,7 @@ class ResumableUploadWorker:
             "mode": str(record.mode).upper(),
             "experimentName": record.session_id,
             "description": record.task,
-            "tags": [
-                f"source:{record.source}",
-                f"session:{record.session_id}",
-                *[f"{key}:{value}" for key, value in record.tags.items()],
-            ],
+            "tags": _platform_tags(record.tags),
             "source": "desktop",
             "fileFormat": "emg_session_bundle_v1",
             "bundleSchemaVersion": "1.0",

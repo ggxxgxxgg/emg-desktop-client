@@ -284,7 +284,11 @@ class AuthClient:
         headers["X-Device-Label"] = self.device_label
         tokens = self.tokens
         if tokens and tokens.access_token:
-            headers.setdefault("Authorization", f"{tokens.token_type} {tokens.access_token}")
+            # The platform returns lowercase `bearer` but its deployed filter expects
+            # the canonical header spelling. Apply this on every request, including
+            # saved sessions and refreshed tokens, without changing the stored token.
+            scheme = "Bearer" if tokens.token_type.lower() == "bearer" else tokens.token_type
+            headers.setdefault("Authorization", f"{scheme} {tokens.access_token}")
         return self._get_http().request(method, self._url(path), headers=headers, **kwargs)
 
     def _url(self, path: str) -> str:
