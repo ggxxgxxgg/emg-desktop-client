@@ -62,7 +62,8 @@ def build_emg_source_from_config(
             sample_rate_hz=emg_cfg.sample_rate_hz,
             ble_config=ble_cfg,
             ble_adapter=adapter,
-            transport=ble_transport,
+            transport=(ble_transport if ble_transport is not None else
+                       BleakGattTransport(adapter, bluez_adapter=emg_cfg.bluez_adapter)),
         )
     raise ConfigValidationError(f"Unsupported emg.source_kind: {emg_cfg.source_kind!r}")
 
@@ -107,6 +108,7 @@ class P2EmgRuntime:
         self._realtime_mock_pacing = realtime_mock_pacing
         self._segments_per_packet = segments_per_packet
         self._ble_transport = ble_transport
+        self._bluez_adapter = config.emg.bluez_adapter
         self._ble_devices: dict[str, BleDiscoveredDevice] = {}
 
         self._source: EmgDeviceSource = (
@@ -165,6 +167,7 @@ class P2EmgRuntime:
             "session_id": self._session_id,
             "source_kind": self._source.source_kind,
             "device_id": self._source.device_id,
+            "bluez_adapter": self._bluez_adapter,
             "sample_rate_hz": self._source.sample_rate_hz,
             "is_connected": self._source.is_connected,
             "is_streaming": self._source.is_streaming,
@@ -302,22 +305,37 @@ class P2EmgRuntime:
         )
         target_id = self._bundle.ble.normalize_device_id(target_id)
         current = self._source
-        if (current.source_kind, current.device_id, current.sample_rate_hz,
+        controller_changed = self._bluez_adapter != config.bluez_adapter
+        if controller_changed or (current.source_kind, current.device_id, current.sample_rate_hz,
             current.diagnostics.tick_unit) != (
             config.source_kind, target_id, config.sample_rate_hz, config.tick_unit
         ):
+            transport = None
+            if config.source_kind == "ble":
+                transport = (
+                    BleakGattTransport(self._bundle.ble, bluez_adapter=config.bluez_adapter)
+                    if controller_changed else self._get_ble_transport()
+                )
             candidate = build_emg_source_from_config(
                 config,
                 ble_adapter=self._bundle.ble,
                 realtime_pacing=self._realtime_mock_pacing,
                 segments_per_packet=self._segments_per_packet,
-                ble_transport=self._get_ble_transport() if config.source_kind == "ble" else None,
+                ble_transport=transport,
             )
-            if isinstance(candidate, BleakEmgSource):
+            if isinstance(candidate, BleakEmgSource) and not controller_changed:
                 discovered = self._ble_devices.get(candidate.device_id)
                 if discovered is not None:
                     candidate.cache_discovered_device(discovered)
             current.disconnect()
+            if controller_changed:
+                # Native device descriptors and asyncio clients belong to a controller.
+                # Never carry them from an old adapter into the newly selected one.
+                if self._ble_transport is not None:
+                    self._ble_transport.close()
+                self._ble_devices.clear()
+                self._ble_transport = transport
+                self._bluez_adapter = config.bluez_adapter
             self._source = candidate
         if self._pipeline.config != pipeline_config:
             self._pipeline.update_config(pipeline_config)
@@ -356,7 +374,9 @@ class P2EmgRuntime:
 
     def _get_ble_transport(self) -> BleGattTransport:
         if self._ble_transport is None:
-            self._ble_transport = BleakGattTransport(self._bundle.ble)
+            self._ble_transport = BleakGattTransport(
+                self._bundle.ble, bluez_adapter=self._bluez_adapter,
+            )
         return self._ble_transport
 
     def _discover_devices(self) -> list[dict[str, Any]]:

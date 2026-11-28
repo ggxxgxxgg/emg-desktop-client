@@ -4,6 +4,7 @@
     "sample_rate_hz": 2000,
     "channels": 16,
     "target_device_id": null,
+    "bluez_adapter": null,
     "bandpass_low_hz": 20.0,
     "bandpass_high_hz": 450.0,
     "bandpass_order": 4,

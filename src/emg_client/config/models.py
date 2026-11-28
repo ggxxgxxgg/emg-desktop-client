@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ class EmgConfig:
     sample_rate_hz: int = 2000
     channels: int = 16
     target_device_id: str | None = None
+    bluez_adapter: str | None = None
     tick_unit: str = "ms"
     bandpass_low_hz: float = 20.0
     bandpass_high_hz: float = 450.0
@@ -40,6 +42,11 @@ class EmgConfig:
     rectify_mode: str | None = None
 
     def validate(self) -> None:
+        if self.bluez_adapter is not None and (
+            not isinstance(self.bluez_adapter, str)
+            or not re.fullmatch(r"hci\d+", self.bluez_adapter)
+        ):
+            raise ConfigValidationError("emg.bluez_adapter must be null or an hciN name")
         if self.tick_unit not in ("ms", "us"):
             raise ConfigValidationError("emg.tick_unit must be ms or us")
         if self.source_kind not in VALID_EMG_SOURCES:

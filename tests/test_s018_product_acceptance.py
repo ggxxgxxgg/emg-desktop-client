@@ -50,6 +50,8 @@ def test_mock_cli_four_process_bundles_and_read_only_review(tmp_path):
         "--output-root",
         str(output),
     ]
+    if sys.platform.startswith("linux"):
+        command.extend(["--scan-adapter", "hci1"])
     result = subprocess.run(
         command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=100, check=False
     )
@@ -58,6 +60,8 @@ def test_mock_cli_four_process_bundles_and_read_only_review(tmp_path):
     assert result.returncode == 0, (result.stdout, result.stderr, report["errors"])
     assert report["outcome"] == "completed" and report["simulated"]
     assert report["product_config"]["emg"]["tick_unit"] == "us"
+    if sys.platform.startswith("linux"):
+        assert report["product_config"]["emg"]["bluez_adapter"] == "hci1"
     assert len(report["artifacts"]) == 3
     assert [a["manifest"]["mode"] for a in report["artifacts"]] == [
         "continuous",
@@ -76,6 +80,8 @@ def test_mock_cli_four_process_bundles_and_read_only_review(tmp_path):
     assert len(product_phases) == 3
     for phase in product_phases:
         assert phase["p2_enqueued_delta"] == phase["p4_consumed_delta"] > 0
+        if sys.platform.startswith("linux"):
+            assert phase["p2_start"]["bluez_adapter"] == "hci1"
     assert report["cleanup"]["workers"] == {"P2-EMG": 0, "P3-VISION": 0, "P4-STORAGE": 0}
     assert list((report_path.parent / "process-logs").glob("*.log"))
     review = subprocess.run(

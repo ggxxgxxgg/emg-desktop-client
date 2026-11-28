@@ -24,6 +24,7 @@ def run_product(
     device_id: str | None,
     sample_rate: int,
     tick_unit: str = "ms",
+    scan_adapter: str | None = None,
     config_path: Path | None = None,
     continuous_seconds: float = 15,
     keep_open: bool = False,
@@ -42,6 +43,8 @@ def run_product(
     config.emg.target_device_id = None if mode == "mock" else device_id
     config.emg.sample_rate_hz = sample_rate
     config.emg.tick_unit = tick_unit
+    if scan_adapter is not None:
+        config.emg.bluez_adapter = scan_adapter
     config.vision.shm_preview_name = "acceptance_" + evidence.path.name.replace("-", "_")
     config.vision.record_raw_video = False
     config.discrete.labels = [

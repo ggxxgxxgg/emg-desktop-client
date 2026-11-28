@@ -47,7 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tick-unit", choices=("ms", "us"), default="ms",
                         help="FAD3 wire timestamp unit; new CQUT BCI firmware uses us")
     parser.add_argument("--scan-seconds", type=positive_seconds, default=30)
-    parser.add_argument("--scan-adapter", help="Linux scan/connect/link: controller such as hci0")
+    parser.add_argument("--scan-adapter", help="Linux BLE controller for all suites, e.g. hci0")
     parser.add_argument(
         "--hci-monitor",
         action="store_true",
@@ -106,11 +106,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "real" and args.suite == "product" and not args.device_id:
         parser.error("real product suite requires --device-id (from the link report)")
     if args.scan_adapter and (
-        args.suite not in ("scan", "connect", "link")
-        or not linux_host
+        not linux_host
         or not re.fullmatch(r"hci\d+", args.scan_adapter)
     ):
-        parser.error("--scan-adapter requires Linux scan/connect/link and an hciN name")
+        parser.error("--scan-adapter requires Linux and an hciN name")
     if args.hci_monitor:
         if (args.mode != "real" or args.suite not in ("scan", "connect", "link")
                 or not linux_host):
@@ -201,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
                 device_id=device_id,
                 sample_rate=args.sample_rate,
                 tick_unit=args.tick_unit,
+                scan_adapter=args.scan_adapter,
                 config_path=args.config,
                 continuous_seconds=args.product_seconds or (0.5 if args.mode == "mock" else 15),
                 keep_open=args.mode == "real" and not args.close_after_product,
