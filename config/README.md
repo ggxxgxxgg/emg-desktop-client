@@ -19,6 +19,15 @@ hardware acceptance. For operator-run Linux product diagnostics, combine
 without an unbounded upload/UI wait. This requires the existing `sudo -v`
 authorization for `btmon` and never changes PHY, drivers, or controller defaults.
 
+The cloud HTTP client is created on first network use, so proxy or certificate
+configuration errors cannot block local acquisition. Cloud operations retain
+HTTPX's environment proxy/TLS handling and report initialization failures in
+the platform UI; the application does not rewrite proxy variables or silently
+fall back to a direct connection. In particular, HTTPX 0.28.1 does not accept
+the generic `socks://` scheme. Supported SOCKS configurations also require
+HTTPX's optional SOCKS dependency. These settings can be corrected separately
+when enabling platform login/upload; they are not required for local capture.
+
 The `data_root_dir` value may contain spaces or non-ASCII characters. Model
 assets are loaded through `model_asset_buffer`, so a configured model path does
 not depend on an ASCII-only filesystem path.

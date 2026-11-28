@@ -99,7 +99,12 @@ def _default_credentials() -> CredentialStore:
 
 
 class AuthClient:
-    """Platform API client with single-flight refresh and device identity headers."""
+    """Lazy platform API client with single-flight refresh and device identity headers.
+
+    Local collection must not depend on usable proxy/TLS configuration. Construct
+    HTTP resources only for a cloud operation and preserve HTTPX's environment
+    policy; invalid configuration never silently switches to direct networking.
+    """
 
     def __init__(
         self,
@@ -116,11 +121,31 @@ class AuthClient:
         self.device_label = device_label.strip() or "emg-desktop-client"
         self.credentials = credentials or _default_credentials()
         self.credential_service = credential_service
-        self._http = http_client or httpx.Client(transport=transport, timeout=30.0)
+        self._http = http_client
+        self._transport = transport
+        self._http_lock = threading.Lock()
+        self._closed = False
         self._tokens: AuthTokens | None = None
         self._token_version = 0
         self._refresh_lock = threading.Condition(threading.RLock())
         self._refreshing = False
+
+    def _get_http(self) -> httpx.Client:
+        with self._http_lock:
+            if self._closed:
+                raise ApiError(0, "平台网络客户端已关闭", code="CLIENT_CLOSED")
+            if self._http is None:
+                try:
+                    self._http = httpx.Client(transport=self._transport, timeout=30.0)
+                except (ValueError, ImportError, OSError):
+                    # Exception text may contain proxy credentials. Show an actionable
+                    # configuration error without exposing URLs or bypassing the proxy.
+                    raise ApiError(
+                        0, "平台网络客户端初始化失败：请检查代理地址格式、代理依赖或证书设置。"
+                           "本地采集仍可使用。",
+                        code="NETWORK_CONFIGURATION_INVALID",
+                    ) from None
+            return self._http
 
     @property
     def tokens(self) -> AuthTokens | None:
@@ -151,7 +176,7 @@ class AuthClient:
             return None
 
     def login(self, username: str, password: str) -> AuthTokens:
-        response = self._http.request(
+        response = self._get_http().request(
             "POST", self._url("/auth/login"), json={"username": username, "password": password},
             headers={"X-Device-Label": self.device_label},
         )
@@ -194,7 +219,14 @@ class AuthClient:
         self.request("DELETE", f"/users/me/devices/{token_id}")
 
     def close(self) -> None:
-        self._http.close()
+        with self._http_lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._http is not None:
+                self._http.close()
+            elif self._transport is not None:
+                self._transport.close()
 
     def refresh(self, *, observed_version: int | None = None) -> AuthTokens:
         with self._refresh_lock:
@@ -215,7 +247,7 @@ class AuthClient:
                 raise ApiError(401, "No saved refresh token", code="TOKEN_MISSING")
             self._refreshing = True
         try:
-            response = self._http.request(
+            response = self._get_http().request(
                 "POST", self._url("/auth/refresh"),
                 json={"refresh_token": current.refresh_token},
                 headers={"X-Device-Label": self.device_label},
@@ -253,7 +285,7 @@ class AuthClient:
         tokens = self.tokens
         if tokens and tokens.access_token:
             headers.setdefault("Authorization", f"{tokens.token_type} {tokens.access_token}")
-        return self._http.request(method, self._url(path), headers=headers, **kwargs)
+        return self._get_http().request(method, self._url(path), headers=headers, **kwargs)
 
     def _url(self, path: str) -> str:
         return f"{self.base_url}/{path.lstrip('/')}"

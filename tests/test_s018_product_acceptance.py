@@ -29,6 +29,10 @@ def test_mock_cli_four_process_bundles_and_read_only_review(tmp_path):
         QT_QPA_PLATFORM="offscreen",
         PYTHONPATH=os.pathsep.join((str(guard), str(repo / "src"))),
     )
+    # Reproduce the operator's shell environment in every spawned process.
+    # Offline collection must not construct the cloud HTTP client at startup.
+    env["ALL_PROXY"] = "socks://127.0.0.1:7897/"
+    env["all_proxy"] = "socks://127.0.0.1:7897/"
     output = tmp_path / "reports with spaces"
     command = [
         sys.executable,
