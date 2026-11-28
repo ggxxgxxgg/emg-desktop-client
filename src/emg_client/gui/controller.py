@@ -61,6 +61,13 @@ class WorkbenchController(QObject):
         self._camera_scan: Future | None = None
         self._settings_write: Future | None = None
         self._settings_dirty = False
+        self._motion_defaults = self.config.discrete.motion_settings()
+        self._motion_defaults_saved = dict(self._motion_defaults)
+        self._settings_snapshot_motion: dict | None = None
+        self._motion_save_pending = False
+        self._motion_save_inflight = False
+        self._motion_request: str | None = None
+        self._motion_sent: dict | None = None
         self._ready = False
         self._failed_roles: set[Role] = set()
         self._closing = False
@@ -88,6 +95,10 @@ class WorkbenchController(QObject):
         self._filter_timer.setInterval(60)
         self._filter_timer.setSingleShot(True)
         self._filter_timer.timeout.connect(self._send_filter)
+        self._motion_timer = QTimer(self)
+        self._motion_timer.setSingleShot(True)
+        self._motion_timer.setInterval(5000)
+        self._motion_timer.timeout.connect(self._motion_update_timeout)
 
         window.changed.connect(self._settings_changed)
         window.processing_panel.update_requested.connect(self._queue_filter)
@@ -96,6 +107,8 @@ class WorkbenchController(QObject):
         window.camera_panel.scan_requested.connect(self._discover_cameras)
         window.task_panel.start_requested.connect(self.start_session)
         window.task_panel.stop_requested.connect(self.stop_session)
+        window.task_panel.motion_section.apply_requested.connect(self._apply_motion)
+        window.task_panel.motion_section.save_requested.connect(self._save_motion_defaults)
         window.closing.connect(self.close)
         window.ble_panel.sample_rate_changed.connect(self.window.waveform_monitor.set_sample_rate)
         self._refresh_controls()
@@ -151,6 +164,7 @@ class WorkbenchController(QObject):
             if isinstance(update, HandLandmarkFrame):
                 self.window.camera_monitor.set_landmarks(update)
             elif isinstance(update, dict):
+                self.window.task_panel.motion_section.show_feedback(update.get("motion_feedback"))
                 frame = update.get("landmark_frame")
                 if isinstance(frame, HandLandmarkFrame):
                     self.window.camera_monitor.set_landmarks(frame)
@@ -168,9 +182,64 @@ class WorkbenchController(QObject):
         if self._settings_write is not None:
             return
         self._settings_dirty = False
+        snapshot = self.config.to_dict()
+        snapshot["discrete"].update(self._motion_defaults)
+        self._settings_snapshot_motion = dict(self._motion_defaults)
+        self._motion_save_inflight = self._motion_save_pending
+        self._motion_save_pending = False
         self._settings_write = self._background.submit(
-            _save_settings, self.settings_path, self.config.to_dict(),
+            _save_settings, self.settings_path, snapshot,
         )
+
+    def _apply_motion(self, values: dict) -> None:
+        panel = self.window.task_panel.motion_section
+        try:
+            self.config.discrete.with_motion_settings(values)
+            if self._state == "idle":
+                for key, value in values.items():
+                    setattr(self.config.discrete, key, value)
+                panel.status.setText("已应用，下次采集使用；尚未保存为默认值。")
+                return
+            if self._state != "active" or self._closing or self._motion_request:
+                panel.status.setText("正在处理采集或参数更新，请稍候。")
+                return
+            request = self._request(Role.P3_VISION, Command.UPDATE_CONFIG, {
+                "session_id": self._session["session_id"], "motion_settings": values,
+            })
+        except (ValueError, TypeError, RuntimeError, queue.Full) as exc:
+            panel.status.setText(f"参数未应用：{exc}")
+            return
+        self._motion_request = request
+        self._motion_sent = dict(values)
+        self._motion_timer.start()
+        panel.apply_button.setEnabled(False)
+        panel.status.setText("正在应用，等待采集进程确认…")
+
+    def _motion_update_timeout(self) -> None:
+        self._pending.pop(self._motion_request, None)
+        self._motion_request = None
+        self._motion_sent = None
+        panel = self.window.task_panel.motion_section
+        panel.apply_button.setEnabled(True)
+        panel.status.setText("未收到参数确认，请检查下方实际生效值后重新应用。")
+
+    def _save_motion_defaults(self, values: dict) -> None:
+        panel = self.window.task_panel.motion_section
+        if self.settings_path is None:
+            panel.status.setText("此测试入口不保存默认值，请使用正常客户端或调参入口。")
+            return
+        try:
+            self.config.discrete.with_motion_settings(values)
+        except (TypeError, ValueError) as exc:
+            panel.status.setText(f"默认值未保存：{exc}")
+            return
+        self._motion_defaults = dict(values)
+        self._motion_save_pending = True
+        self._settings_dirty = True
+        panel.save_button.setEnabled(False)
+        panel.status.setText("正在保存默认值…")
+        self._save_timer.stop()
+        self._save()
 
     def _discover_cameras(self) -> None:
         if self._camera_scan is None and not self._closing:
@@ -299,7 +368,10 @@ class WorkbenchController(QObject):
             "abort_session": self._abort,
             "emg_quality_metrics": emg.get("quality_metrics"),
             "filter_epochs": emg.get("filter_epochs"),
-            "vision_diagnostics": vision.get("diagnostics"),
+            "vision_diagnostics": {
+                **(vision.get("diagnostics") or {}),
+                "motion_config_at_stop": vision.get("motion_config"),
+            },
             "video_recording": vision.get("video_recording"),
             "offline_backfill": vision.get("offline_backfill"),
             "backfill_frames_path": vision.get("backfill_frames_path"),
@@ -313,6 +385,13 @@ class WorkbenchController(QObject):
 
     def _return_to_idle(self) -> None:
         self._storage_finalizing = False
+        self._motion_timer.stop()
+        if self._motion_request:
+            self.window.task_panel.motion_section.status.setText("采集已结束，请重新应用参数。")
+            self._motion_request = None
+            self._motion_sent = None
+        self.window.task_panel.motion_section.apply_button.setEnabled(True)
+        self.window.task_panel.motion_section.feedback.setText("采集已停止。")
         self._state = "idle"
         self.window.cloud_upload_manager.set_collection_active(False)
         self._refresh_controls()
@@ -321,6 +400,26 @@ class WorkbenchController(QObject):
         self.status_received.emit(status)
         role, event, payload = status.source_role, status.event_type, status.payload
         request = self._pending.get(status.correlation_id)
+        if self._motion_request and status.correlation_id == self._motion_request:
+            self._motion_timer.stop()
+            panel = self.window.task_panel.motion_section
+            if event == Event.CONFIG_UPDATED and payload.get("session_id") == self._session.get(
+                "session_id"
+            ):
+                applied = payload.get("motion_config", {})
+                if applied.get("settings") == self._motion_sent:
+                    for key, value in self._motion_sent.items():
+                        setattr(self.config.discrete, key, value)
+                    panel.status.setText(
+                        f"参数 #{applied['revision']} 已即时生效；当前未完成检测已重置。"
+                    )
+                else:
+                    panel.status.setText("进程返回的参数不一致，请重新应用。")
+            else:
+                panel.status.setText(f"参数未应用：{payload.get('error', '会话已结束')}")
+            self._motion_request = None
+            self._motion_sent = None
+            panel.apply_button.setEnabled(True)
         # Producers report a stop error before their final drained snapshot. Keep
         # the request until SESSION_STOPPED so P4 can save the received data.
         if not (event == Event.ERROR and request == Command.STOP_SESSION
@@ -336,6 +435,7 @@ class WorkbenchController(QObject):
             drops = payload.get("sample_accounting", {}).get("drop_overflow", 0)
             self.window.drop_badge.set_value(str(drops), "warning" if drops else "neutral")
         if role == Role.P3_VISION and "diagnostics" in payload:
+            self.window.task_panel.motion_section.show_feedback(payload.get("motion_feedback"))
             self.window.camera_panel.update_status(payload)
             self.window.camera_monitor.set_discrete_snapshot(payload.get("discrete_snapshot"))
             fps = payload["diagnostics"].get("capture_fps", 0.0)
@@ -451,8 +551,21 @@ class WorkbenchController(QObject):
             try:
                 self._settings_write.result()
             except OSError as exc:
+                if self._motion_save_inflight:
+                    if not self._motion_save_pending:
+                        self._motion_defaults = dict(self._motion_defaults_saved)
+                    self.window.task_panel.motion_section.status.setText(f"默认值保存失败：{exc}")
                 self.window.show_notice(f"保存设置失败。{exc}", error=True)
                 _LOG.warning("Failed to save settings: %s", exc)
+            else:
+                self._motion_defaults_saved = dict(self._settings_snapshot_motion)
+                if self._motion_save_inflight:
+                    self.window.task_panel.motion_section.status.setText(
+                        f"默认值已保存，重启沿用。文件：{self.settings_path}"
+                    )
+            if self._motion_save_inflight:
+                self.window.task_panel.motion_section.save_button.setEnabled(True)
+                self._motion_save_inflight = False
             self._settings_write = None
             if self._closing or not self._save_timer.isActive():
                 self._save()

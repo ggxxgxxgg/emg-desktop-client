@@ -201,6 +201,7 @@ def run_product(
                 )
                 if label != "continuous":
                     task.motion_mode.setCurrentIndex(task.motion_mode.findData(motion))
+                    task.motion_section.apply_button.click()
                     instruction = ("整手左右或前后平移后停稳" if motion == "whole_hand"
                                    else "弯曲手指或转动手腕后停稳")
                     task.catalog.update_label(1, name=instruction)

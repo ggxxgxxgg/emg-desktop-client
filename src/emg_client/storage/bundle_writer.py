@@ -605,7 +605,11 @@ class SessionBundleWriter:
         self._ensure_started()
         self._vision_frames_received += 1
         self._record_landmark_stats(frame)
-        if self._motion_fh is not None and frame.motion_diagnostics is not None:
+        if frame.motion_diagnostics is not None:
+            if self._motion_fh is None:
+                self._motion_fh = (self._partial_dir / "motion_diagnostics.jsonl").open(
+                    "w", encoding="utf-8", buffering=65536,
+                )
             self._motion_fh.write(json.dumps({
                 "seq": frame.seq_num, "host_mono_ns": frame.t_host_mono_ns,
                 **frame.motion_diagnostics,
@@ -1025,7 +1029,7 @@ class SessionBundleWriter:
                 )
             )
 
-        if self._mode == "discrete":
+        if (self._partial_dir / "motion_diagnostics.jsonl").exists():
             size, sha = compute_file_sha256(self._partial_dir / "motion_diagnostics.jsonl")
             descriptors.append(BundleFileDescriptor(
                 stream="motion_diagnostics", path="motion_diagnostics.jsonl",

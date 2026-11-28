@@ -110,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
 
     window = EmgMainWindow(config=config)
     supervisor = ProcessSupervisor(config=AppConfig.from_dict(config.to_dict()))
-    controller = WorkbenchController(window, supervisor, settings_path if not args.config else None)
+    controller = WorkbenchController(window, supervisor, config_path)
     window.show()
     controller.start()
     return int(app.exec())

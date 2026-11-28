@@ -59,6 +59,7 @@ from emg_client.vision.mediapipe_runner import (
     MediaPipeTasksBackend,
     SimulatedDetectorBackend,
 )
+from emg_client.vision.motion_detector import DtNormalizedMotionDetector
 from emg_client.vision.offline_backfill import (
     OfflineBackfillSummary,
     OfflineLandmarkBackfiller,
@@ -214,6 +215,12 @@ class P3VisionRuntime:
             else self._build_discrete_state_machine(self._config.discrete, hook)
         )
         self._collection_mode: str = "continuous"
+        self._motion_monitor = DtNormalizedMotionDetector.from_config(self._config.discrete)
+        self._motion_revision = 0
+        self._motion_completed = 0
+        self._motion_feedback: dict[str, Any] = {}
+        self._motion_applied_after_ns = 0
+        self._motion_last_frame_ns = -1
 
         self._runner = MediaPipeHandRunner(
             backend=backend,
@@ -418,6 +425,12 @@ class P3VisionRuntime:
             self._time_aligner.clear(session_start_host_mono_ns=start_ns)
         for t_ns, emg_s in payload.get("emg_anchors", ()):
             self._time_aligner.record_anchor(int(t_ns), float(emg_s))
+        self._motion_monitor = DtNormalizedMotionDetector.from_config(config.discrete)
+        self._motion_revision = 0
+        self._motion_completed = 0
+        self._motion_feedback = {}
+        self._motion_applied_after_ns = 0
+        self._motion_last_frame_ns = -1
         self._last_recording_summary = None
         self._last_backfill_summary = None
         self._last_backfilled_frames = []
@@ -563,19 +576,34 @@ class P3VisionRuntime:
                     self._discrete_state_machine.process_landmark_frame(frame)
                 )
                 if emitted_event is not None:
-                    target_event_q = (
-                        self._discrete_event_queue
-                        if self._discrete_event_queue is not None
-                        else self._vision_data_queue
-                    )
-                    if target_event_q is not None:
-                        try:
-                            target_event_q.put_nowait(emitted_event)
-                            self.discrete_event_accounting.record_put_success(1)
-                        except queue.Full:
-                            self.discrete_event_accounting.record_put_drop(1)
-                    else:
-                        self.discrete_event_accounting.record_put_success(1)
+                    self._enqueue_discrete_event(emitted_event)
+
+            # Never seed a freshly reset detector with a late inference result.
+            if frame.t_host_mono_ns > self._motion_last_frame_ns:
+                if self._motion_monitor.latched:
+                    self._motion_monitor.reset()
+                point = self._motion_monitor.extract_point_from_frame(frame)
+                sample = self._motion_monitor.update(point, frame.t_host_mono_ns)
+                if sample.latched:
+                    self._motion_completed += 1
+                self._motion_last_frame_ns = frame.t_host_mono_ns
+                self._motion_feedback = {
+                    **self._motion_monitor.settings(), "config_revision": self._motion_revision,
+                    "applied_after_host_mono_ns": self._motion_applied_after_ns,
+                    "sample": sample.to_dict(), "completed_count": self._motion_completed,
+                    "host_mono_ns": frame.t_host_mono_ns,
+                }
+                diagnostic = {**self._motion_feedback,
+                              "feature": point.tolist() if point is not None else None}
+            else:
+                diagnostic = {"config_revision": self._motion_revision,
+                              "input_status": "stale_ignored", "sample": None}
+            if self._collection_mode == "continuous":
+                frame.motion_diagnostics = {
+                    **diagnostic, "purpose": "live_tuning",
+                }
+            elif frame.motion_diagnostics is not None:
+                frame.motion_diagnostics["live_tuning"] = diagnostic
 
             if self._vision_data_queue is not None:
                 try:
@@ -595,8 +623,38 @@ class P3VisionRuntime:
             if self._vision_gui_queue is not None:
                 self._enqueue_latest_gui_update({
                     "landmark_frame": frame,
+                    "motion_feedback": self._motion_feedback,
                     "discrete_snapshot": self._discrete_state_machine.snapshot().to_dict(),
                 })
+
+    def _enqueue_discrete_event(self, event: DiscreteGestureEvent) -> None:
+        target = (self._discrete_event_queue if self._discrete_event_queue is not None
+                  else self._vision_data_queue)
+        try:
+            if target is not None:
+                target.put_nowait(event)
+            self.discrete_event_accounting.record_put_success(1)
+        except queue.Full:
+            self.discrete_event_accounting.record_put_drop(1)
+
+    def _update_motion_settings(self, payload: dict[str, Any]) -> None:
+        if not self._session_active or payload.get("session_id") != self._session_id:
+            raise ConfigValidationError("Motion update belongs to an inactive session")
+        config = self._config.discrete.with_motion_settings(payload["motion_settings"])
+        monitor = DtNormalizedMotionDetector.from_config(config)
+        with self._queue_lock:
+            revision = self._motion_revision + 1
+            after_ns = max(0, self._motion_last_frame_ns)
+            event = self._discrete_state_machine.update_motion_settings(
+                config.motion_settings(), after_ns, revision=revision,
+            )
+            if event is not None:
+                self._enqueue_discrete_event(event)
+            self._config.discrete = config
+            self._motion_monitor = monitor
+            self._motion_revision = revision
+            self._motion_applied_after_ns = after_ns
+            self._motion_feedback = {}
 
     def _enqueue_latest_gui_update(self, update: dict[str, Any]) -> None:
         """Replace stale render results when the GUI briefly falls behind inference."""
@@ -684,6 +742,12 @@ class P3VisionRuntime:
             tracked_acc = asdict(self.tracked_frame_accounting)
             gui_acc = asdict(self.gui_accounting)
             disc_acc = asdict(self.discrete_event_accounting)
+            motion_feedback = dict(self._motion_feedback)
+            motion_config = {
+                "revision": self._motion_revision,
+                "settings": self._config.discrete.motion_settings(),
+                "applied_after_host_mono_ns": self._motion_applied_after_ns,
+            }
 
         payload: dict[str, Any] = {
             "platform": self._bundle.platform.value,
@@ -703,6 +767,8 @@ class P3VisionRuntime:
             "tracked_frame_accounting": tracked_acc,
             "gui_accounting": gui_acc,
             "discrete_event_accounting": disc_acc,
+            "motion_config": motion_config,
+            "motion_feedback": motion_feedback,
             "discrete_snapshot": self._discrete_state_machine.snapshot().to_dict(),
             "backfill_frames_path": (
                 str(self._backfill_frames_path) if self._backfill_frames_path else None
@@ -910,7 +976,9 @@ class P3VisionRuntime:
 
         if cmd.command_type == ControlCommandType.UPDATE_CONFIG:
             try:
-                if "config" in cmd.payload:
+                if "motion_settings" in cmd.payload:
+                    self._update_motion_settings(cmd.payload)
+                elif "config" in cmd.payload:
                     new_cfg = AppConfig.from_dict(cmd.payload["config"])
                     self._config = new_cfg
                 elif "vision_config" in cmd.payload:

@@ -796,6 +796,7 @@ def test_spawn_p2_p3_p4_end_to_end_pipeline_session_bundle_creation(
         assert zip_path.is_file()
         with zipfile.ZipFile(zip_path, "r") as zf:
             assert set(zf.namelist()) == {
+                "motion_diagnostics.jsonl",
                 "emg_timing.csv",
                 "alignment_anchors.csv",
                 "vision_timing.csv",

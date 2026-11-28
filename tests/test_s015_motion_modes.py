@@ -145,12 +145,14 @@ def test_gui_motion_choice_and_parameters_are_independent_of_transition():
 
     panel = CollectionTaskPanel(DiscreteCollectionConfig())
     panel.motion_mode.setCurrentIndex(panel.motion_mode.findData("whole_hand"))
-    assert panel.config.motion_mode == "whole_hand"
+    assert panel.config.motion_mode == "finger_wrist"  # draft, explicitly apply in controller
+    assert panel.motion_section.values()["motion_mode"] == "whole_hand"
     assert panel.config.sub_mode == "fast_transition"
     panel.sub_mode.setCurrentIndex(panel.sub_mode.findData("fixed_window"))
-    assert panel.config.motion_mode == "whole_hand"
+    assert panel.motion_section.values()["motion_mode"] == "whole_hand"
     panel.set_active(True)
-    assert not panel.motion_mode.isEnabled()
+    assert panel.motion_mode.isEnabled()
+    assert panel.motion_section.apply_button.isEnabled()
     panel.close()
 
 

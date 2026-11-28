@@ -31,9 +31,9 @@ def test_bridge_coalesces_to_latest_frame_without_queue_replay() -> None:
     name = f"emg_s010_bridge_{os.getpid()}"
     event = threading.Event()
     received: list[int] = []
+    bridge = CameraPreviewBridge()
     try:
         with SharedMemoryPreviewWriter(name=name, width=16, height=12, channels=3) as writer:
-            bridge = CameraPreviewBridge()
             bridge.frame_ready.connect(
                 lambda: received.append(bridge.take_latest()[0].seq_num)
             )
@@ -41,11 +41,21 @@ def test_bridge_coalesces_to_latest_frame_without_queue_replay() -> None:
             for seq in range(1, 21):
                 writer.publish_frame(np.full((12, 16, 3), seq, dtype=np.uint8), seq_num=seq)
             event.set()
+            # The reader is asynchronous. Establish that all frames were copied while
+            # Qt was blocked before checking that notifications coalesce to one frame.
+            deadline = time.monotonic() + 2.0
+            while True:
+                with bridge._latest_lock:
+                    copied = bridge._latest_frame
+                    if copied is not None and copied[0].seq_num == 20:
+                        break
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
             assert _process_events_until(app, lambda: bool(received))
             assert received[-1] == 20
             assert received == [20]
-            bridge.close()
     finally:
+        bridge.close()
         app.processEvents()
 
 

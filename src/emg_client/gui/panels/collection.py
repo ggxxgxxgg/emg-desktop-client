@@ -8,7 +8,6 @@ from pathlib import Path
 from PySide6.QtCore import QSignalBlocker, Signal
 from PySide6.QtWidgets import (
     QComboBox,
-    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -16,9 +15,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
-    QSizePolicy,
     QSpinBox,
-    QStackedWidget,
     QWidget,
 )
 
@@ -29,6 +26,7 @@ from emg_client.gui.components import (
     LabeledSliderSpin,
 )
 from emg_client.gui.panels.controls import combo
+from emg_client.gui.panels.motion_tuning import MotionTuningPanel
 from emg_client.vision.discrete_gesture import (
     SUPPORTED_ASSET_EXTENSIONS,
     DiscreteTrialPlan,
@@ -62,7 +60,8 @@ class CollectionTaskPanel(CollapsibleSectionCard):
 
         self.discrete_section = CollapsibleSectionCard("离散试次", expanded=True)
         self.timing_section = self._build_timing_section()
-        self.motion_section = self._build_motion_section()
+        self.motion_section = MotionTuningPanel(config)
+        self.motion_mode = self.motion_section.mode
         self.catalog_section = self._build_catalog_section()
         self.trial_count = QSpinBox()
         self.trial_count.setAccessibleName("试次数")
@@ -82,7 +81,7 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         generation.addWidget(self.generate_button)
         self.trial_list = DraggableTrialListWidget()
         self.trial_list.setFixedHeight(135)
-        for section in (self.motion_section, self.timing_section, self.catalog_section):
+        for section in (self.timing_section, self.catalog_section):
             self.discrete_section.body_layout.addWidget(section)
         self.discrete_section.body_layout.addLayout(generation)
         self.discrete_section.body_layout.addWidget(self.trial_list)
@@ -106,6 +105,7 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.body_layout.addWidget(self.task_fields)
         self.body_layout.addLayout(buttons)
         self.body_layout.addWidget(self.error)
+        self.body_layout.addWidget(self.motion_section)
         self.body_layout.addWidget(self.discrete_section)
         self.mode.currentIndexChanged.connect(self._mode_changed)
         self._mode_changed()
@@ -140,52 +140,6 @@ class CollectionTaskPanel(CollapsibleSectionCard):
             )
             control.value_changed.connect(lambda seconds, key=key: self._set_timing(key, seconds))
             section.body_layout.addWidget(control)
-        return section
-
-    def _build_motion_section(self) -> CollapsibleSectionCard:
-        section = CollapsibleSectionCard("动作检测", expanded=True)
-        self.motion_mode = combo(
-            "检测方式", (("手指／手腕动作", "finger_wrist"), ("整手平移", "whole_hand")),
-            self.config.motion_mode,
-        )
-        section.body_layout.addWidget(self.motion_mode)
-        pages = QStackedWidget()
-        pages.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        for prefix, unit, explanation in (
-            ("finger", " m/s", "弯曲手指、握拳张开或转动手腕。检测手内坐标变化。"),
-            ("image", " 图像/s", "左右、上下移动整只手；前后用掌面大小变化估计。"
-             "请固定相机并保持手型、朝向；此模式不测真实距离。"),
-        ):
-            page = QWidget()
-            form = QFormLayout(page)
-            note = QLabel(explanation)
-            note.setWordWrap(True)
-            form.addRow(note)
-            on, off = QDoubleSpinBox(), QDoubleSpinBox()
-            for control, suffix in ((on, "on"), (off, "off")):
-                control.setDecimals(3)
-                control.setRange(0.001, 10)
-                control.setSingleStep(0.01)
-                control.setSuffix(unit)
-                control.setValue(getattr(self.config, f"{prefix}_motion_{suffix}"))
-                control.setAccessibleName(prefix + "_motion_" + suffix)
-            form.addRow("开始阈值", on)
-            form.addRow("停稳阈值", off)
-            on.setMinimum(off.value() + 0.001)
-            off.setMaximum(on.value() - 0.001)
-            on.valueChanged.connect(lambda value, off=off, prefix=prefix: (
-                off.setMaximum(value - 0.001), self._set_timing(f"{prefix}_motion_on", value)
-            ))
-            off.valueChanged.connect(lambda value, on=on, prefix=prefix: (
-                on.setMinimum(value + 0.001), self._set_timing(f"{prefix}_motion_off", value)
-            ))
-            pages.addWidget(page)
-        section.body_layout.addWidget(pages)
-        pages.setCurrentIndex(1 if self.config.motion_mode == "whole_hand" else 0)
-        self.motion_mode.currentIndexChanged.connect(lambda: (
-            pages.setCurrentIndex(1 if self.motion_mode.currentData() == "whole_hand" else 0),
-            self._set_timing("motion_mode", self.motion_mode.currentData()),
-        ))
         return section
 
     def _set_timing(self, key: str, value: str | float) -> None:
@@ -400,6 +354,7 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         editable = not active and not pending
         self.task_fields.setEnabled(editable)
         self.discrete_section.setEnabled(editable)
+        self.motion_section.setEnabled(not pending)
         self.start_button.setEnabled(editable)
         self.stop_button.setEnabled(active and not pending)
         if pending:

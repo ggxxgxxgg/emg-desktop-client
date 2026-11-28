@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 
+from emg_client.config.models import DiscreteCollectionConfig
 from emg_client.vision.contracts import HandLandmarkFrame
 
 THUMB_TIP_INDEX = 4
@@ -105,6 +106,8 @@ class DtNormalizedMotionDetector:
         history_buffer_size: int = 16,
         z_weight: float = 0.5,
         motion_mode: str = "finger_wrist",
+        max_tracking_gap_ms: float = 250.0,
+        image_z_weight: float = 0.25,
     ) -> None:
         if threshold_on_m_s <= 0.0 or threshold_off_m_s <= 0.0:
             raise ValueError("threshold_on_m_s and threshold_off_m_s must be > 0")
@@ -142,6 +145,8 @@ class DtNormalizedMotionDetector:
 
         self._history_buffer_size = int(history_buffer_size)
         self._z_weight = float(z_weight)
+        self._image_z_weight = float(image_z_weight)
+        self._max_tracking_gap_ns = int(round(max_tracking_gap_ms * 1e6))
 
         self._current_state: MotionState = MotionState.STILL
         self._smoothed_velocity_m_s: float = 0.0
@@ -170,6 +175,21 @@ class DtNormalizedMotionDetector:
         self._first_valid_host_ns: int | None = None
         self._candidate_duration_ms = 0.0
         self._net_velocity_m_s = 0.0
+
+    @classmethod
+    def from_config(cls, config: DiscreteCollectionConfig) -> DtNormalizedMotionDetector:
+        config.validate()
+        prefix = "image" if config.motion_mode == "whole_hand" else "finger"
+        return cls(
+            motion_mode=config.motion_mode,
+            threshold_on_m_s=getattr(config, f"{prefix}_motion_on"),
+            threshold_off_m_s=getattr(config, f"{prefix}_motion_off"),
+            min_motion_duration_ms=config.min_motion_duration_ms,
+            min_still_duration_ms=config.min_still_duration_ms,
+            ema_tau_s=config.motion_ema_tau_s,
+            max_tracking_gap_ms=config.max_tracking_gap_ms,
+            z_weight=config.finger_z_weight, image_z_weight=config.image_z_weight,
+        )
 
     @property
     def threshold_on_m_s(self) -> float:
@@ -255,8 +275,9 @@ class DtNormalizedMotionDetector:
                 else "five_wrist_relative_tips_rms",
             "depth_proxy": self.motion_mode == "whole_hand",
             "min_still_duration_ms": self._min_still_duration_ns / 1e6,
-            "z_weight": 0.25 if self.motion_mode == "whole_hand" else self._z_weight,
-            "max_tracking_gap_ms": 250,
+            "z_weight": (self._image_z_weight
+                         if self.motion_mode == "whole_hand" else self._z_weight),
+            "max_tracking_gap_ms": self._max_tracking_gap_ns / 1e6,
         }
 
     def update_from_landmark_frame(self, frame: HandLandmarkFrame) -> MotionSampleResult:
@@ -282,7 +303,8 @@ class DtNormalizedMotionDetector:
         self._sample_count += 1
         # A missing/invalid frame cannot prove stillness. Reacquisition starts a fresh
         # difference segment instead of comparing against a stale pose.
-        gap = self._prev_point_t_ns is not None and t_ns - self._prev_point_t_ns > 250_000_000
+        gap = (self._prev_point_t_ns is not None
+               and t_ns - self._prev_point_t_ns > self._max_tracking_gap_ns)
         if pt is None or gap:
             self._invalid_samples += 1
             if self._pending_onset_ns is not None and not self._latched:
@@ -323,7 +345,8 @@ class DtNormalizedMotionDetector:
                     point_dt_s = point_dt_ns / 1_000_000_000.0
                     effective_dt_s = point_dt_s
                     delta = pt - self._prev_point_m
-                    z_weight = 0.25 if self.motion_mode == "whole_hand" else self._z_weight
+                    z_weight = (self._image_z_weight
+                                if self.motion_mode == "whole_hand" else self._z_weight)
                     disp_m = float(np.sqrt(np.mean(
                         delta[:, 0]**2 + delta[:, 1]**2 + z_weight * delta[:, 2]**2
                     )))
@@ -437,7 +460,7 @@ class DtNormalizedMotionDetector:
         )
 
     def _feature_norm(self, values: np.ndarray) -> float:
-        weight = 0.25 if self.motion_mode == "whole_hand" else self._z_weight
+        weight = self._image_z_weight if self.motion_mode == "whole_hand" else self._z_weight
         return float(np.sqrt(np.mean(
             values[:, 0]**2 + values[:, 1]**2 + weight * values[:, 2]**2
         )))
@@ -501,11 +524,11 @@ class DtNormalizedMotionDetector:
         """Return observed evidence; an unobserved tail cannot extend a motion interval."""
         stale_tail = now_host_mono_ns is not None and (
             self._prev_point_t_ns is None
-            or now_host_mono_ns - self._prev_point_t_ns > 250_000_000
+            or now_host_mono_ns - self._prev_point_t_ns > self._max_tracking_gap_ns
         )
         missing_prefix = window_start_ns is not None and (
             self._first_valid_host_ns is None
-            or self._first_valid_host_ns - window_start_ns > 250_000_000
+            or self._first_valid_host_ns - window_start_ns > self._max_tracking_gap_ns
         )
         insufficient = (
             missing_prefix or

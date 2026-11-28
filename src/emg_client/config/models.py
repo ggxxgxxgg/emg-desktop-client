@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -159,6 +159,13 @@ def _default_gesture_labels() -> list[GestureLabelItem]:
     ]
 
 
+MOTION_CONFIG_FIELDS = (
+    "motion_mode", "finger_motion_on", "finger_motion_off", "image_motion_on", "image_motion_off",
+    "min_motion_duration_ms", "min_still_duration_ms", "motion_ema_tau_s",
+    "max_tracking_gap_ms", "finger_z_weight", "image_z_weight",
+)
+
+
 @dataclass(slots=True)
 class DiscreteCollectionConfig:
     """Configuration for discrete gesture state machine (DEC-001) and session bounds (CTX-008)."""
@@ -169,6 +176,12 @@ class DiscreteCollectionConfig:
     finger_motion_off: float = 0.036
     image_motion_on: float = 0.15
     image_motion_off: float = 0.08
+    min_motion_duration_ms: float = 80.0
+    min_still_duration_ms: float = 50.0
+    motion_ema_tau_s: float = -(1.0 / 30.0) / math.log(0.7)
+    max_tracking_gap_ms: float = 250.0
+    finger_z_weight: float = 0.5
+    image_z_weight: float = 0.25
     start_pause_sec: float = 1.0
     prepare_countdown_sec: float = 3.0
     action_window_sec: float = 3.0
@@ -177,6 +190,16 @@ class DiscreteCollectionConfig:
     max_session_duration_sec: int = 300
     enable_augmentation_hook: bool = False
     labels: list[GestureLabelItem] = field(default_factory=_default_gesture_labels)
+
+    def motion_settings(self) -> dict[str, Any]:
+        return {key: getattr(self, key) for key in MOTION_CONFIG_FIELDS}
+
+    def with_motion_settings(self, values: dict[str, Any]) -> DiscreteCollectionConfig:
+        if set(values) - set(MOTION_CONFIG_FIELDS):
+            raise ConfigValidationError("Unknown motion parameter")
+        config = replace(self, **values)
+        config.validate()
+        return config
 
     def validate(self) -> None:
         if self.motion_mode not in {"finger_wrist", "whole_hand"}:
@@ -189,6 +212,14 @@ class DiscreteCollectionConfig:
                 raise ConfigValidationError(
                     f"{prefix} motion thresholds require 0.001 <= off < on <= 10, 3 decimals"
                 )
+        for key, low, high in (
+            ("min_motion_duration_ms", 1, 2000), ("min_still_duration_ms", 1, 2000),
+            ("motion_ema_tau_s", 0.001, 2), ("max_tracking_gap_ms", 50, 2000),
+            ("finger_z_weight", 0, 2), ("image_z_weight", 0, 2),
+        ):
+            value = getattr(self, key)
+            if isinstance(value, bool) or not math.isfinite(value) or not low <= value <= high:
+                raise ConfigValidationError(f"discrete.{key} must be in {low}..{high}")
         if self.sub_mode not in VALID_DISCRETE_SUB_MODES:
             raise ConfigValidationError(
                 f"Invalid discrete.sub_mode={self.sub_mode!r}; "

@@ -122,14 +122,8 @@ class DiscreteGestureStateMachine:
             )
         )
         self._motion_detector = (
-            motion_detector if motion_detector is not None else DtNormalizedMotionDetector(
-                motion_mode=self._config.motion_mode,
-                threshold_on_m_s=(self._config.image_motion_on
-                    if self._config.motion_mode == "whole_hand" else self._config.finger_motion_on),
-                threshold_off_m_s=(self._config.image_motion_off
-                    if self._config.motion_mode == "whole_hand"
-                    else self._config.finger_motion_off),
-            )
+            motion_detector if motion_detector is not None
+            else DtNormalizedMotionDetector.from_config(self._config)
         )
         self._time_aligner = (
             time_aligner if time_aligner is not None else EmgTimeAnchorBuffer()
@@ -151,6 +145,31 @@ class DiscreteGestureStateMachine:
         self._last_detection_status: str | None = None
         self._events: list[DiscreteGestureEvent] = []
         self._last_emitted_event: DiscreteGestureEvent | None = None
+        self._window_settings_changed = False
+        self._motion_revision = 0
+        self._motion_update_cutoff_ns = -1
+
+    def update_motion_settings(
+        self, values: dict[str, Any], now_ns: int, *, revision: int,
+    ) -> DiscreteGestureEvent | None:
+        """Apply atomically; discard unfinished evidence, preserve already confirmed intervals."""
+        config = self._config.with_motion_settings(values)
+        detector = DtNormalizedMotionDetector.from_config(config)
+        event = None
+        if self._phase == DiscretePhase.ACTION_WINDOW:
+            old = self._motion_detector.get_window_result()
+            if old.latched and not self._current_trial_event_emitted:
+                event = self._finalize_current_trial_event(
+                    now_ns, status=DiscreteDetectionStatus.DETECTED,
+                    onset_ns=old.onset_host_mono_ns, offset_ns=old.offset_host_mono_ns,
+                    peak_velocity_m_s=old.peak_velocity_m_s,
+                )
+            self._window_settings_changed = True
+        self._config = config
+        self._motion_detector = detector
+        self._motion_revision = revision
+        self._motion_update_cutoff_ns = max(now_ns, self._last_update_ns)
+        return event
 
     @property
     def config(self) -> DiscreteCollectionConfig:
@@ -261,6 +280,9 @@ class DiscreteGestureStateMachine:
             self._trial_plan = trial_plan
 
         self._events.clear()
+        self._motion_revision = 0
+        self._motion_update_cutoff_ns = -1
+        self._window_settings_changed = False
         self._last_emitted_event = None
         self._session_completed = False
         self._current_trial_index = 0
@@ -298,6 +320,7 @@ class DiscreteGestureStateMachine:
         self._motion_detector.reset()
 
     def _enter_action_window(self, now_ns: int) -> None:
+        self._window_settings_changed = False
         self._phase = DiscretePhase.ACTION_WINDOW
         self._phase_start_ns = now_ns
         self._action_window_start_ns = now_ns
@@ -361,6 +384,8 @@ class DiscreteGestureStateMachine:
             asset_path=trial.asset_path,
             augmented=False,
             motion_diagnostics={**self._motion_detector.settings(),
+                                "config_revision": self._motion_revision,
+                                "parameters_changed_in_window": self._window_settings_changed,
                                 **self._motion_detector.get_window_result(
                                     now_ns, window_start_ns=win_start_ns,
                                 ).to_dict()},
@@ -398,7 +423,7 @@ class DiscreteGestureStateMachine:
                 offset_ns=now_ns,
                 peak_velocity_m_s=win_res.peak_velocity_m_s,
             )
-        elif win_res.uncertain:
+        elif win_res.uncertain or self._window_settings_changed:
             self._finalize_current_trial_event(
                 now_ns, status=DiscreteDetectionStatus.UNCERTAIN,
                 onset_ns=None, offset_ns=None, peak_velocity_m_s=win_res.peak_velocity_m_s,
@@ -447,7 +472,7 @@ class DiscreteGestureStateMachine:
         """Process one timestamped 3D landmark point and update phase & motion detection."""
         now_ns = int(now_host_mono_ns)
         self._last_emitted_event = None
-        if now_ns < self._last_update_ns:
+        if now_ns < self._last_update_ns or now_ns <= self._motion_update_cutoff_ns:
             return (self.snapshot(), None, None)
         self._last_update_ns = now_ns
         sample_result: MotionSampleResult | None = None
@@ -510,6 +535,8 @@ class DiscreteGestureStateMachine:
         result = self.update(point, int(frame.t_host_mono_ns))
         frame.motion_diagnostics = {
             **self._motion_detector.settings(), "phase_before": phase,
+            "config_revision": self._motion_revision,
+            "parameters_changed_in_window": self._window_settings_changed,
             "phase_after": result[0].phase.value,
             "trial_no": trial.trial_no if trial else None,
             "feature_kind": self._motion_detector.settings()["feature"],
