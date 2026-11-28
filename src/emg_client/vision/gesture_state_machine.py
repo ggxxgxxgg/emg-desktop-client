@@ -69,6 +69,7 @@ class DiscreteUiSnapshot:
     phase_duration_ms: float = 0.0
     motion_mode: str = "finger_wrist"
     motion_metric_unit: str = "m/s"
+    motion_evidence_state: str = "idle"
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -360,7 +361,9 @@ class DiscreteGestureStateMachine:
             asset_path=trial.asset_path,
             augmented=False,
             motion_diagnostics={**self._motion_detector.settings(),
-                                **self._motion_detector.get_window_result().to_dict()},
+                                **self._motion_detector.get_window_result(
+                                    now_ns, window_start_ns=win_start_ns,
+                                ).to_dict()},
         )
         event = apply_discrete_event_hook(event, self._augmentation_hook)
         self._events.append(event)
@@ -370,7 +373,9 @@ class DiscreteGestureStateMachine:
         return event
 
     def _handle_action_window_timeout_or_completion(self, now_ns: int) -> None:
-        win_res = self._motion_detector.get_window_result()
+        win_res = self._motion_detector.get_window_result(
+            now_ns, window_start_ns=self._action_window_start_ns,
+        )
         if (
             win_res.latched
             and win_res.onset_host_mono_ns is not None
@@ -393,6 +398,11 @@ class DiscreteGestureStateMachine:
                 offset_ns=now_ns,
                 peak_velocity_m_s=win_res.peak_velocity_m_s,
             )
+        elif win_res.uncertain:
+            self._finalize_current_trial_event(
+                now_ns, status=DiscreteDetectionStatus.UNCERTAIN,
+                onset_ns=None, offset_ns=None, peak_velocity_m_s=win_res.peak_velocity_m_s,
+            )
         else:
             # No valid motion onset detected during the entire action window
             self._finalize_current_trial_event(
@@ -407,8 +417,10 @@ class DiscreteGestureStateMachine:
     def advance_time(self, now_host_mono_ns: int) -> DiscreteUiSnapshot:
         """Advance timer-driven phase transitions without feeding a new landmark sample."""
         now_ns = int(now_host_mono_ns)
-        self._last_update_ns = now_ns
         self._last_emitted_event = None
+        if now_ns < self._last_update_ns:
+            return self.snapshot()
+        self._last_update_ns = now_ns
 
         if self._phase == DiscretePhase.START_PAUSE:
             if (now_ns - self._phase_start_ns) >= self._start_pause_duration_ns():
@@ -418,7 +430,9 @@ class DiscreteGestureStateMachine:
                 self._enter_action_window(now_ns)
         elif self._phase == DiscretePhase.ACTION_WINDOW:
             if (now_ns - self._action_window_start_ns) >= self._action_window_duration_ns():
-                self._handle_action_window_timeout_or_completion(now_ns)
+                self._handle_action_window_timeout_or_completion(
+                    self._action_window_start_ns + self._action_window_duration_ns(),
+                )
         elif self._phase == DiscretePhase.FAST_TRANSITION_HOLD:
             if (now_ns - self._phase_start_ns) >= self._fast_hold_duration_ns():
                 self._advance_to_next_trial_or_finish(now_ns)
@@ -432,8 +446,10 @@ class DiscreteGestureStateMachine:
     ) -> tuple[DiscreteUiSnapshot, MotionSampleResult | None, DiscreteGestureEvent | None]:
         """Process one timestamped 3D landmark point and update phase & motion detection."""
         now_ns = int(now_host_mono_ns)
-        self._last_update_ns = now_ns
         self._last_emitted_event = None
+        if now_ns < self._last_update_ns:
+            return (self.snapshot(), None, None)
+        self._last_update_ns = now_ns
         sample_result: MotionSampleResult | None = None
 
         if self._phase in {
@@ -446,6 +462,11 @@ class DiscreteGestureStateMachine:
 
         if self._phase != DiscretePhase.ACTION_WINDOW:
             return (self.snapshot(now_ns), None, None)
+
+        deadline_ns = self._action_window_start_ns + self._action_window_duration_ns()
+        if now_ns > deadline_ns:
+            self._handle_action_window_timeout_or_completion(deadline_ns)
+            return (self.snapshot(now_ns), None, self._last_emitted_event)
 
         sample_result = self._motion_detector.update(point_m, now_ns)
         win_res = self._motion_detector.get_window_result()
@@ -474,7 +495,7 @@ class DiscreteGestureStateMachine:
 
         # In fixed_window mode (or if not yet latched), check if full action_window_sec expired
         if (now_ns - self._action_window_start_ns) >= self._action_window_duration_ns():
-            self._handle_action_window_timeout_or_completion(now_ns)
+            self._handle_action_window_timeout_or_completion(deadline_ns)
 
         return (self.snapshot(now_ns), sample_result, self._last_emitted_event)
 
@@ -492,6 +513,9 @@ class DiscreteGestureStateMachine:
             "phase_after": result[0].phase.value,
             "trial_no": trial.trial_no if trial else None,
             "feature_kind": self._motion_detector.settings()["feature"],
+            "capture_quality": frame.quality.to_dict(),
+            "handedness": frame.handedness,
+            "inference_latency_ms": frame.inference_latency_ms,
             "feature": point.tolist() if point is not None else None,
             "sample": result[1].to_dict() if result[1] else None,
         }
@@ -555,6 +579,17 @@ class DiscreteGestureStateMachine:
             title = "采集完成"
             subtitle = "全部手势采集结束"
 
+        if self._last_detection_status == DiscreteDetectionStatus.UNCERTAIN.value and (
+            self._phase in {DiscretePhase.IDLE, DiscretePhase.COMPLETED, DiscretePhase.PREPARE}
+        ):
+            subtitle += " · 上一试次无法确认动作，请检查手部跟踪"
+        if self._phase == DiscretePhase.ACTION_WINDOW and not self._action_completed_check:
+            evidence = self._motion_detector.evidence_state
+            if evidence == "candidate":
+                subtitle += " · 正在确认动作"
+            elif evidence in {"confirmed", "settling"}:
+                subtitle += " · 已确认运动，请停稳"
+
         vel_m_s = self._motion_detector.smoothed_velocity_m_s
         thresh_on = self._motion_detector.threshold_on_m_s
         motion_ratio = min(1.0, max(0.0, vel_m_s / thresh_on)) if thresh_on > 0 else 0.0
@@ -582,6 +617,7 @@ class DiscreteGestureStateMachine:
             phase_duration_ms=duration_ms,
             motion_mode=self._motion_detector.motion_mode,
             motion_metric_unit=self._motion_detector.metric_unit,
+            motion_evidence_state=self._motion_detector.evidence_state,
         )
 
     def export_events_csv_lines(self, *, include_no_motion: bool = False) -> list[str]:

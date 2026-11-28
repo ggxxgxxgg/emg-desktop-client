@@ -44,6 +44,9 @@ class MotionSampleResult:
     latched: bool = False
     normalized_progress: float = 0.0
     input_status: str = "valid"
+    evidence_state: str = "idle"
+    candidate_duration_ms: float = 0.0
+    net_velocity_m_s: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -61,7 +64,10 @@ class MotionWindowResult:
     active_onset_host_mono_ns: int | None
     peak_velocity_m_s: float
     sample_count: int
-
+    uncertain: bool = False
+    unconfirmed_candidates: int = 0
+    invalid_samples: int = 0
+    valid_observation_ms: float = 0.0
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -78,8 +84,8 @@ class DtNormalizedMotionDetector:
 
     Fixes Android MotionAnalyzer.kt's per-frame displacement frame-rate coupling by:
     1. Dividing world-space or normalized image feature displacement by actual `dt_s`;
-    2. Using continuous-time exponential smoothing `alpha_dt = 1 - exp(-dt_s / tau_s)`;
-    3. Sub-frame linear interpolation across hysteresis thresholds;
+    2. Smoothing signed velocities before taking their norm (no rectified jitter bias);
+    3. Confirming sustained motion/net displacement and sustained stillness;
     4. Single-window latch (`latched=True`): locks the first valid `onset -> offset` interval
        and ignores any subsequent hand movements within the same action window (DEC-001, REQ-005).
     """
@@ -143,12 +149,23 @@ class DtNormalizedMotionDetector:
         self._history: deque[_HistoryEntry] = deque(maxlen=self._history_buffer_size)
 
         self._pending_onset_ns: int | None = None
-        self._last_still_since_ns: int | None = None
         self._window_onset_ns: int | None = None
         self._window_offset_ns: int | None = None
         self._latched: bool = False
         self._peak_velocity_m_s: float = 0.0
         self._sample_count: int = 0
+        self._vector_velocity: np.ndarray | None = None
+        self._candidate_start_ns: int | None = None
+        self._candidate_onset_ns: int | None = None
+        self._candidate_point: np.ndarray | None = None
+        self._quiet_start_ns: int | None = None
+        self._pending_offset_ns: int | None = None
+        self._unconfirmed_candidates = 0
+        self._invalid_samples = 0
+        self._valid_observation_ns = 0
+        self._first_valid_host_ns: int | None = None
+        self._candidate_duration_ms = 0.0
+        self._net_velocity_m_s = 0.0
 
     @property
     def threshold_on_m_s(self) -> float:
@@ -223,6 +240,9 @@ class DtNormalizedMotionDetector:
     def settings(self) -> dict[str, Any]:
         return {
             "motion_mode": self.motion_mode, "metric_unit": self.metric_unit,
+            "algorithm": "directional_ema_confirmed_motion_v2",
+            "onset_evidence": "continuous_threshold_and_net_displacement",
+            "offset_evidence": "continuous_raw_and_smoothed_stillness",
             "threshold_on": self._threshold_on_m_s, "threshold_off": self._threshold_off_m_s,
             "ema_tau_s": self._ema_tau_s, "min_motion_duration_ms":
                 self._min_motion_duration_ns / 1e6,
@@ -244,7 +264,7 @@ class DtNormalizedMotionDetector:
         point_m: tuple[float, float, float] | Sequence[float] | np.ndarray | None,
         t_host_mono_ns: int,
     ) -> MotionSampleResult:
-        """Process one timestamped 3D meter coordinate sample and update hysteresis state."""
+        """Process one timestamped feature in the selected metric; confirm temporal evidence."""
         t_ns = int(t_host_mono_ns)
         pt = self._coerce_point_3d(point_m)
         if self._last_sample_t_ns is not None and t_ns <= self._last_sample_t_ns:
@@ -252,12 +272,20 @@ class DtNormalizedMotionDetector:
                 state=self._current_state, raw_velocity_m_s=0,
                 smoothed_velocity_m_s=self._smoothed_velocity_m_s, dt_s=0,
                 t_host_mono_ns=t_ns, latched=self._latched, input_status="stale_ignored",
+                evidence_state=self.evidence_state,
             )
         self._sample_count += 1
         # A missing/invalid frame cannot prove stillness. Reacquisition starts a fresh
         # difference segment instead of comparing against a stale pose.
         gap = self._prev_point_t_ns is not None and t_ns - self._prev_point_t_ns > 250_000_000
         if pt is None or gap:
+            self._invalid_samples += 1
+            if self._pending_onset_ns is not None and not self._latched:
+                self._unconfirmed_candidates += 1
+            self._vector_velocity = None
+            self._clear_candidate()
+            self._quiet_start_ns = None
+            self._pending_offset_ns = None
             self._prev_point_m = None
             self._prev_point_t_ns = None
             self._pending_onset_ns = None
@@ -269,7 +297,7 @@ class DtNormalizedMotionDetector:
                 return MotionSampleResult(
                     state=self._current_state, raw_velocity_m_s=0, smoothed_velocity_m_s=0,
                     dt_s=0, t_host_mono_ns=t_ns, latched=self._latched,
-                    input_status="missing_or_invalid",
+                    input_status="missing_or_invalid", evidence_state=self.evidence_state,
                 )
 
         if self._last_sample_t_ns is not None and t_ns > self._last_sample_t_ns:
@@ -278,7 +306,10 @@ class DtNormalizedMotionDetector:
             sample_dt_s = 0.0
         self._last_sample_t_ns = t_ns
 
+        if self._first_valid_host_ns is None:
+            self._first_valid_host_ns = t_ns
         raw_velocity_m_s = 0.0
+        velocity = np.zeros_like(pt)
         effective_dt_s = sample_dt_s
         if pt is not None:
             if self._prev_point_m is not None and self._prev_point_t_ns is not None:
@@ -292,25 +323,20 @@ class DtNormalizedMotionDetector:
                         delta[:, 0]**2 + delta[:, 1]**2 + z_weight * delta[:, 2]**2
                     )))
                     raw_velocity_m_s = disp_m / point_dt_s
+                    velocity = delta / point_dt_s
+                    self._valid_observation_ns += point_dt_ns
             self._prev_point_m = pt
             self._prev_point_t_ns = t_ns
 
-        if self._sample_count == 1 or effective_dt_s <= 0.0:
-            alpha_dt = self._ema_alpha
-            self._smoothed_velocity_m_s = (
-                raw_velocity_m_s
-                if self._sample_count == 1
-                else (
-                    alpha_dt * raw_velocity_m_s
-                    + (1.0 - alpha_dt) * self._smoothed_velocity_m_s
-                )
-            )
-        else:
-            alpha_dt = self.compute_alpha_for_dt(effective_dt_s)
-            self._smoothed_velocity_m_s = (
-                alpha_dt * raw_velocity_m_s
-                + (1.0 - alpha_dt) * self._smoothed_velocity_m_s
-            )
+        # Filter signed components before taking the norm: alternating tracking jitter
+        # must not accumulate as a positive movement score.
+        alpha_dt = self.compute_alpha_for_dt(effective_dt_s)
+        if self._vector_velocity is None:
+            self._vector_velocity = np.zeros_like(velocity)
+        self._vector_velocity = (
+            alpha_dt * velocity + (1.0 - alpha_dt) * self._vector_velocity
+        )
+        self._smoothed_velocity_m_s = self._feature_norm(self._vector_velocity)
 
         self._history.append(
             _HistoryEntry(
@@ -329,48 +355,56 @@ class DtNormalizedMotionDetector:
         onset_ns: int | None = None
         offset_ns: int | None = None
 
-        # Single-window single-record invariant (DEC-001): once latched, do not trigger again
+        # A threshold crossing is a candidate, never an exported onset. Confirm only
+        # after continuous support AND net displacement over the same observed interval.
         if not self._latched:
             if self._current_state == MotionState.STILL:
                 if self._smoothed_velocity_m_s >= self._threshold_on_m_s:
-                    candidate_onset_ns = self._interpolate_boundary_ns(
-                        self._threshold_on_m_s,
-                        rising=True,
+                    if self._candidate_start_ns is None:
+                        self._candidate_start_ns = t_ns
+                        self._candidate_point = pt.copy()
+                        self._candidate_onset_ns = self._interpolate_boundary_ns(
+                            self._threshold_on_m_s, rising=True,
+                        )
+                    elapsed = t_ns - self._candidate_start_ns
+                    self._candidate_duration_ms = elapsed / 1e6
+                    self._net_velocity_m_s = (
+                        self._feature_norm(pt - self._candidate_point) / (elapsed / 1e9)
+                        if elapsed > 0 else 0.0
                     )
-                    still_duration_ns = (
-                        (candidate_onset_ns - self._last_still_since_ns)
-                        if self._last_still_since_ns is not None
-                        else self._min_still_duration_ns
-                    )
-                    if still_duration_ns >= self._min_still_duration_ns:
+                    if (elapsed >= self._min_motion_duration_ns
+                            and self._net_velocity_m_s >= self._threshold_on_m_s):
                         self._current_state = MotionState.MOVING
-                        self._pending_onset_ns = candidate_onset_ns
-                        onset_ns = candidate_onset_ns
+                        self._pending_onset_ns = self._candidate_onset_ns
+                        onset_ns = self._pending_onset_ns
+                        self._clear_candidate()
+                else:
+                    if self._candidate_start_ns is not None:
+                        self._unconfirmed_candidates += 1
+                    self._clear_candidate()
             elif self._current_state == MotionState.MOVING:
-                if self._smoothed_velocity_m_s <= self._threshold_off_m_s:
-                    candidate_offset_ns = self._interpolate_boundary_ns(
-                        self._threshold_off_m_s,
-                        rising=False,
-                    )
-                    start_ns = self._pending_onset_ns
-                    if (
-                        start_ns is not None
-                        and (candidate_offset_ns - start_ns) >= self._min_motion_duration_ns
-                    ):
-                        offset_ns = candidate_offset_ns
-                        self._window_onset_ns = start_ns
-                        self._window_offset_ns = candidate_offset_ns
+                # Signed EMA crosses zero during reversals; raw speed must also be low.
+                quiet = (self._smoothed_velocity_m_s <= self._threshold_off_m_s
+                         and raw_velocity_m_s <= self._threshold_off_m_s)
+                if quiet:
+                    if self._quiet_start_ns is None:
+                        self._quiet_start_ns = t_ns
+                        self._pending_offset_ns = max(
+                            self._interpolate_boundary_ns(self._threshold_off_m_s, rising=False),
+                            self._interpolate_boundary_ns(
+                                self._threshold_off_m_s, rising=False, raw=True,
+                            ),
+                        )
+                    if t_ns - self._quiet_start_ns >= self._min_still_duration_ns:
+                        offset_ns = self._pending_offset_ns
+                        self._window_onset_ns = self._pending_onset_ns
+                        self._window_offset_ns = offset_ns
                         self._latched = True
-                    self._pending_onset_ns = None
-                    self._current_state = MotionState.STILL
-                    self._last_still_since_ns = candidate_offset_ns
-        else:
-            # Keep live state tracking for UI indicator without overwriting latched window result
-            if (
-                self._current_state == MotionState.MOVING
-                and self._smoothed_velocity_m_s <= self._threshold_off_m_s
-            ):
-                self._current_state = MotionState.STILL
+                        self._pending_onset_ns = None
+                        self._current_state = MotionState.STILL
+                else:
+                    self._quiet_start_ns = None
+                    self._pending_offset_ns = None
 
         norm_progress = min(
             1.0,
@@ -386,9 +420,37 @@ class DtNormalizedMotionDetector:
             offset_host_mono_ns=offset_ns,
             latched=self._latched,
             normalized_progress=norm_progress,
+            evidence_state=self.evidence_state,
+            candidate_duration_ms=self._candidate_duration_ms,
+            net_velocity_m_s=self._net_velocity_m_s,
         )
 
-    def _interpolate_boundary_ns(self, threshold: float, *, rising: bool) -> int:
+    def _feature_norm(self, values: np.ndarray) -> float:
+        weight = 0.25 if self.motion_mode == "whole_hand" else self._z_weight
+        return float(np.sqrt(np.mean(
+            values[:, 0]**2 + values[:, 1]**2 + weight * values[:, 2]**2
+        )))
+
+    def _clear_candidate(self) -> None:
+        self._candidate_start_ns = None
+        self._candidate_onset_ns = None
+        self._candidate_point = None
+        self._candidate_duration_ms = 0.0
+        self._net_velocity_m_s = 0.0
+
+    @property
+    def evidence_state(self) -> str:
+        if self._latched:
+            return "latched"
+        if self._pending_onset_ns is not None:
+            return "settling" if self._quiet_start_ns is not None else "confirmed"
+        if self._candidate_start_ns is not None:
+            return "candidate"
+        return "idle"
+
+    def _interpolate_boundary_ns(
+        self, threshold: float, *, rising: bool, raw: bool = False,
+    ) -> int:
         if len(self._history) < 2:
             return self._history[-1].t_host_mono_ns if self._history else 0
 
@@ -396,39 +458,67 @@ class DtNormalizedMotionDetector:
         for idx in range(len(entries) - 1, 0, -1):
             curr = entries[idx]
             prev = entries[idx - 1]
+            curr_score = curr.raw_velocity_m_s if raw else curr.smoothed_velocity_m_s
+            prev_score = prev.raw_velocity_m_s if raw else prev.smoothed_velocity_m_s
             crossed = (
                 (
-                    curr.smoothed_velocity_m_s >= threshold
-                    and prev.smoothed_velocity_m_s < threshold
+                    curr_score >= threshold
+                    and prev_score < threshold
                 )
                 if rising
                 else (
-                    curr.smoothed_velocity_m_s <= threshold
-                    and prev.smoothed_velocity_m_s > threshold
+                    curr_score <= threshold
+                    and prev_score > threshold
                 )
             )
             if not crossed:
                 continue
 
-            delta_v = curr.smoothed_velocity_m_s - prev.smoothed_velocity_m_s
+            delta_v = curr_score - prev_score
             if abs(delta_v) <= 1e-12:
                 return curr.t_host_mono_ns
 
-            ratio = min(1.0, max(0.0, (threshold - prev.smoothed_velocity_m_s) / delta_v))
+            ratio = min(1.0, max(0.0, (threshold - prev_score) / delta_v))
             dt_ns = curr.t_host_mono_ns - prev.t_host_mono_ns
             return prev.t_host_mono_ns + int(round(dt_ns * ratio))
 
         return entries[-1].t_host_mono_ns
 
-    def get_window_result(self) -> MotionWindowResult:
-        """Return current action window detection summary."""
+    def get_window_result(
+        self, now_host_mono_ns: int | None = None, *, window_start_ns: int | None = None,
+    ) -> MotionWindowResult:
+        """Return observed evidence; an unobserved tail cannot extend a motion interval."""
+        stale_tail = now_host_mono_ns is not None and (
+            self._prev_point_t_ns is None
+            or now_host_mono_ns - self._prev_point_t_ns > 250_000_000
+        )
+        missing_prefix = window_start_ns is not None and (
+            self._first_valid_host_ns is None
+            or self._first_valid_host_ns - window_start_ns > 250_000_000
+        )
+        insufficient = (
+            missing_prefix or
+            self._candidate_start_ns is not None or self._unconfirmed_candidates > 0
+            or self._invalid_samples > 0
+            or self._valid_observation_ns < (
+                self._min_motion_duration_ns + self._min_still_duration_ns
+            )
+        )
+        uncertain = not self._latched and (
+            stale_tail or (self._pending_onset_ns is None and insufficient)
+        )
         return MotionWindowResult(
             onset_host_mono_ns=self._window_onset_ns,
             offset_host_mono_ns=self._window_offset_ns,
             latched=self._latched,
-            active_onset_host_mono_ns=self._pending_onset_ns if not self._latched else None,
+            active_onset_host_mono_ns=(self._pending_onset_ns
+                                      if not self._latched and not stale_tail else None),
             peak_velocity_m_s=self._peak_velocity_m_s,
             sample_count=self._sample_count,
+            uncertain=uncertain,
+            unconfirmed_candidates=self._unconfirmed_candidates,
+            invalid_samples=self._invalid_samples,
+            valid_observation_ms=self._valid_observation_ns / 1e6,
         )
 
     def reset_window(self) -> None:
@@ -437,12 +527,19 @@ class DtNormalizedMotionDetector:
         self._smoothed_velocity_m_s = 0.0
         self._history.clear()
         self._pending_onset_ns = None
-        self._last_still_since_ns = None
         self._window_onset_ns = None
         self._window_offset_ns = None
         self._latched = False
         self._peak_velocity_m_s = 0.0
         self._sample_count = 0
+        self._vector_velocity = None
+        self._clear_candidate()
+        self._quiet_start_ns = None
+        self._pending_offset_ns = None
+        self._unconfirmed_candidates = 0
+        self._invalid_samples = 0
+        self._valid_observation_ns = 0
+        self._first_valid_host_ns = None
 
     def reset(self) -> None:
         """Full reset clearing both window state and previous 3D point memory."""

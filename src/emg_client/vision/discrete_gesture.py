@@ -33,6 +33,7 @@ class DiscreteDetectionStatus(StrEnum):
     DETECTED = "detected"
     TIMEOUT_NO_MOTION = "timeout_no_motion"
     TIMEOUT_TRUNCATED = "timeout_truncated"
+    UNCERTAIN = "uncertain"
 
 
 def _csv_escape(value: str) -> str:

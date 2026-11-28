@@ -129,7 +129,9 @@ def test_trial_asset_switch_and_countdown_without_new_snapshot(
 
     state.advance_time(now + 4_000_000_000)
     snap = state.advance_time(now + 7_000_000_000)
-    assert snap.last_detection_status == "timeout_no_motion"
+    # Timer-only progression provides no visual evidence of stillness.
+    assert snap.last_detection_status == "uncertain"
+    assert "无法确认" in snap.prompt_subtitle
     assert not snap.action_completed_check
     monitor.set_discrete_snapshot(snap)
     movie = monitor._movie

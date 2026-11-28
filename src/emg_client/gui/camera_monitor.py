@@ -385,7 +385,10 @@ class CameraMonitor(QWidget):
             self._card(painter, fill, QColor(33, 131, 77, 235), 5)
         painter.setPen(_TEXT)
         painter.setFont(self._font(9, bold=True))
-        painter.drawText(bar.adjusted(9, 0, -9, 0), _ALIGN_LEFT, "运动检测")
+        evidence = snapshot.get("motion_evidence_state", "idle")
+        label = {"candidate": "确认动作中", "confirmed": "已确认运动", "settling": "确认停稳中",
+                 "latched": "动作完成"}.get(evidence, "运动检测")
+        painter.drawText(bar.adjusted(9, 0, -9, 0), _ALIGN_LEFT, label)
         unit = "图像/s" if snapshot.get("motion_metric_unit") == "image/s" else "m/s"
         text = f"{snapshot['motion_velocity_m_s']:.3f} {unit}"
         painter.drawText(
