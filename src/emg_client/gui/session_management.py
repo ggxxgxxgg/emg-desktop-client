@@ -72,6 +72,13 @@ class SessionManagementPanel(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
+        self.upload_help = QLabel(
+            "上传顺序：① 在右侧登录平台  →  ② 点击表格中的一行  →  "
+            "③ 点击“上传到平台”，等待完成  →  ④ 点击“打开平台回放”。\n"
+            "多份数据请逐行上传。受试者和标签可暂不填写；上传不需要启动采集。"
+        )
+        self.upload_help.setWordWrap(True)
+        root.addWidget(self.upload_help)
 
         filters = QGroupBox("筛选实验")
         filter_layout = QGridLayout(filters)
@@ -107,6 +114,7 @@ class SessionManagementPanel(QWidget):
         root.addWidget(filters)
 
         self.table = QTableWidget(0, 7)
+        self.table.setMinimumHeight(120)
         self.table.setHorizontalHeaderLabels(
             ("时间", "会话", "模式", "受试者", "质量", "大小", "上传")
         )
@@ -177,7 +185,8 @@ class SessionManagementPanel(QWidget):
         account_layout.addRow("用户名", self.username_edit)
         account_layout.addRow("密码", self.password_edit)
         account_layout.addRow(self.login_button, self.logout_button)
-        account_layout.addRow(self.devices_button, self.account_status)
+        account_layout.addRow(self.devices_button)
+        account_layout.addRow(self.account_status)
         actions.addWidget(account)
         self.cloud_poll = QTimer(self)
         self.cloud_poll.setInterval(100)
