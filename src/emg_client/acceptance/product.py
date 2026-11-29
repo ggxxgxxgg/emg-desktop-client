@@ -31,6 +31,7 @@ def run_product(
     gatt_probe: dict | None = None,
     probe_before_product: bool = False,
     motion_modes: str = "configured",
+    hand_side: str = "right",
 ) -> None:
     # Imported only for the product suite: link diagnostics also work without a display server.
     from PySide6.QtCore import QCoreApplication, QEvent
@@ -40,6 +41,8 @@ def run_product(
     from emg_client.gui.controller import WorkbenchController
     from emg_client.processes.supervisor import ProcessSupervisor
 
+    if hand_side not in {"left", "right"}:
+        raise ValueError("Product hand_side must be left or right")
     if probe_before_product:
         if gatt_probe is not None or keep_open:
             raise ValueError("Probe-to-product requires its own bounded product run")
@@ -61,7 +64,6 @@ def run_product(
     if scan_adapter is not None:
         config.emg.bluez_adapter = scan_adapter
     config.vision.shm_preview_name = "acceptance_" + evidence.path.name.replace("-", "_")
-    config.vision.record_raw_video = False
     config.discrete.labels = [
         GestureLabelItem(1, "移动手部后停稳"),
         GestureLabelItem(2, "保持静止等待超时"),
@@ -88,9 +90,16 @@ def run_product(
     settings = evidence.path / "product-settings.json"
     config.save_json(settings)
     evidence.report["product_config"] = config.to_dict()
+    evidence.report["product_hand_side"] = hand_side
+    evidence.report["motion_validation"] = (
+        "not_evaluated_simulated" if mode == "mock" else "operator_review_required"
+    )
     evidence.save()
     app = QApplication.instance() or QApplication([])
     window = EmgMainWindow(config)
+    window.task_panel.hand_side.setCurrentIndex(
+        window.task_panel.hand_side.findData(hand_side)
+    )
     class ProbeSupervisor(ProcessSupervisor):
         def shutdown_all(self, timeout_sec=None):
             # A cancelled native scan/connect can take longer than the normal 5s shutdown.
@@ -173,8 +182,10 @@ def run_product(
                 phase1_ready = True
                 evidence.event("product_resuming_on_existing_connection")
                 window.setEnabled(True)
+            hand_name = "左手" if hand_side == "left" else "右手"
             print(
-                "产品采集：保持右手在摄像头内。离散第 1 个动作移动后停稳，第 2 个保持静止。",
+                f"产品采集：保持{hand_name}在摄像头内。"
+                "离散第 1 个动作移动后停稳，第 2 个保持静止。",
                 flush=True,
             )
             if not probe_before_product:
@@ -248,6 +259,20 @@ def run_product(
                 artifact["checks"]["source_kind"] = (
                     artifact["quality"]["source_kind"] == config.emg.source_kind
                 )
+                artifact["checks"]["hand_side"] = artifact["manifest"]["hand_side"] == hand_side
+                if config.vision.record_raw_video:
+                    recording = artifact["quality"].get("video_recording") or {}
+                    artifact["checks"]["video_finalized"] = bool(
+                        recording.get("enabled") and recording.get("finalized")
+                        and recording.get("video_path") and recording.get("frames_csv_path")
+                        and Path(recording["video_path"]).is_file()
+                        and Path(recording["frames_csv_path"]).is_file()
+                    )
+                    artifact["checks"]["video_frames_preserved"] = (
+                        recording.get("written_frames", 0) > 0
+                        and recording.get("written_frames") == recording.get("submitted_frames")
+                        and recording.get("dropped_frames") == recording.get("write_errors") == 0
+                    )
                 if "notification_accounting" in stopped:
                     before = started["notification_accounting"]
                     after = stopped["notification_accounting"]

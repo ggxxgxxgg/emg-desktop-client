@@ -70,6 +70,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--motion-modes", choices=("configured", "both"), default="configured",
                         help="both: continuous plus four motion/transition combinations")
+    parser.add_argument("--hand-side", choices=("left", "right"), default="right",
+                        help="Operator-selected product hand, recorded in every session bundle")
     parser.add_argument(
         "--config", type=Path, help="Product camera/model/platform JSON configuration"
     )
@@ -222,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
                 tick_unit=args.tick_unit,
                 scan_adapter=args.scan_adapter,
                 config_path=args.config,
+                hand_side=args.hand_side,
                 continuous_seconds=args.product_seconds or (0.5 if args.mode == "mock" else 15),
                 keep_open=args.mode == "real" and not args.close_after_product,
                 **product_options,

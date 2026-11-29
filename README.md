@@ -31,6 +31,19 @@ QT_QPA_PLATFORM=offscreen PYTHONPATH=src python -m emg_client --self-check --pla
 
 ## 手动蓝牙验收工具（S018）
 
+2026-11-29 用户确认设备问题已解决，当前继续 S015 动作与正常产品验收。
+恢复后的单次入口见
+[设备恢复后验收说明](../../docs/AI%20dev%20docs/1.0.0/手动测试/S015设备恢复后验收.md)。
+`ble_acceptance.py --suite product --motion-modes both --hand-side left` 使用正常连接路径，
+生成连续和两种动作检测 × 两种流转方式的五份包；`--hand-side` 默认 `right`，
+必须与实际采集手一致。配置中的 `vision.record_raw_video` 会保留，开启时视频与
+逐帧时间索引存于本轮 `sessions/videos/`，不进入上传 ZIP；工具同时检查录像收尾与
+帧守恒。动作参数来自传入的配置，本轮配置副本保存在报告目录，不覆盖原配置。
+`motion_validation` 单列动作验收状态，流程完成与文件检查通过不代表动作准确率通过。
+平台实验 8/9 已完成上传、转换与回放；本轮入口采完关闭，不重复上传。
+
+以下为历史定位工具的用途；仅在新的失败证据指向对应阶段时使用。
+
 已完成的 **S015 L/P诊断入口**为 `scripts/gatt_diagnostic.py`，默认 Mock；用户真实运行方式见
 [本机操作说明](../../docs/AI%20dev%20docs/1.0.0/手动测试/S015真实蓝牙测试操作说明.md)。
 L 直接调用传输，P 走正常 GUI/spawn/P2 到 Source 的 GATT 停点；均在 FAD2/cmd7 前
