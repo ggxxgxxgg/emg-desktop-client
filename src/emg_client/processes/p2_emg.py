@@ -25,6 +25,7 @@ from emg_client.contracts.ipc import (
 from emg_client.emg.ble_source import (
     BleakEmgSource,
     BleakGattTransport,
+    BleCommandRejected,
     BleDiscoveredDevice,
     BleGattTransport,
     filter_and_rank_discovered_devices,
@@ -149,6 +150,7 @@ class P2EmgRuntime:
 
         self._session_active: bool = False
         self._session_id: str | None = None
+        self._session_errors: list[dict[str, Any]] = []
         self._last_heartbeat_mono: float = time.monotonic()
 
     @property
@@ -199,6 +201,8 @@ class P2EmgRuntime:
             payload["notification_accounting"] = self._source.notification_accounting()
             if self._acceptance_single_connection:
                 payload["acceptance_transport_errors"] = self._source.transport.async_errors
+        if self._session_errors:
+            payload["quality_metrics"]["session_errors"] = list(self._session_errors)
         payload.update(extra)
         return payload
 
@@ -271,13 +275,54 @@ class P2EmgRuntime:
             return None
 
         timeout = self._read_timeout_sec if read_timeout_s is None else float(read_timeout_s)
-        raw_batch = self._source.read_batch(timeout_s=timeout)
+        try:
+            raw_batch = self._source.read_batch(timeout_s=timeout)
+        except BleCommandRejected as exc:
+            self._report_session_failure(exc, operation="recover_stream")
+            return None
         if raw_batch is None or raw_batch.sample_count == 0:
             return None
 
         processed_batch = self._pipeline.process_batch(raw_batch)
         self._enqueue_processed_batch(processed_batch)
         return processed_batch
+
+    def _report_session_failure(
+        self, exc: Exception, *, operation: str, correlation_id: str | None = None,
+    ) -> None:
+        """Publish terminal state immediately and keep the original reply outside aborted ZIPs."""
+        self._session_active = False
+        detail: dict[str, Any] = {
+            "error": f"Failed to start EMG session ({operation}, {type(exc).__name__}): {exc}",
+            "operation": operation, "error_type": type(exc).__name__,
+            "traceback": traceback.format_exc(), "session_terminal": True,
+        }
+        if isinstance(exc, BleCommandRejected):
+            detail["device_response"] = exc.response
+            reason = str(exc.response.get("error") or exc.response.get("status") or "未知原因")
+            detail["user_message"] = (
+                f"腕带拒绝采集命令：{reason}。本次采集已停止，自动重连已暂停。"
+                "请确认腕带已完成开机，再点击连接和开始采集；若再次出现，请检查错误报告。"
+            )
+        payload = self.build_telemetry_payload(**detail)
+        directory = Path(self._config.data_root_dir) / "diagnostics" / "emg-errors"
+        report = directory / (datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ") + f"-{self._pid}.json")
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            payload["diagnostic_path"] = str(report)
+            with report.open("x", encoding="utf-8") as stream:
+                json.dump(payload, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+        except OSError as write_error:
+            payload.pop("diagnostic_path", None)
+            payload["diagnostic_write_error"] = str(write_error)
+        self._session_errors.append({
+            key: payload[key] for key in (
+                "error", "operation", "error_type", "device_response", "diagnostic_path",
+                "diagnostic_write_error",
+            ) if key in payload
+        })
+        self.emit_status(StatusEventType.ERROR, correlation_id=correlation_id, payload=payload)
 
     def _resolve_pipeline_update_config(self, payload: dict[str, Any]) -> EmgPipelineConfig:
         if "pipeline_config" in payload:
@@ -641,6 +686,8 @@ class P2EmgRuntime:
 
         if cmd.command_type == ControlCommandType.START_SESSION:
             operation = "connect"
+            self._session_id = str(cmd.payload.get("session_id", "default"))
+            self._session_errors = []
             try:
                 if self._scan_thread is not None:
                     raise RuntimeError("Stop scanning before starting collection")
@@ -654,24 +701,14 @@ class P2EmgRuntime:
                     operation = "start_stream"
                     self._source.start_stream()
                 self._session_active = True
-                self._session_id = str(cmd.payload.get("session_id", "default"))
                 self.emit_status(
                     StatusEventType.SESSION_STARTED,
                     correlation_id=cmd.command_id,
                     payload=self.build_telemetry_payload(),
                 )
             except Exception as exc:
-                self._session_active = False
-                self.emit_status(
-                    StatusEventType.ERROR,
-                    correlation_id=cmd.command_id,
-                    payload={
-                        "error": f"Failed to start EMG session ({operation}, "
-                                 f"{type(exc).__name__}): {exc}",
-                        "operation": operation, "error_type": type(exc).__name__,
-                        "traceback": traceback.format_exc(),
-                    },
-                )
+                self._report_session_failure(exc, operation=operation,
+                                             correlation_id=cmd.command_id)
             return True
 
         if cmd.command_type == ControlCommandType.STOP_SESSION:
@@ -798,7 +835,10 @@ class P2EmgRuntime:
         """Keep the selected BLE link alive while no collection session is active."""
         if (not self._session_active and self._scan_thread is None
                 and isinstance(self._source, BleakEmgSource)):
-            self._source.maintain_connection()
+            try:
+                self._source.maintain_connection()
+            except BleCommandRejected as exc:
+                self._report_session_failure(exc, operation="recover_connection")
 
     def run_forever(self) -> None:
         """Execute the main P2 EMG worker event loop until SHUTDOWN command."""

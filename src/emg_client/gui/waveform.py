@@ -56,6 +56,7 @@ class EmgWaveformMonitor(QWidget):
     batch_appended = Signal(object, int)
     cleared = Signal()
     sample_rate_changed = Signal(int)
+    processing_changed = Signal(str, bool)
 
     def __init__(
         self,
@@ -92,6 +93,7 @@ class EmgWaveformMonitor(QWidget):
         self._focused_channel: int | None = None
         self._hovered_channel: int | None = None
         self._signal_normalized = False
+        self._rectify_mode = "none"
         self._acquisition_active = False
         self._has_received_data = False
         self._last_scale_value = 0.0
@@ -191,6 +193,9 @@ class EmgWaveformMonitor(QWidget):
         self.scale_label.setProperty("role", "muted")
         self.sample_label = QLabel("等待 EMG 数据", self)
         self.sample_label.setProperty("role", "muted")
+        self.processing_label = QLabel(self)
+        self.processing_label.setProperty("role", "caption")
+        self.processing_label.setWordWrap(True)
 
         controls = QHBoxLayout()
         controls.setContentsMargins(0, 0, 0, 4)
@@ -235,6 +240,7 @@ class EmgWaveformMonitor(QWidget):
         layout.setSpacing(0)
         layout.addLayout(controls)
         layout.addLayout(channel_row)
+        layout.addWidget(self.processing_label)
         layout.addLayout(meta_row)
         layout.addWidget(self.canvas, 1)
 
@@ -243,6 +249,7 @@ class EmgWaveformMonitor(QWidget):
         self._timer.setInterval(max(1, round(1000 / self.refresh_hz)))
         self._timer.timeout.connect(self._paint_if_needed)
         self._timer.start()
+        self._refresh_processing_label()
 
     @property
     def display_mode(self) -> str:
@@ -268,6 +275,33 @@ class EmgWaveformMonitor(QWidget):
             self._signal_normalized = normalized
             self._dirty = True
             self._refresh_meta_labels()
+            self._refresh_processing_label()
+            self.processing_changed.emit(self._rectify_mode, self._signal_normalized)
+
+    def set_rectify_mode(self, mode: str) -> None:
+        if mode == self._rectify_mode:
+            return
+        self._rectify_mode = mode
+        self._refresh_processing_label()
+        self.processing_changed.emit(self._rectify_mode, self._signal_normalized)
+
+    def _refresh_processing_label(self) -> None:
+        name = {"none": "滤波波形", "full_wave": "全波整流", "rms": "RMS 波形"}[
+            self._rectify_mode
+        ]
+        self.mode_combo.setItemText(self.mode_combo.findData("filtered"), name)
+        if self._display_mode == "raw":
+            text = "原始波形：未滤波、未整流。"
+        else:
+            text = {
+                "none": "滤波波形：未整流，保留正负值。",
+                "full_wave": "全波整流：取绝对值，负半波翻至零线上方。",
+                "rms": "RMS：显示窗口均方根，为非负幅值。",
+            }[self._rectify_mode]
+            if self._signal_normalized:
+                text += " 后续已归一化，最终正负与尺度取决于归一化方式。"
+        self.processing_label.setText(text)
+        self.mode_combo.setToolTip(text)
 
     def set_acquisition_active(self, active: bool) -> None:
         active = bool(active)
@@ -434,6 +468,7 @@ class EmgWaveformMonitor(QWidget):
             self._has_received_data = source._has_received_data
         self.set_theme(source._theme)
         self.set_signal_normalized(source._signal_normalized)
+        self.set_rectify_mode(source._rectify_mode)
         self.set_acquisition_active(source._acquisition_active)
         self.set_display_mode(source._display_mode)
         self.set_view_seconds(source._view_seconds)
@@ -445,6 +480,7 @@ class EmgWaveformMonitor(QWidget):
 
     def _mode_changed(self, index: int) -> None:
         self._display_mode = str(self.mode_combo.itemData(index))
+        self._refresh_processing_label()
         self._refresh_meta_labels()
         self._dirty = True
 

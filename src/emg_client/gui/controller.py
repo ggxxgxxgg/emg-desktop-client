@@ -362,8 +362,8 @@ class WorkbenchController(QObject):
             return
         self.window.camera_monitor.set_mode("continuous")
         self.window.camera_monitor.set_discrete_snapshot(None)
-        if self.window.camera_monitor.camera_state in {"preloading", "error", "unavailable"}:
-            self.window.camera_monitor.set_camera_state("waiting_frame")
+        self.window.camera_monitor.set_session_started(0)
+        self.window.camera_monitor.set_camera_state("waiting_frame")
         self._preview_bridge.attach(str(name), ready_event=self.supervisor.preview_ready_event)
         self._preview_bridge.trigger()
 
@@ -781,9 +781,20 @@ class WorkbenchController(QObject):
             self._filter_timer.start()
 
         if event == Event.ERROR:
-            self.window.show_notice(payload.get("error", "采集进程报告错误。"), error=True)
+            message = payload.get("user_message") or payload.get("error", "采集进程报告错误。")
+            self.window.show_notice(message, error=True)
+            self.window.notice.setToolTip(
+                f"{payload.get('error', message)}\n"
+                f"错误报告：{payload.get('diagnostic_path', '未生成')}"
+            )
             if request == Command.START_SESSION and self._state == "starting":
                 self._finish_session(abort=True)
+            elif (role == Role.P2_EMG and payload.get("session_terminal")
+                  and payload.get("session_id") == self._session.get("session_id")
+                  and self._state == "active"):
+                self._session_error = True
+                # Preserve everything already received; startup failure alone aborts an empty ZIP.
+                self._finish_session()
             elif request == Command.STOP_SESSION and role == Role.P4_STORAGE:
                 self._return_to_idle()
             elif self._state == "stopping":

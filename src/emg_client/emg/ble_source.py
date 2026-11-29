@@ -39,6 +39,16 @@ from emg_client.platform_adapters.registry import get_platform_bundle
 logger = logging.getLogger(__name__)
 
 
+class BleCommandRejected(RuntimeError):
+    """A matching device reply explicitly rejected a command, rather than a link timeout."""
+
+    def __init__(self, response: dict[str, Any]) -> None:
+        self.response = dict(response)
+        super().__init__(
+            f"FAD2 rejected cmd={response.get('cmd')} req={response.get('req')}: {response}"
+        )
+
+
 class BleConnectionPhase(StrEnum):
     """Lifecycle phases for the two-phase wristband2 BLE GATT protocol."""
 
@@ -1198,7 +1208,7 @@ class BleakEmgSource(EmgDeviceSource):
         return (
             response.get("status") in ("ok", "success") or response.get("ok") in (1, True)
         ) and response.get("ok") not in (0, False) and response.get("status") not in (
-            "error", "failed", "failure"
+            "error", "fail", "failed", "failure"
         )
 
     def _write_acknowledged_command(self, payload: bytes) -> None:
@@ -1238,7 +1248,10 @@ class BleakEmgSource(EmgDeviceSource):
             if response is None:
                 raise ConnectionError(f"Disconnected while awaiting FAD2 cmd={cmd} req={req}")
             accepted = self._ack_is_success(response)
-            if not accepted or (cmd == 8 and "sr" in response and response["sr"] != command["sr"]):
+            if not accepted:
+                self._link_diagnostics.command_rejected_count += 1
+                raise BleCommandRejected(response)
+            if cmd == 8 and "sr" in response and response["sr"] != command["sr"]:
                 self._link_diagnostics.command_rejected_count += 1
                 raise RuntimeError(f"FAD2 rejected/mismatched cmd={cmd} req={req}: {response}")
             self._link_diagnostics.command_ack_count += 1
@@ -1421,8 +1434,13 @@ class BleakEmgSource(EmgDeviceSource):
                 self._record_event("stream_start_cleanup_failed", error=str(cleanup_exc),
                                    error_type=type(cleanup_exc).__name__)
             finally:
-                self._manual_disconnect = manual_disconnect
-                self._keep_connection = keep_connection
+                if not isinstance(exc, BleCommandRejected):
+                    self._manual_disconnect = manual_disconnect
+                    self._keep_connection = keep_connection
+            if isinstance(exc, BleCommandRejected):
+                # The device answered: another GATT connection is not a remedy for
+                # a rejected hardware command. Require an explicit operator retry.
+                raise
             raise RuntimeError(error) from exc
 
         now_ns = self._clock_fn()
@@ -1687,6 +1705,13 @@ class BleakEmgSource(EmgDeviceSource):
             self._link_diagnostics.fad3_subscribed = False
             self._link_diagnostics.phase2_streaming = False
             self._record_event("reconnect_failed", stage=stage, error=str(exc))
+            if isinstance(exc, BleCommandRejected):
+                self._keep_connection = False
+                self._manual_disconnect = True
+                self._streaming = False
+                self._stream_start_requested = False
+                self._link_diagnostics.phase = BleConnectionPhase.IDLE
+                raise
             return False
 
     def _attempt_auto_reconnect(self, *, recover_phase2: bool) -> bool:

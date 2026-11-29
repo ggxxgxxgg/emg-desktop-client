@@ -167,6 +167,11 @@ class EmgZoomDialog(QDialog):
         source.batch_appended.connect(self._on_batch)
         source.cleared.connect(self.monitor.clear)
         source.sample_rate_changed.connect(self.monitor.set_sample_rate)
+        source.processing_changed.connect(self._sync_processing)
+
+    def _sync_processing(self, mode: str, normalized: bool) -> None:
+        self.monitor.set_rectify_mode(mode)
+        self.monitor.set_signal_normalized(normalized)
 
     def _on_batch(self, batch, warmup: int) -> None:
         self.monitor.append_batch(batch, warmup_samples=warmup)
@@ -186,6 +191,7 @@ class EmgZoomDialog(QDialog):
             (self._source.batch_appended, self._on_batch),
             (self._source.cleared, self.monitor.clear),
             (self._source.sample_rate_changed, self.monitor.set_sample_rate),
+            (self._source.processing_changed, self._sync_processing),
         ):
             try:
                 sig.disconnect(slot)
@@ -295,6 +301,7 @@ class EmgMainWindow(QMainWindow):
             self.session_panel.refresh()
 
     def _on_processing_updated(self, payload: dict) -> None:
+        self.waveform_monitor.set_rectify_mode(payload["pipeline_config"]["rectify_mode"])
         self.waveform_monitor.set_signal_normalized(bool(self.config.emg.enable_normalize))
         self.changed.emit()
 
@@ -396,6 +403,10 @@ class EmgMainWindow(QMainWindow):
             sample_rate_hz=self.config.emg.sample_rate_hz
         )
         self.waveform_monitor.set_signal_normalized(bool(self.config.emg.enable_normalize))
+        self.waveform_monitor.set_rectify_mode(
+            self.config.emg.rectify_mode
+            or ("full_wave" if self.config.emg.enable_rectify else "none")
+        )
         wf_layout.addWidget(self.waveform_monitor, 1)
 
         wf_footer = QHBoxLayout()
@@ -659,6 +670,7 @@ class EmgMainWindow(QMainWindow):
         action_label: str | None = None,
     ) -> None:
         effective_tone = tone or ("danger" if error else "neutral")
+        self.notice.setToolTip("")
         self.notice_banner.set_message(text, tone=effective_tone, action_label=action_label)
 
     def _toggle_drawer(self, expanded: bool) -> None:

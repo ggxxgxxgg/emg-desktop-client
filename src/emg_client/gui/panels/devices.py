@@ -279,7 +279,8 @@ class BleDevicePanel(CollapsibleSectionCard):
                 "starting_phase2": "正在开流",
                 "disconnecting": "正在断开",
             }.get(link.get("phase"), link.get("phase", ""))
-            if link.get("unexpected_disconnect_count") and not self._connected:
+            if (link.get("unexpected_disconnect_count") and not self._connected
+                    and self._maintaining):
                 phase = "连接中断／等待恢复"
             mtu = link.get("negotiated_mtu") or "未知"
             self.link_summary.setText(f"状态：{phase} · MTU {mtu}")
