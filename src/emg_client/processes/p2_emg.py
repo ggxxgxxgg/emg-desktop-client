@@ -22,6 +22,7 @@ from emg_client.contracts.ipc import (
     StatusEvent,
     StatusEventType,
 )
+from emg_client.emg.batching import EmgMicroBatcher
 from emg_client.emg.ble_source import (
     BleakEmgSource,
     BleakGattTransport,
@@ -34,6 +35,7 @@ from emg_client.emg.contracts import BleConstants, BleDeviceConfig, EmgBatch
 from emg_client.emg.filter_config import EmgPipelineConfig, FilterEpochEvent
 from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID, MockEmgSource
 from emg_client.emg.pipeline import EmgPipeline
+from emg_client.emg.ring_ipc import EmgWaveformShmSpec, EmgWaveformShmWriter
 from emg_client.emg.source import EmgDeviceSource
 from emg_client.logging_setup import configure_process_logging
 from emg_client.platform_adapters.base import BleAdapter
@@ -88,7 +90,8 @@ class P2EmgRuntime:
         status_queue: Any,
         *,
         emg_data_queue: Any | None = None,
-        emg_gui_queue: Any | None = None,
+        emg_waveform_spec: EmgWaveformShmSpec | None = None,
+        micro_batch_seconds: float = 0.0,
         source: EmgDeviceSource | None = None,
         ble_transport: BleGattTransport | None = None,
         pipeline: EmgPipeline | None = None,
@@ -104,7 +107,11 @@ class P2EmgRuntime:
         self._cmd_queue = cmd_queue
         self._status_queue = status_queue
         self._emg_data_queue = emg_data_queue
-        self._emg_gui_queue = emg_gui_queue
+        self._waveform = (EmgWaveformShmWriter(emg_waveform_spec)
+                          if emg_waveform_spec is not None else None)
+        # Direct callers keep the original one-read/one-output API; spawned
+        # product workers explicitly enable the 20 ms micro-window below.
+        self._micro_batcher = EmgMicroBatcher(micro_batch_seconds)
         self._heartbeat_interval_sec = float(heartbeat_interval_sec)
         self._read_timeout_sec = float(read_timeout_sec)
         self._idle_cmd_timeout_sec = float(idle_cmd_timeout_sec)
@@ -204,6 +211,16 @@ class P2EmgRuntime:
         if self._session_errors:
             payload["quality_metrics"]["session_errors"] = list(self._session_errors)
         payload.update(extra)
+        payload["pending_micro_batch_samples"] = self._micro_batcher.sample_count
+        if self._waveform is not None:
+            payload["waveform_transport"] = {
+                "kind": "shared_memory", "name": self._waveform.spec.name,
+                "capacity_samples": self._waveform.spec.capacity,
+                "size_bytes": self._waveform.size_bytes,
+                "produced_samples": self._waveform.produced_samples,
+                "published_samples": self._waveform.published_samples,
+                "contention_dropped_samples": self._waveform.contention_dropped_samples,
+            }
         return payload
 
     def emit_status(
@@ -237,7 +254,7 @@ class P2EmgRuntime:
             self.status_accounting.drop_overflow += 1
         return event
 
-    def _enqueue_processed_batch(self, batch: EmgBatch) -> None:
+    def _enqueue_processed_batch(self, batch: EmgBatch, warmup_samples: int = 0) -> None:
         n_samples = batch.sample_count
         if self._emg_data_queue is not None:
             try:
@@ -251,46 +268,56 @@ class P2EmgRuntime:
             self.data_accounting.record_put_success(1)
             self.sample_accounting.record_put_success(n_samples)
 
-        if self._emg_gui_queue is not None:
-            epoch = max(
-                (
-                    item for item in self._pipeline.epoch_history
-                    if item.sample_seq_at_change <= batch.seq_start
-                ),
-                key=lambda item: item.sample_seq_at_change,
-            )
-            warmup_samples = min(
-                batch.sample_count,
-                max(0, epoch.sample_seq_at_change + epoch.warmup_samples - batch.seq_start),
-            )
-            try:
-                self._emg_gui_queue.put_nowait((batch, warmup_samples))
+        if self._waveform is not None:
+            if self._waveform.publish(batch, warmup_samples):
                 self.gui_accounting.record_put_success(1)
-            except queue.Full:
+            else:
                 self.gui_accounting.record_put_drop(1)
 
-    def acquire_and_process_once(self, read_timeout_s: float | None = None) -> EmgBatch | None:
-        """Read one batch from EmgDeviceSource, filter via EmgPipeline, and enqueue downstream."""
-        if not self._session_active or not self._source.is_streaming:
+    def _process_raw_batch(self, batch: EmgBatch | None) -> EmgBatch | None:
+        if batch is None:
             return None
+        # Use the pipeline's actual state, including session reset, instead of
+        # rescanning an ever-growing epoch history on every GUI publication.
+        warmup = min(batch.sample_count, self._pipeline.warmup_remaining)
+        processed = self._pipeline.process_batch(batch)
+        self._enqueue_processed_batch(processed, warmup)
+        return processed
+
+    def flush_pending_samples(self) -> EmgBatch | None:
+        return self._process_raw_batch(self._micro_batcher.flush())
+
+    def acquire_and_process_once(self, read_timeout_s: float | None = None) -> EmgBatch | None:
+        """Read once, flushing a full/due micro-window without blocking commands."""
+        if not self._session_active or not self._source.is_streaming:
+            return self.flush_pending_samples()
 
         timeout = self._read_timeout_sec if read_timeout_s is None else float(read_timeout_s)
+        if self._micro_batcher.sample_count:
+            now = time.monotonic()
+            due = self._micro_batcher.flush_due(now)
+            if due is not None:
+                return self._process_raw_batch(due)
+            timeout = min(timeout, self._micro_batcher.remaining(now))
         try:
             raw_batch = self._source.read_batch(timeout_s=timeout)
         except BleCommandRejected as exc:
             self._report_session_failure(exc, operation="recover_stream")
             return None
         if raw_batch is None or raw_batch.sample_count == 0:
-            return None
-
-        processed_batch = self._pipeline.process_batch(raw_batch)
-        self._enqueue_processed_batch(processed_batch)
-        return processed_batch
+            return self._process_raw_batch(self._micro_batcher.flush_due(time.monotonic()))
+        result = None
+        for ready in self._micro_batcher.push(
+            raw_batch, now=time.monotonic(), sample_rate_hz=self._source.sample_rate_hz,
+        ):
+            result = self._process_raw_batch(ready)
+        return result
 
     def _report_session_failure(
         self, exc: Exception, *, operation: str, correlation_id: str | None = None,
     ) -> None:
         """Publish terminal state immediately and keep the original reply outside aborted ZIPs."""
+        self.flush_pending_samples()
         self._session_active = False
         detail: dict[str, Any] = {
             "error": f"Failed to start EMG session ({operation}, {type(exc).__name__}): {exc}",
@@ -359,6 +386,7 @@ class P2EmgRuntime:
 
     def _configure_source(self, config: EmgConfig) -> None:
         config.validate()
+        self.flush_pending_samples()
         pipeline_config = EmgPipelineConfig.from_emg_config(config)
         target_id = config.target_device_id or (
             DEFAULT_MOCK_DEVICE_ID if config.source_kind == "mock" else "AA:BB:CC:DD:EE:01"
@@ -681,10 +709,12 @@ class P2EmgRuntime:
         if cmd.command_type in (
             ControlCommandType.DISCOVER_DEVICES, ControlCommandType.CONFIGURE_DEVICE
         ):
+            self.flush_pending_samples()
             self._handle_device_command(cmd)
             return True
 
         if cmd.command_type == ControlCommandType.START_SESSION:
+            self.flush_pending_samples()
             operation = "connect"
             self._session_id = str(cmd.payload.get("session_id", "default"))
             self._session_errors = []
@@ -701,6 +731,8 @@ class P2EmgRuntime:
                     operation = "start_stream"
                     self._source.start_stream()
                 self._session_active = True
+                if self._waveform is not None:
+                    self._waveform.reset()
                 self.emit_status(
                     StatusEventType.SESSION_STARTED,
                     correlation_id=cmd.command_id,
@@ -712,6 +744,7 @@ class P2EmgRuntime:
             return True
 
         if cmd.command_type == ControlCommandType.STOP_SESSION:
+            self.flush_pending_samples()
             # Stop collection while keeping the device connection alive (cmd=5 persistent link)
             stop_errors: list[dict[str, str]] = []
             try:
@@ -732,7 +765,7 @@ class P2EmgRuntime:
                     while self._source.notification_accounting()["pending"]:
                         batch = self._source.drain_buffered_batch()
                         if batch is not None:
-                            self._enqueue_processed_batch(self._pipeline.process_batch(batch))
+                            self._process_raw_batch(batch)
             except Exception as exc:
                 error = {"error": f"Error draining EMG tail ({type(exc).__name__}): {exc}",
                          "operation": "drain_buffered_stream", "error_type": type(exc).__name__}
@@ -762,6 +795,7 @@ class P2EmgRuntime:
 
         if cmd.command_type == ControlCommandType.UPDATE_CONFIG:
             try:
+                self.flush_pending_samples()
                 target_cfg = self._resolve_pipeline_update_config(cmd.payload)
                 epoch_event: FilterEpochEvent = self._pipeline.update_config(target_cfg)
                 self.emit_status(
@@ -780,6 +814,12 @@ class P2EmgRuntime:
             return True
 
         if cmd.command_type == ControlCommandType.SHUTDOWN:
+            if self._session_active:
+                self.handle_command(ControlCommand(
+                    command_type=ControlCommandType.STOP_SESSION,
+                    target_role=self._role, command_id=cmd.command_id,
+                ))
+            self.flush_pending_samples()
             self._scan_stop.set()
             if self._scan_thread is not None:
                 self._scan_thread.join(timeout=5.0)
@@ -796,6 +836,8 @@ class P2EmgRuntime:
                 correlation_id=cmd.command_id,
                 payload=self.build_telemetry_payload(),
             )
+            if self._waveform is not None:
+                self._waveform.close()
             return False
 
         return True
@@ -867,6 +909,7 @@ class P2EmgRuntime:
                     if self._session_active and self._source.is_streaming:
                         self.acquire_and_process_once(read_timeout_s=self._read_timeout_sec)
                 else:
+                    self.flush_pending_samples()
                     if not self.process_pending_commands(
                         wait_timeout_s=self._idle_cmd_timeout_sec
                     ):
@@ -881,7 +924,7 @@ def run_p2_emg_worker(
     config_dict: dict[str, Any],
     heartbeat_interval_sec: float = 0.5,
     emg_data_queue: Any | None = None,
-    emg_gui_queue: Any | None = None,
+    emg_waveform_spec: EmgWaveformShmSpec | None = None,
 ) -> None:
     """Top-level picklable entrypoint for the spawned P2-EMG worker process."""
     config = AppConfig.from_dict(config_dict)
@@ -890,10 +933,15 @@ def run_p2_emg_worker(
         cmd_queue=cmd_queue,
         status_queue=status_queue,
         emg_data_queue=emg_data_queue,
-        emg_gui_queue=emg_gui_queue,
+        emg_waveform_spec=emg_waveform_spec,
+        micro_batch_seconds=0.02,
         heartbeat_interval_sec=heartbeat_interval_sec,
     )
-    runtime.run_forever()
+    try:
+        runtime.run_forever()
+    finally:
+        if runtime._waveform is not None:
+            runtime._waveform.close()
 
 
 __all__ = [

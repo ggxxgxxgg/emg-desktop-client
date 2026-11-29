@@ -1,0 +1,258 @@
+"""Bounded P2 -> P1 waveform snapshots; the P4 recording queue is independent.
+
+P1 owns the segment and unlink, attached writers/readers only close. Both sides
+try the shared lock without waiting: GUI contention never holds up acquisition.
+Unlike a Python seqlock this also supplies synchronization on ARM/macOS. Returned
+arrays own their memory and cannot change when the producer wraps the ring.
+"""
+
+from __future__ import annotations
+
+import json
+import mmap
+import multiprocessing as mp
+import os
+import struct
+import sys
+from dataclasses import dataclass
+from multiprocessing import shared_memory
+from typing import Any
+
+import numpy as np
+
+from emg_client.emg.contracts import EmgBatch
+
+_HEADER = struct.Struct("<8sIIQQQI")
+_MAGIC = b"EMGWAVE1"
+_HEADER_BYTES = 2048
+_ROW = np.dtype([
+    ("seq", "<u8"), ("host", "<i8"), ("device", "<f8"), ("tick_ms", "<f8"),
+    ("tick_raw", "<i8"), ("stream", "<f8"), ("raw", "<f8", (16,)),
+    ("filtered", "<f8", (16,)), ("epoch", "<u8"), ("publication", "<u8"),
+    ("warmup", "u1"), ("has_filtered", "u1"),
+])
+
+
+class _PosixAttachment:
+    """Python 3.12 attach without touching the owner's resource-tracker entry."""
+
+    def __init__(self, name: str, *, readonly: bool) -> None:
+        import _posixshmem
+
+        fd = _posixshmem.shm_open("/" + name.lstrip("/"),
+                                 os.O_RDONLY if readonly else os.O_RDWR, mode=0o600)
+        try:
+            self._mapping = mmap.mmap(fd, os.fstat(fd).st_size,
+                                      access=mmap.ACCESS_READ if readonly else mmap.ACCESS_WRITE)
+        finally:
+            os.close(fd)
+        self.buf = memoryview(self._mapping)
+
+    def close(self) -> None:
+        self.buf.release()
+        self._mapping.close()
+
+
+def _attach(name: str, *, readonly: bool):
+    if os.name == "nt":
+        return shared_memory.SharedMemory(name=name, create=False)
+    if sys.version_info >= (3, 13):
+        return shared_memory.SharedMemory(name=name, create=False, track=False)
+    return _PosixAttachment(name, readonly=readonly)
+
+
+@dataclass(frozen=True)
+class EmgWaveformShmSpec:
+    """Small spawn argument; the name identifies one producer generation."""
+
+    name: str
+    capacity: int
+    lock: Any
+
+
+class EmgWaveformShmWriter:
+    """Single publisher. Use create in P1, then attach the spec in P2."""
+
+    @classmethod
+    def create(cls, capacity: int = 16384) -> EmgWaveformShmWriter:
+        if capacity < 1:
+            raise ValueError("waveform capacity must be positive")
+        lock = mp.get_context("spawn").Lock()
+        shm = shared_memory.SharedMemory(create=True, size=_HEADER_BYTES + capacity * _ROW.itemsize)
+        try:
+            _HEADER.pack_into(shm.buf, 0, _MAGIC, 1, capacity, 0, 0, 0, 0)
+            return cls(EmgWaveformShmSpec(shm.name, capacity, lock), _owner=shm)
+        except BaseException:
+            shm.close()
+            shm.unlink()
+            raise
+
+    def __init__(self, spec: EmgWaveformShmSpec, *, _owner=None) -> None:
+        self.spec = spec
+        self._owner = _owner is not None
+        self._shm = _owner if _owner is not None else _attach(spec.name, readonly=False)
+        self._rows = np.ndarray((spec.capacity,), dtype=_ROW, buffer=self._shm.buf,
+                                offset=_HEADER_BYTES)
+        self._closed = False
+        self._identity: tuple | None = None
+        self._identity_bytes = b""
+        self._reset_pending = False
+        self.produced_samples = 0
+        self.published_samples = 0
+        self.contention_dropped_samples = 0
+
+    @property
+    def size_bytes(self) -> int:
+        return _HEADER_BYTES + self.spec.capacity * _ROW.itemsize
+
+    def reset(self) -> None:
+        """Drop previous-session display history without delaying acquisition."""
+        if self._closed:
+            raise RuntimeError("waveform writer is closed")
+        self._reset_pending = True
+        if self.spec.lock.acquire(False):
+            try:
+                magic, version, capacity, total, _, publication, size = _HEADER.unpack_from(
+                    self._shm.buf,
+                )
+                _HEADER.pack_into(self._shm.buf, 0, magic, version, capacity, total, total,
+                                  publication, size)
+                self._reset_pending = False
+            finally:
+                self.spec.lock.release()
+
+    def publish(self, batch: EmgBatch, warmup_samples: int = 0) -> bool:
+        if self._closed:
+            raise RuntimeError("waveform writer is closed")
+        count = batch.sample_count
+        if not count:
+            return True
+        identity = (batch.source_kind, batch.device_id, batch.tick_unit)
+        if identity != self._identity:
+            encoded = json.dumps(identity, ensure_ascii=False).encode("utf-8")
+            if len(encoded) > _HEADER_BYTES - _HEADER.size:
+                raise ValueError("waveform source identity exceeds header capacity")
+            self._identity, self._identity_bytes = identity, encoded
+        self.produced_samples += count
+        if not self.spec.lock.acquire(False):
+            self.contention_dropped_samples += count
+            return False
+        try:
+            _, _, _, total, floor, publication, size = _HEADER.unpack_from(self._shm.buf)
+            old_identity = bytes(self._shm.buf[_HEADER.size:_HEADER.size + size])
+            if self._reset_pending or old_identity != self._identity_bytes:
+                floor = total
+            identity_end = _HEADER.size + len(self._identity_bytes)
+            self._shm.buf[_HEADER.size:identity_end] = self._identity_bytes
+            # An oversized publication keeps its tail; cursor arithmetic still
+            # accounts for every overwritten sample, including the unused prefix.
+            skip = max(0, count - self.spec.capacity)
+            position = (total + skip) % self.spec.capacity
+            kept = count - skip
+            first = min(kept, self.spec.capacity - position)
+            for offset, dest, length in ((skip, position, first), (skip + first, 0, kept - first)):
+                if not length:
+                    continue
+                rows = self._rows[dest:dest + length]
+                src = slice(offset, offset + length)
+                rows["seq"] = np.arange(batch.seq_start + offset, batch.seq_start + offset + length)
+                for field, attr in (("host", "t_host_mono_ns"), ("device", "t_device_s"),
+                                    ("tick_ms", "tick_ms"), ("tick_raw", "tick_raw"),
+                                    ("stream", "t_stream_s"), ("raw", "raw_uv")):
+                    rows[field] = getattr(batch, attr)[src]
+                rows["has_filtered"] = batch.filtered_uv is not None
+                if batch.filtered_uv is not None:
+                    rows["filtered"] = batch.filtered_uv[src]
+                rows["epoch"] = batch.clock_epoch_id
+                rows["publication"] = publication + 1
+                rows["warmup"] = np.arange(offset, offset + length) < warmup_samples
+            _HEADER.pack_into(self._shm.buf, 0, _MAGIC, 1, self.spec.capacity, total + count,
+                              floor, publication + 1, len(self._identity_bytes))
+            self._reset_pending = False
+            self.published_samples += count
+            return True
+        finally:
+            self.spec.lock.release()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._rows = None
+        self._shm.close()
+        if self._owner:
+            try:
+                self._shm.unlink()
+            except FileNotFoundError:
+                pass
+        self._closed = True
+
+
+class EmgWaveformShmReader:
+    """Single consumer with explicit overwritten-sample and contention counters."""
+
+    def __init__(self, spec: EmgWaveformShmSpec) -> None:
+        self.spec = spec
+        self._shm = _attach(spec.name, readonly=True)
+        self._rows = np.ndarray((spec.capacity,), dtype=_ROW, buffer=self._shm.buf,
+                                offset=_HEADER_BYTES)
+        self._closed = False
+        self.cursor = 0
+        self.consumed_samples = 0
+        self.overwritten_samples = 0
+        self.busy_reads = 0
+
+    def read(self, max_batches: int = 500) -> list[tuple[EmgBatch, int]]:
+        if self._closed:
+            raise RuntimeError("waveform reader is closed")
+        if max_batches <= 0:
+            return []
+        if not self.spec.lock.acquire(False):
+            self.busy_reads += 1
+            return []
+        try:
+            magic, version, capacity, total, floor, _, size = _HEADER.unpack_from(self._shm.buf)
+            if (magic, version, capacity) != (_MAGIC, 1, self.spec.capacity):
+                raise ValueError("invalid waveform header")
+            start = max(self.cursor, floor, total - capacity)
+            if start == total:
+                self.overwritten_samples += start - self.cursor
+                self.cursor = start
+                return []
+            count = total - start
+            position = start % capacity
+            first = min(count, capacity - position)
+            snapshot = np.empty(count, dtype=_ROW)
+            snapshot[:first] = self._rows[position:position + first]
+            snapshot[first:] = self._rows[:count - first]
+            identity = bytes(self._shm.buf[_HEADER.size:_HEADER.size + size])
+        finally:
+            self.spec.lock.release()
+
+        # Materialization happens outside the critical section. Publication
+        # boundaries preserve warmup prefixes, clock epochs and sequence gaps.
+        source, device, tick_unit = json.loads(identity)
+        ends = np.r_[np.flatnonzero(np.diff(snapshot["publication"])) + 1, count]
+        result: list[tuple[EmgBatch, int]] = []
+        begin = 0
+        for end in ends[:max_batches]:
+            rows = snapshot[begin:end]
+            result.append((EmgBatch(
+                source_kind=source, device_id=device, seq_start=int(rows["seq"][0]),
+                t_host_mono_ns=rows["host"].copy(), t_device_s=rows["device"].copy(),
+                raw_uv=rows["raw"].copy(), tick_ms=rows["tick_ms"].copy(),
+                filtered_uv=rows["filtered"].copy() if rows["has_filtered"][0] else None,
+                tick_raw=rows["tick_raw"].copy(), tick_unit=tick_unit,
+                clock_epoch_id=int(rows["epoch"][0]), t_stream_s=rows["stream"].copy(),
+                _trusted=True,
+            ), int(np.count_nonzero(rows["warmup"]))))
+            begin = int(end)
+        self.overwritten_samples += start - self.cursor
+        self.consumed_samples += begin
+        self.cursor = start + begin
+        return result
+
+    def close(self) -> None:
+        if not self._closed:
+            self._rows = None
+            self._shm.close()
+            self._closed = True

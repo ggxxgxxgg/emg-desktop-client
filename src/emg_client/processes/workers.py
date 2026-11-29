@@ -60,7 +60,7 @@ def worker_entrypoint(
     config_dict: dict[str, Any],
     heartbeat_interval_sec: float = 0.5,
     emg_data_queue: Any | None = None,
-    emg_gui_queue: Any | None = None,
+    emg_waveform_spec: Any | None = None,
     vision_data_queue: Any | None = None,
     vision_gui_queue: Any | None = None,
     preview_ready_event: Any | None = None,
@@ -76,7 +76,7 @@ def worker_entrypoint(
             config_dict=config_dict,
             heartbeat_interval_sec=heartbeat_interval_sec,
             emg_data_queue=emg_data_queue,
-            emg_gui_queue=emg_gui_queue,
+            emg_waveform_spec=emg_waveform_spec,
         )
         return
     if role == ProcessRole.P3_VISION:

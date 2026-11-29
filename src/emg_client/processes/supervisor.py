@@ -20,6 +20,7 @@ from emg_client.contracts.ipc import (
     StatusEventType,
 )
 from emg_client.emg.contracts import EmgBatch
+from emg_client.emg.ring_ipc import EmgWaveformShmReader, EmgWaveformShmWriter
 from emg_client.processes.workers import worker_entrypoint
 from emg_client.vision.contracts import HandLandmarkFrame
 
@@ -56,7 +57,10 @@ class ProcessSupervisor:
         self._status_queue: Any = self._ctx.Queue(maxsize=status_queue_maxsize)
         self._emg_data_queue: Any = self._ctx.Queue(maxsize=emg_data_queue_maxsize)
         self._vision_data_queue: Any = self._ctx.Queue(maxsize=vision_data_queue_maxsize)
-        self._emg_gui_queue: Any = self._ctx.Queue(maxsize=256)
+        self._waveform_owner: EmgWaveformShmWriter | None = None
+        self._waveform_reader: EmgWaveformShmReader | None = None
+        self._waveform_previous_consumed = 0
+        self._waveform_previous_overwritten = 0
         self._vision_gui_queue: Any = self._ctx.Queue(maxsize=16)
         self.preview_ready_event = self._ctx.Event()
         self.enable_gui_streams = False
@@ -86,24 +90,33 @@ class ProcessSupervisor:
         return self._vision_data_queue
 
     @property
-    def emg_gui_queue(self) -> Any:
-        return self._emg_gui_queue
+    def emg_waveform_stats(self) -> dict[str, int]:
+        reader = self._waveform_reader
+        return {
+            "consumed_samples": self._waveform_previous_consumed + (
+                reader.consumed_samples if reader else 0),
+            "overwritten_samples": self._waveform_previous_overwritten + (
+                reader.overwritten_samples if reader else 0),
+            "busy_reads": reader.busy_reads if reader else 0,
+        }
+
+    def _close_waveform(self) -> None:
+        if self._waveform_reader is not None:
+            self._waveform_previous_consumed += self._waveform_reader.consumed_samples
+            self._waveform_previous_overwritten += self._waveform_reader.overwritten_samples
+            self._waveform_reader.close()
+            self._waveform_reader = None
+        if self._waveform_owner is not None:
+            self._waveform_owner.close()
+            self._waveform_owner = None
 
     @property
     def vision_gui_queue(self) -> Any:
         return self._vision_gui_queue
 
     def drain_emg_gui_batches(self, max_items: int = 500) -> list[tuple[EmgBatch, int]]:
-        """Drain every pending GUI batch so the waveform keeps its complete recent history."""
-        drained: list[tuple[EmgBatch, int]] = []
-        for _ in range(max_items):
-            try:
-                batch = self._emg_gui_queue.get_nowait()
-            except queue.Empty:
-                break
-            if isinstance(batch, tuple) and len(batch) == 2 and isinstance(batch[0], EmgBatch):
-                drained.append((batch[0], int(batch[1])))
-        return drained
+        """Read bounded SHM snapshots; GUI overwrite is separate from recording loss."""
+        return self._waveform_reader.read(max_items) if self._waveform_reader is not None else []
 
     def drain_vision_gui_updates(self, max_items: int = 64) -> list[Any]:
         """Drain GUI-only vision results, retaining only the freshest result for overlays."""
@@ -183,9 +196,25 @@ class ProcessSupervisor:
     ) -> dict[ProcessRole, int]:
         """Spawn worker processes and wait for READY event from each while draining status queue."""
         cfg_dict = self.config.to_dict()
+        ready_pids: dict[ProcessRole, int] = {}
         for role in roles:
             if role in self._workers and self._workers[role].process.is_alive():
+                ready_pids[role] = self._workers[role].process.pid
                 continue
+            if role in self._workers:
+                previous = self._workers[role]
+                previous.process.join(timeout=0)
+                previous.cmd_queue.close()
+                previous.cmd_queue.cancel_join_thread()
+            if role == ProcessRole.P2_EMG:
+                self._close_waveform()
+                if self.enable_gui_streams:
+                    self._waveform_owner = EmgWaveformShmWriter.create()
+                    try:
+                        self._waveform_reader = EmgWaveformShmReader(self._waveform_owner.spec)
+                    except BaseException:
+                        self._close_waveform()
+                        raise
             cmd_q = self._ctx.Queue(maxsize=256)
             proc = self._ctx.Process(
                 target=worker_entrypoint,
@@ -198,8 +227,8 @@ class ProcessSupervisor:
                     self._emg_data_queue
                     if role in (ProcessRole.P2_EMG, ProcessRole.P4_STORAGE)
                     else None,
-                    self._emg_gui_queue
-                    if self.enable_gui_streams and role == ProcessRole.P2_EMG else None,
+                    self._waveform_owner.spec
+                    if self._waveform_owner is not None and role == ProcessRole.P2_EMG else None,
                     self._vision_data_queue
                     if role in (ProcessRole.P3_VISION, ProcessRole.P4_STORAGE)
                     else None,
@@ -211,14 +240,20 @@ class ProcessSupervisor:
                 name=role.value,
                 daemon=False,
             )
-            proc.start()
+            try:
+                proc.start()
+            except BaseException:
+                cmd_q.close()
+                cmd_q.cancel_join_thread()
+                self.shutdown_all(timeout_sec=2.0)
+                raise
             self._workers[role] = ManagedWorker(role=role, process=proc, cmd_queue=cmd_q)
 
-        ready_pids: dict[ProcessRole, int] = {}
         deadline = time.monotonic() + timeout_sec
         while len(ready_pids) < len(roles) and time.monotonic() < deadline:
             for ev in self.drain_status_events():
-                if ev.event_type == StatusEventType.READY and ev.source_role in roles:
+                if (ev.event_type == StatusEventType.READY and ev.source_role in roles
+                        and ev.pid == self._workers[ev.source_role].process.pid):
                     ready_pids[ev.source_role] = ev.pid
             if len(ready_pids) < len(roles):
                 time.sleep(0.01)
@@ -323,8 +358,7 @@ class ProcessSupervisor:
         self._emg_data_queue.cancel_join_thread()
         self._vision_data_queue.close()
         self._vision_data_queue.cancel_join_thread()
-        self._emg_gui_queue.close()
-        self._emg_gui_queue.cancel_join_thread()
+        self._close_waveform()
         self._vision_gui_queue.close()
         self._vision_gui_queue.cancel_join_thread()
         return exit_codes

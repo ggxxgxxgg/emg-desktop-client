@@ -1,0 +1,63 @@
+"""Bounded micro-window coalescing without crossing source, sequence or clock epochs."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from emg_client.emg.contracts import EmgBatch
+
+
+class EmgMicroBatcher:
+    def __init__(self, window_seconds: float = 0.02) -> None:
+        if not math.isfinite(window_seconds) or window_seconds < 0:
+            raise ValueError("micro-window must be finite and nonnegative")
+        self.window_seconds = window_seconds
+        self._pending: list[EmgBatch] = []
+        self.sample_count = 0
+        self._started = 0.0
+
+    @staticmethod
+    def _compatible(first: EmgBatch, second: EmgBatch) -> bool:
+        return ((first.source_kind, first.device_id, first.clock_epoch_id, first.tick_unit,
+                 first.seq_end) == (second.source_kind, second.device_id, second.clock_epoch_id,
+                                    second.tick_unit, second.seq_start))
+
+    def remaining(self, now: float) -> float:
+        return max(0.0, self.window_seconds - (now - self._started))
+
+    def push(self, batch: EmgBatch, *, now: float, sample_rate_hz: int) -> list[EmgBatch]:
+        ready: list[EmgBatch] = []
+        if not batch.sample_count:
+            return ready
+        if self._pending and (not self._compatible(self._pending[-1], batch)
+                              or self.remaining(now) <= 0):
+            ready.append(self.flush())
+        if not self._pending:
+            self._started = now
+        self._pending.append(batch)
+        self.sample_count += batch.sample_count
+        if self.sample_count >= max(1, math.ceil(sample_rate_hz * self.window_seconds)):
+            ready.append(self.flush())
+        return ready
+
+    def flush_due(self, now: float) -> EmgBatch | None:
+        return self.flush() if self._pending and self.remaining(now) <= 0 else None
+
+    def flush(self) -> EmgBatch | None:
+        if not self._pending:
+            return None
+        first = self._pending[0]
+        if len(self._pending) == 1:
+            result = first
+        else:
+            arrays = {key: np.concatenate([getattr(b, key) for b in self._pending])
+                      for key in ("t_host_mono_ns", "t_device_s", "raw_uv", "tick_ms",
+                                  "tick_raw", "t_stream_s")}
+            result = EmgBatch(source_kind=first.source_kind, device_id=first.device_id,
+                              seq_start=first.seq_start, tick_unit=first.tick_unit,
+                              clock_epoch_id=first.clock_epoch_id, **arrays, _trusted=True)
+        self._pending = []
+        self.sample_count = 0
+        return result
