@@ -236,6 +236,9 @@ class P3VisionRuntime:
         self._stream_backfill = False
 
         self._session_active = False
+        self._preview_enabled = False
+        self._idle_preview_frames = 0
+        self._preview_read_failures = 0
         self._session_id: str | None = None
         self._last_heartbeat_mono = time.monotonic()
 
@@ -752,6 +755,8 @@ class P3VisionRuntime:
         payload: dict[str, Any] = {
             "platform": self._bundle.platform.value,
             "session_active": self._session_active,
+            "preview_enabled": self._preview_enabled,
+            "idle_preview_frames": self._idle_preview_frames,
             "session_id": self._session_id,
             "collection_mode": self._collection_mode,
             "camera_id": self._source.camera_id,
@@ -820,13 +825,40 @@ class P3VisionRuntime:
 
     def capture_and_dispatch_once(self) -> VisionFramePacket | None:
         """Grab one frame, publish to SHM preview, stream to recorder, and submit to MediaPipe."""
-        if not self._session_active or not self._source.is_streaming:
+        if not (self._session_active or self._preview_enabled) or not self._source.is_streaming:
             return None
 
-        packet = self._source.read_frame()
-        if packet is None:
-            self._capture_errors += 1
+        try:
+            packet = self._source.read_frame()
+        except Exception as exc:
+            if self._session_active:
+                raise
+            self._preview_enabled = False
+            self._source.close()
+            self.emit_status(StatusEventType.ERROR, payload={
+                "error": f"Camera preview failed: {exc}", "preview_enabled": False,
+            })
             return None
+        if packet is None:
+            if self._session_active:
+                self._capture_errors += 1
+            else:
+                self._preview_read_failures += 1
+                if self._preview_read_failures >= 10:
+                    self._preview_enabled = False
+                    self._source.close()
+                    self.emit_status(StatusEventType.ERROR, payload={
+                        "error": "Camera stopped providing preview frames; retry preview",
+                        "preview_enabled": False,
+                    })
+                time.sleep(0.02)
+            return None
+        self._preview_read_failures = 0
+
+        if not self._session_active:
+            self._idle_preview_frames += 1
+            self._publish_preview(packet)
+            return packet
 
         self._captured_frames += 1
         now_s = packet.timestamp_s
@@ -841,15 +873,7 @@ class P3VisionRuntime:
             if span > 1e-6:
                 self._capture_fps = (len(self._capture_timestamps_s) - 1) / span
 
-        if self._shm_writer is not None and not self._shm_writer.is_closed:
-            self._shm_writer.publish_frame(
-                packet.frame_rgb,
-                seq_num=packet.seq_num,
-                timestamp_mono_ns=packet.t_host_mono_ns,
-            )
-            self._preview_published_frames += 1
-            if self._preview_ready_event is not None:
-                self._preview_ready_event.set()
+        self._publish_preview(packet)
 
         if self._video_recorder is not None and self._video_recorder.is_recording:
             self._video_recorder.submit_frame(packet)
@@ -860,6 +884,39 @@ class P3VisionRuntime:
             self._runner.infer_frame(packet)
 
         return packet
+
+    def _publish_preview(self, packet: VisionFramePacket) -> None:
+        if self._shm_writer is not None and not self._shm_writer.is_closed:
+            self._shm_writer.publish_frame(
+                packet.frame_rgb,
+                seq_num=packet.seq_num,
+                timestamp_mono_ns=packet.t_host_mono_ns,
+            )
+            if self._session_active:
+                self._preview_published_frames += 1
+            if self._preview_ready_event is not None:
+                self._preview_ready_event.set()
+
+    def _prepare_camera(self, payload: dict[str, Any]) -> None:
+        if self._session_active:
+            raise RuntimeError("Stop collection before changing the camera")
+        raw = self._config.to_dict()
+        raw["vision"] = payload["vision_config"]
+        config = AppConfig.from_dict(raw)
+        if self._async_inference and not self._runner.wait_until_idle(timeout_s=2.0):
+            raise RuntimeError("Previous vision inference is still running")
+        self._configure_session(config)
+        profile = (self._source.negotiated_profile if self._source.is_streaming
+                   else self._source.start_session())
+        self._ensure_shm_writer(profile)
+        self._preview_enabled = True
+        self._preview_read_failures = 0
+        # Success means a usable frame exists, not merely that the OS handle opened.
+        packet = self._source.read_frame()
+        if packet is None:
+            raise RuntimeError("Camera opened but did not provide a preview frame")
+        self._idle_preview_frames += 1
+        self._publish_preview(packet)
 
     def handle_command(self, cmd: ControlCommand) -> bool:
         """Process a single ControlCommand. Returns False when SHUTDOWN is processed."""
@@ -878,6 +935,24 @@ class P3VisionRuntime:
                     ),
                 },
             )
+            return True
+
+        if cmd.command_type == ControlCommandType.PREPARE_CAMERA:
+            if self._session_active:
+                self.emit_status(StatusEventType.ERROR, correlation_id=cmd.command_id,
+                                 payload={"error": "Stop collection before changing the camera"})
+                return True
+            try:
+                self._prepare_camera(cmd.payload)
+                self.emit_status(StatusEventType.CAMERA_PREPARED,
+                                 correlation_id=cmd.command_id,
+                                 payload=self.build_telemetry_payload())
+            except Exception as exc:
+                self._preview_enabled = False
+                self._source.close()
+                self.emit_status(StatusEventType.ERROR, correlation_id=cmd.command_id,
+                                 payload={"error": f"Camera preview failed: {exc}",
+                                          "preview_enabled": False})
             return True
 
         if cmd.command_type == ControlCommandType.START_SESSION:
@@ -972,6 +1047,17 @@ class P3VisionRuntime:
                 correlation_id=cmd.command_id,
                 payload=self.build_telemetry_payload(),
             )
+            if self._preview_enabled:
+                try:
+                    self._prepare_camera({"vision_config": asdict(self._config.vision)})
+                    self.emit_status(StatusEventType.CAMERA_PREPARED,
+                                     payload=self.build_telemetry_payload())
+                except Exception as exc:
+                    self._preview_enabled = False
+                    self._source.close()
+                    self.emit_status(StatusEventType.ERROR,
+                                     payload={"error": f"Camera preview failed: {exc}",
+                                              "preview_enabled": False})
             return True
 
         if cmd.command_type == ControlCommandType.UPDATE_CONFIG:
@@ -1120,13 +1206,17 @@ class P3VisionRuntime:
                 while True:
                     self.maybe_emit_heartbeat()
 
-                    if self._session_active and self._source.is_streaming:
+                    if (self._session_active or self._preview_enabled) and (
+                        self._source.is_streaming
+                    ):
                         if not self.process_pending_commands(wait_timeout_s=0.0):
                             logger.info(
                                 "P3 Vision worker shutting down cleanly from active session"
                             )
                             break
-                        if self._session_active and self._source.is_streaming:
+                        if (self._session_active or self._preview_enabled) and (
+                            self._source.is_streaming
+                        ):
                             self.capture_and_dispatch_once()
                     else:
                         if not self.process_pending_commands(

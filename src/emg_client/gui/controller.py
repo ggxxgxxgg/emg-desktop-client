@@ -8,6 +8,7 @@ import queue
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,7 @@ class WorkbenchController(QObject):
 
     def __init__(
         self, window: EmgMainWindow, supervisor: ProcessSupervisor, settings_path: Path | None,
+        *, prepare_camera_on_start: bool = True,
     ) -> None:
         super().__init__(window)
         self.window = window
@@ -69,6 +71,12 @@ class WorkbenchController(QObject):
         self._motion_request: str | None = None
         self._motion_sent: dict | None = None
         self._ready = False
+        self._prepare_camera_on_start = prepare_camera_on_start
+        self._camera_request: str | None = None
+        self._camera_pending = False
+        self._camera_ready = False
+        self._ble_scan_request: str | None = None
+        self._connect_after_scan: dict | None = None
         self._failed_roles: set[Role] = set()
         self._closing = False
         self._state = "idle"
@@ -100,11 +108,18 @@ class WorkbenchController(QObject):
         self._motion_timer.setInterval(5000)
         self._motion_timer.timeout.connect(self._motion_update_timeout)
 
+        self._camera_timer = QTimer(self)
+        self._camera_timer.setInterval(300)
+        self._camera_timer.setSingleShot(True)
+        self._camera_timer.timeout.connect(self._prepare_camera)
         window.changed.connect(self._settings_changed)
         window.processing_panel.update_requested.connect(self._queue_filter)
         window.ble_panel.connection_requested.connect(self._configure_device)
         window.ble_panel.scan_requested.connect(self._discover_ble)
         window.camera_panel.scan_requested.connect(self._discover_cameras)
+        window.camera_panel.preview_requested.connect(self._prepare_camera)
+        window.camera_panel.changed.connect(self._queue_camera_preview)
+        window.ble_panel.changed.connect(self._refresh_controls)
         window.task_panel.start_requested.connect(self.start_session)
         window.task_panel.stop_requested.connect(self.stop_session)
         window.task_panel.motion_section.apply_requested.connect(self._apply_motion)
@@ -241,6 +256,40 @@ class WorkbenchController(QObject):
         self._save_timer.stop()
         self._save()
 
+    def _queue_camera_preview(self) -> None:
+        self._camera_pending = True
+        if self._state == "idle":
+            self._camera_ready = False
+            self._refresh_controls()
+        self._camera_timer.start()
+
+    def _prepare_camera(self) -> None:
+        if not self._ready or self._closing or self._state != "idle":
+            return
+        if self._camera_request is not None:
+            self._camera_pending = True
+            return
+        try:
+            self._camera_request = self._request(Role.P3_VISION, Command.PREPARE_CAMERA, {
+                "vision_config": asdict(self.config.vision),
+            })
+        except (RuntimeError, queue.Full) as exc:
+            self.window.show_notice(f"无法预加载摄像头：{exc}", error=True)
+            return
+        self._camera_pending = False
+        self._camera_ready = False
+        self.window.camera_panel.summary.set_status("正在预加载", "warning")
+        self._refresh_controls()
+
+    def _attach_idle_preview(self, payload: dict) -> None:
+        name = payload.get("shm_preview_name")
+        if not name:
+            return
+        self.window.camera_monitor.set_mode("continuous")
+        self.window.camera_monitor.set_discrete_snapshot(None)
+        self._preview_bridge.attach(str(name), ready_event=self.supervisor.preview_ready_event)
+        self._preview_bridge.trigger()
+
     def _discover_cameras(self) -> None:
         if self._camera_scan is None and not self._closing:
             self.window.camera_panel.device_row.refresh.setEnabled(False)
@@ -254,7 +303,7 @@ class WorkbenchController(QObject):
         return request
 
     def _request_device(self, command: Command, payload: dict | None = None) -> None:
-        if not self._ready or self._device_busy or self._state != "idle":
+        if not self._ready or self._closing or self._device_busy or self._state != "idle":
             return
         try:
             self._request(Role.P2_EMG, command, payload)
@@ -265,9 +314,33 @@ class WorkbenchController(QObject):
         self._refresh_controls()
 
     def _discover_ble(self) -> None:
-        self._request_device(Command.DISCOVER_DEVICES)
+        if self._ble_scan_request:
+            try:
+                self.supervisor.send_command(Role.P2_EMG, Command.CANCEL_DISCOVERY, timeout_sec=0)
+                self.window.ble_panel.scan_status.setText("正在停止扫描…")
+            except (RuntimeError, queue.Full) as exc:
+                self.window.show_notice(f"停止扫描失败：{exc}", error=True)
+            return
+        if not self._ready or self._closing or self._device_busy or self._state != "idle":
+            return
+        try:
+            self._ble_scan_request = self._request(Role.P2_EMG, Command.DISCOVER_DEVICES, {
+                "emg_config": asdict(self.config.emg),
+            })
+        except (RuntimeError, queue.Full) as exc:
+            self.window.show_notice(f"扫描失败：{exc}", error=True)
+            return
+        self.window.ble_panel.set_devices([])
+        self.window.ble_panel.set_scanning(True)
+        self.window.ble_panel.scan_status.setText("正在启动扫描；就绪后按需开启腕带广播。")
+        self._refresh_controls()
 
     def _configure_device(self, payload: dict) -> None:
+        if self._ble_scan_request:
+            self._connect_after_scan = payload
+            self._discover_ble()  # cancel native scan before creating its client
+            return
+        self.window.show_notice("正在连接腕带…" if payload.get("connect") else "正在断开腕带…")
         self._request_device(Command.CONFIGURE_DEVICE, payload)
 
     def _queue_filter(self, payload: dict) -> None:
@@ -292,13 +365,22 @@ class WorkbenchController(QObject):
         idle = self._state == "idle"
         blocked = not self._ready or self._closing or self._failed_roles
         self.window.task_panel.set_active(
-            self._state == "active", pending=blocked or self._device_busy or not (
+            self._state == "active", pending=blocked or self._device_busy or bool(
+                self._camera_request or self._ble_scan_request
+            ) or not (
                 idle or self._state == "active"
             ),
         )
         self.window.ble_panel.set_busy(blocked or self._device_busy)
         self.window.ble_panel.set_locked(not idle)
-        self.window.camera_panel.set_locked(not idle or self._closing)
+        self.window.camera_panel.set_locked(not idle or self._closing or bool(self._camera_request))
+        if idle and self.config.emg.source_kind == "ble":
+            self.window.task_panel.start_button.setEnabled(
+                self.window.task_panel.start_button.isEnabled()
+                and self.window.ble_panel.connection_ready
+            )
+        if idle and self._prepare_camera_on_start and not self._camera_ready:
+            self.window.task_panel.start_button.setEnabled(False)
         text, tone = {
             "idle": ("待采集", "neutral"),
             "starting": ("正在启动", "warning"),
@@ -310,9 +392,12 @@ class WorkbenchController(QObject):
     def start_session(self, payload: dict) -> None:
         if not self._ready or self._closing or self._device_busy or self._state != "idle":
             return
-        if self.config.emg.source_kind == "ble" and not self.config.emg.target_device_id:
-            self.window.show_notice("请先扫描并选择蓝牙腕带。", error=True)
+        if self.config.emg.source_kind == "ble" and not self.window.ble_panel.connection_ready:
+            self.window.show_notice("请先扫描、选择腕带并连接，等待显示连接就绪。", error=True)
             self.window.ble_panel.set_expanded(True)
+            return
+        if self._camera_request or (self._prepare_camera_on_start and not self._camera_ready):
+            self.window.show_notice("请先等待摄像头预览就绪，失败时点击重新加载预览。", error=True)
             return
         self.window.show_notice("")
         self._session = {
@@ -422,9 +507,38 @@ class WorkbenchController(QObject):
             panel.apply_button.setEnabled(True)
         # Producers report a stop error before their final drained snapshot. Keep
         # the request until SESSION_STOPPED so P4 can save the received data.
-        if not (event == Event.ERROR and request == Command.STOP_SESSION
-                and role in (Role.P2_EMG, Role.P3_VISION)):
+        if event != Event.SCAN_PROGRESS and not (
+            event == Event.ERROR and request == Command.STOP_SESSION
+            and role in (Role.P2_EMG, Role.P3_VISION)
+        ):
             self._pending.pop(status.correlation_id, None)
+        if role == Role.P2_EMG and event == Event.SCAN_PROGRESS:
+            if status.correlation_id == self._ble_scan_request:
+                self.window.ble_panel.set_devices(payload.get("devices", []))
+                self.window.ble_panel.scan_status.setText(payload.get("message", "扫描中…"))
+            return
+        if role == Role.P2_EMG and request == Command.DISCOVER_DEVICES:
+            self._ble_scan_request = None
+            self.window.ble_panel.set_scanning(False)
+            self.window.ble_panel.scan_status.setText(
+                payload.get("error", "扫描已停止" if payload.get("cancelled") else
+                            f"扫描完成：发现 {len(payload.get('devices', []))} 台腕带")
+            )
+        if role == Role.P3_VISION:
+            if request == Command.PREPARE_CAMERA:
+                self._camera_request = None
+            if event == Event.CAMERA_PREPARED:
+                self._camera_ready = True
+                if self._state in ("idle", "stopping"):
+                    self._attach_idle_preview(payload)
+            elif event == Event.ERROR and (request == Command.PREPARE_CAMERA
+                                          or payload.get("preview_enabled") is False):
+                self._camera_ready = False
+                self._clear_preview_session()
+                self.window.camera_panel.summary.set_status("预览失败，请重试", "warning")
+            if request == Command.PREPARE_CAMERA and self._camera_pending:
+                self._camera_timer.start()
+            self._refresh_controls()
         if role == Role.P2_EMG and "filter_epochs" in payload:
             self._filter_epochs = payload["filter_epochs"]
         if role == Role.P2_EMG and "is_connected" in payload:
@@ -439,7 +553,12 @@ class WorkbenchController(QObject):
             self.window.camera_panel.update_status(payload)
             self.window.camera_monitor.set_discrete_snapshot(payload.get("discrete_snapshot"))
             fps = payload["diagnostics"].get("capture_fps", 0.0)
-            self.window.vision_badge.set_value(f"{fps:.1f} FPS" if payload["is_streaming"] else "—")
+            self.window.vision_badge.set_value(
+                f"{fps:.1f} FPS" if payload.get("session_active") else (
+                    "预览就绪" if payload.get("preview_enabled")
+                    and payload["is_streaming"] else "—"
+                )
+            )
             if (
                 self._state == "active"
                 and self._session.get("collection_mode") == "discrete"
@@ -447,9 +566,20 @@ class WorkbenchController(QObject):
                 and payload.get("discrete_snapshot", {}).get("session_completed")
             ):
                 self.stop_session()
-        if request in (Command.DISCOVER_DEVICES, Command.CONFIGURE_DEVICE):
-            self._device_busy = False
+        if role == Role.P2_EMG:
+            if request == Command.CONFIGURE_DEVICE:
+                self._device_busy = False
+                if event == Event.DEVICE_CONFIGURED:
+                    self.window.show_notice(
+                        "腕带连接就绪，未采集时也会保活。" if payload.get("is_connected")
+                        else "腕带已断开。"
+                    )
             self._refresh_controls()
+        if request == Command.DISCOVER_DEVICES and self._connect_after_scan:
+            connect = self._connect_after_scan
+            self._connect_after_scan = None
+            if event != Event.ERROR and not self._closing:
+                self._configure_device(connect)
         if request == Command.UPDATE_CONFIG and self._filter_payload is not None:
             self._filter_timer.start()
         if event == Event.ERROR:
@@ -526,8 +656,9 @@ class WorkbenchController(QObject):
                 self._ready = True
                 self.window.show_notice("")
                 self._send_filter()
-                if self.config.vision.source_kind == "synthetic":
-                    self._discover_cameras()
+                self._discover_cameras()
+                if self._prepare_camera_on_start:
+                    self._prepare_camera()
             self._startup = None
             self._refresh_controls()
 
@@ -578,6 +709,7 @@ class WorkbenchController(QObject):
         self._closing = True
         self.window.close_deferred = True
         self._save_timer.stop()
+        self._camera_timer.stop()
         self._save()
         if self._state == "active":
             self.stop_session()

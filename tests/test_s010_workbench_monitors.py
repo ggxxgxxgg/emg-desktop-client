@@ -40,7 +40,7 @@ def test_workbench_feeds_live_emg_and_camera_monitors(tmp_path: Path) -> None:
     controller.start()
 
     try:
-        _wait(lambda: controller._ready)
+        _wait(window.task_panel.start_button.isEnabled)
         window.task_panel.start_button.click()
         _wait(lambda: controller._state == "active")
         _wait(lambda: window.waveform_monitor.sample_count > 0)

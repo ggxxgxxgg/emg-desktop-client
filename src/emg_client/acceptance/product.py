@@ -101,7 +101,10 @@ def run_product(
 
     supervisor_class = ProbeSupervisor if gatt_probe is not None else ProcessSupervisor
     supervisor = supervisor_class(AppConfig.from_dict(config.to_dict()))
-    controller = WorkbenchController(window, supervisor, settings)
+    controller = WorkbenchController(
+        window, supervisor, settings,
+        prepare_camera_on_start=gatt_probe is None or probe_before_product,
+    )
     latest: dict[tuple, dict] = {}
     errors: list[str] = []
     phase1_ready = False
@@ -141,8 +144,7 @@ def run_product(
     try:
         task = window.task_panel
         with evidence.phase("product_startup"):
-            wait((lambda: controller._ready) if gatt_probe is not None
-                 else task.start_button.isEnabled)
+            wait(lambda: controller._ready and not controller._camera_request)
             if gatt_probe is not None:
                 from emg_client.contracts.ipc import ControlCommandType
 

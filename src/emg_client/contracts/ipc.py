@@ -28,6 +28,8 @@ class ControlCommandType(StrEnum):
     UPDATE_CONFIG = "update_config"
     DISCOVER_DEVICES = "discover_devices"
     CONFIGURE_DEVICE = "configure_device"
+    CANCEL_DISCOVERY = "cancel_discovery"
+    PREPARE_CAMERA = "prepare_camera"
     SHUTDOWN = "shutdown"
 
 
@@ -41,6 +43,8 @@ class StatusEventType(StrEnum):
     SESSION_STOPPED = "session_stopped"
     CONFIG_UPDATED = "config_updated"
     DEVICES_DISCOVERED = "devices_discovered"
+    SCAN_PROGRESS = "scan_progress"
+    CAMERA_PREPARED = "camera_prepared"
     DEVICE_CONFIGURED = "device_configured"
     ERROR = "error"
     SHUTTING_DOWN = "shutting_down"

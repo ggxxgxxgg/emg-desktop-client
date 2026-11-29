@@ -259,6 +259,7 @@ class BleGattTransport(ABC):
     def scan_devices(
         self, timeout_s: float, *, device_id: str | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> list[BleDiscoveredDevice]:
         """Snapshot fallback for injected transports; native scanning overrides readiness/events."""
         emit = on_event or (lambda name, details: None)
@@ -419,6 +420,7 @@ class BleakGattTransport(BleGattTransport):
     def scan_devices(
         self, timeout_s: float, *, device_id: str | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> list[BleDiscoveredDevice]:
         """Retain every observed identity across partial updates and BlueZ device removals."""
         from bleak import BleakScanner
@@ -499,10 +501,15 @@ class BleakGattTransport(BleGattTransport):
                 emit("scan_ready", {"scanning_mode": "active",
                                     "backend": self._ble_adapter.backend_name(),
                                     "controller": self._bluez_adapter or "system_default"})
-                try:
-                    await asyncio.wait_for(finished.wait(), timeout=float(timeout_s))
-                except TimeoutError:
-                    pass
+                deadline = asyncio.get_running_loop().time() + float(timeout_s)
+                while not finished.is_set() and not (stop_event and stop_event.is_set()):
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        break
+                    try:
+                        await asyncio.wait_for(finished.wait(), timeout=min(0.05, remaining))
+                    except TimeoutError:
+                        pass
                 if callback_error is not None:
                     raise callback_error
                 return list(observed.values())
@@ -1107,6 +1114,11 @@ class BleakEmgSource(EmgDeviceSource):
     @property
     def phase(self) -> BleConnectionPhase:
         return self._link_diagnostics.phase
+
+    @property
+    def connection_requested(self) -> bool:
+        """Whether the operator still wants this persistent link (including idle recovery)."""
+        return self._keep_connection and not self._manual_disconnect
 
     def cache_discovered_device(self, device: BleDiscoveredDevice) -> None:
         """Reuse a device descriptor scanned by the worker on this transport."""

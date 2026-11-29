@@ -93,6 +93,7 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
 
         task.mode.setCurrentIndex(task.mode.findData("continuous"))
         window.camera_panel.record.setChecked(True)
+        _wait(task.start_button.isEnabled)
         task.start_button.click()
         _wait(task.stop_button.isEnabled)
         _wait(lambda: any(

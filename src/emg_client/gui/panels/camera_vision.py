@@ -1,7 +1,7 @@
 """Camera selection, capture format, and MediaPipe settings."""
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QCheckBox, QFormLayout
+from PySide6.QtWidgets import QCheckBox, QFormLayout, QPushButton
 
 from emg_client.config.models import VisionConfig
 from emg_client.gui.components import CollapsibleSectionCard, DeviceSelectorRow, LabeledSliderSpin
@@ -12,6 +12,7 @@ from emg_client.platform_adapters.base import CameraDeviceInfo
 class CameraVisionPanel(CollapsibleSectionCard):
     changed = Signal()
     scan_requested = Signal()
+    preview_requested = Signal()
 
     def __init__(self, config: VisionConfig):
         super().__init__("摄像头与 MediaPipe", "待机")
@@ -44,6 +45,9 @@ class CameraVisionPanel(CollapsibleSectionCard):
         form.addRow("分辨率", self.resolution)
         form.addRow("加速策略", self.accelerator)
         self.body_layout.addWidget(self.device_row)
+        self.preview_button = QPushButton("重新加载预览")
+        self.preview_button.clicked.connect(self.preview_requested)
+        self.body_layout.addWidget(self.preview_button)
         self.body_layout.addLayout(form)
         for control in (self.fps, self.mjpeg, self.workers, self.record, self.backfill):
             self.body_layout.addWidget(control)
@@ -120,5 +124,8 @@ class CameraVisionPanel(CollapsibleSectionCard):
     def update_status(self, payload: dict) -> None:
         active = bool(payload.get("is_streaming"))
         fps = payload.get("diagnostics", {}).get("capture_fps", 0.0)
-        self.summary.set_status(f"{fps:.1f} FPS" if active else "待机",
-                                "positive" if active else "neutral")
+        preview = bool(payload.get("preview_enabled"))
+        text = f"{fps:.1f} FPS" if payload.get("session_active") else (
+            "预览就绪" if preview and active else "待机"
+        )
+        self.summary.set_status(text, "positive" if active else "neutral")

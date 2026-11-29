@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import queue
+import threading
 import time
 import traceback
 from dataclasses import asdict
@@ -23,6 +24,7 @@ from emg_client.emg.ble_source import (
     BleakGattTransport,
     BleDiscoveredDevice,
     BleGattTransport,
+    filter_and_rank_discovered_devices,
 )
 from emg_client.emg.contracts import BleConstants, BleDeviceConfig, EmgBatch
 from emg_client.emg.filter_config import EmgPipelineConfig, FilterEpochEvent
@@ -111,6 +113,11 @@ class P2EmgRuntime:
         self._bluez_adapter = config.emg.bluez_adapter
         self._ble_devices: dict[str, BleDiscoveredDevice] = {}
         self._acceptance_single_connection = False
+        self._scan_thread: threading.Thread | None = None
+        self._scan_stop = threading.Event()
+        self._scan_updates: queue.Queue = queue.Queue(maxsize=32)
+        self._scan_result: tuple | None = None
+        self._scan_command_id: str | None = None
 
         self._source: EmgDeviceSource = (
             source
@@ -184,6 +191,7 @@ class P2EmgRuntime:
         }
         if isinstance(self._source, BleakEmgSource):
             payload["ble_link_diagnostics"] = self._source.link_diagnostics.to_dict()
+            payload["connection_requested"] = self._source.connection_requested
             payload["notification_accounting"] = self._source.notification_accounting()
             if self._acceptance_single_connection:
                 payload["acceptance_transport_errors"] = self._source.transport.async_errors
@@ -402,28 +410,102 @@ class P2EmgRuntime:
             )
         return self._ble_transport
 
-    def _discover_devices(self) -> list[dict[str, Any]]:
-        source = self._source
-        if not isinstance(source, BleakEmgSource):
-            source = BleakEmgSource(
-                ble_adapter=self._bundle.ble, transport=self._get_ble_transport()
-            )
-        devices = source.discover_devices()
+    def _start_device_scan(self, cmd: ControlCommand) -> None:
+        if self._session_active or self._source.is_connected or self._scan_thread is not None:
+            raise RuntimeError("Stop collection and disconnect before scanning; one scan at a time")
+        if "emg_config" in cmd.payload:
+            self._configure_source(EmgConfig(**cmd.payload["emg_config"]))
+        transport = self._get_ble_transport()
+        self._scan_stop.clear()
+        self._scan_command_id = cmd.command_id
+        self._scan_updates = queue.Queue(maxsize=32)
+        self._scan_result = None
+        self._ble_devices.clear()
+
+        def scan() -> None:
+            observed: dict[str, BleDiscoveredDevice] = {}
+            last_emit = 0.0
+
+            def progress(name, details):
+                nonlocal last_emit
+                row = details.get("merged_device", details)
+                identity_changed = False
+                if name == "scan_advertisement" and row.get("device_id"):
+                    try:
+                        item = BleDiscoveredDevice(
+                            device_id=row["device_id"], name=row.get("name", ""),
+                            rssi=row.get("rssi"), service_uuids=tuple(row.get("service_uuids", [])),
+                            matched_by_service=row.get("matched_by_service", False),
+                        )
+                        selected = filter_and_rank_discovered_devices([item])
+                        if selected:
+                            old = observed.get(item.device_id)
+                            identity_changed = old is None or old.name != item.name
+                            observed[item.device_id] = selected[0]
+                    except ValueError:
+                        return
+                elif name != "scan_ready":
+                    return
+                now = time.monotonic()
+                if name != "scan_ready" and not identity_changed and now - last_emit < .1:
+                    return
+                last_emit = now
+                message = ("扫描已就绪：请按需开启腕带广播。" if name == "scan_ready"
+                           else f"扫描中：已发现 {len(observed)} 台腕带，可选择后连接。")
+                try:
+                    self._scan_updates.put_nowait({
+                        "devices": [d.scan_record() for d in observed.values()], "message": message,
+                    })
+                except queue.Full:
+                    pass  # final result always contains the complete list
+
+            try:
+                devices = transport.scan_devices(
+                    20.0, on_event=progress, stop_event=self._scan_stop,
+                )
+                self._scan_result = (filter_and_rank_discovered_devices(devices), None)
+            except Exception as exc:
+                self._scan_result = ([], str(exc))
+
+        self._scan_thread = threading.Thread(target=scan, name="ble-device-scan", daemon=True)
+        self._scan_thread.start()
+
+    def poll_device_scan(self) -> None:
+        if self._scan_thread is None:
+            return
+        while True:
+            try:
+                progress = self._scan_updates.get_nowait()
+            except queue.Empty:
+                break
+            self.emit_status(StatusEventType.SCAN_PROGRESS,
+                             correlation_id=self._scan_command_id, payload=progress)
+        if self._scan_thread.is_alive():
+            return
+        self._scan_thread.join()
+        self._scan_thread = None
+        devices, error = self._scan_result
         self._ble_devices = {device.device_id: device for device in devices}
-        return [
-            {"device_id": device.device_id, "name": device.name, "rssi": device.rssi}
-            for device in devices
-        ]
+        self.emit_status(
+            StatusEventType.ERROR if error else StatusEventType.DEVICES_DISCOVERED,
+            correlation_id=self._scan_command_id,
+            payload=self.build_telemetry_payload(
+                devices=[d.scan_record() for d in devices], cancelled=self._scan_stop.is_set(),
+                **({"error": f"BLE scan failed: {error}"} if error else {}),
+            ),
+        )
+        self._scan_command_id = None
 
     def _handle_device_command(self, cmd: ControlCommand) -> None:
         try:
             if self._session_active:
                 raise RuntimeError("Stop collection before changing device settings")
             if cmd.command_type == ControlCommandType.DISCOVER_DEVICES:
-                devices = self._discover_devices()
-                event = StatusEventType.DEVICES_DISCOVERED
-                payload = self.build_telemetry_payload(devices=devices)
+                self._start_device_scan(cmd)
+                return
             else:
+                if self._scan_thread is not None:
+                    raise RuntimeError("Stop scanning before connecting")
                 if cmd.payload["connect"]:
                     if "gatt_probe" in cmd.payload:
                         from emg_client.acceptance.gatt_probe import run_p2_probe
@@ -461,6 +543,10 @@ class P2EmgRuntime:
             )
             return True
 
+        if cmd.command_type == ControlCommandType.CANCEL_DISCOVERY:
+            self._scan_stop.set()
+            return True
+
         if cmd.command_type in (
             ControlCommandType.DISCOVER_DEVICES, ControlCommandType.CONFIGURE_DEVICE
         ):
@@ -470,6 +556,8 @@ class P2EmgRuntime:
         if cmd.command_type == ControlCommandType.START_SESSION:
             operation = "connect"
             try:
+                if self._scan_thread is not None:
+                    raise RuntimeError("Stop scanning before starting collection")
                 if "config" in cmd.payload:
                     self._configure_source(AppConfig.from_dict(cmd.payload["config"]).emg)
                 self._connect_source()
@@ -569,6 +657,9 @@ class P2EmgRuntime:
             return True
 
         if cmd.command_type == ControlCommandType.SHUTDOWN:
+            self._scan_stop.set()
+            if self._scan_thread is not None:
+                self._scan_thread.join(timeout=5.0)
             try:
                 self._source.disconnect()
             except Exception:
@@ -619,7 +710,8 @@ class P2EmgRuntime:
 
     def maintain_idle_connection(self) -> None:
         """Keep the selected BLE link alive while no collection session is active."""
-        if not self._session_active and isinstance(self._source, BleakEmgSource):
+        if (not self._session_active and self._scan_thread is None
+                and isinstance(self._source, BleakEmgSource)):
             self._source.maintain_connection()
 
     def run_forever(self) -> None:
@@ -639,6 +731,7 @@ class P2EmgRuntime:
             self._last_heartbeat_mono = time.monotonic()
 
             while True:
+                self.poll_device_scan()
                 self.maybe_emit_heartbeat()
 
                 if self._session_active and self._source.is_streaming:

@@ -189,7 +189,7 @@ class EmgMainWindow(QMainWindow):
         cards = QVBoxLayout(stack)
         cards.setContentsMargins(0, 0, 6, 0)
         cards.setSpacing(8)
-        for panel in (self.task_panel, self.ble_panel, self.processing_panel, self.camera_panel):
+        for panel in (self.ble_panel, self.camera_panel, self.task_panel, self.processing_panel):
             cards.addWidget(panel)
         cards.addStretch(1)
         self.drawer.setWidget(stack)

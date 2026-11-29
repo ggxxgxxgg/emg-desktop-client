@@ -158,7 +158,9 @@ def workbench(tmp_path, monkeypatch):
     window = EmgMainWindow(AppConfig(data_root_dir=str(tmp_path / "sessions")))
     supervisor = Mock()
     supervisor.send_command.side_effect = ["p2-stop", "p3-stop", "p4-stop"]
-    controller = WorkbenchController(window, supervisor, None)
+    controller = WorkbenchController(
+        window, supervisor, None, prepare_camera_on_start=False,
+    )
     controller._ready = True
     controller._state = "active"
     controller._session = {"session_id": "stop-failure"}
