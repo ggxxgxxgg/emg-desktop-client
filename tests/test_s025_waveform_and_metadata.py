@@ -538,22 +538,23 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
     panel.show()
     app.processEvents()
 
-    # Verify no separate metadata edit form/drawer and metadata summary values are left-aligned.
+    # Verify right card uses explicit "实验摘要（可编辑）", left table is clean 7-col read-only,
+    # and summary captions & fields are left-aligned (no separate edit popup).
+    assert panel.summary_title_label.text() == "实验摘要（可编辑）"
+    assert panel.table.columnCount() == 7
     assert not hasattr(panel, "edit_meta_button")
     assert not hasattr(panel, "meta_editor_panel")
-    for _name_lbl, val_lbl in panel.summary_grid._rows:
-        assert bool(val_lbl.alignment() & Qt.AlignmentFlag.AlignLeft)
+    assert bool(panel.summary_session_label.alignment() & Qt.AlignmentFlag.AlignLeft)
+    assert bool(panel.meta_subject_edit.alignment() & Qt.AlignmentFlag.AlignLeft)
 
-    # Immutable columns remain read-only while subject/hand/task/notes support inline editing.
-    assert not bool(panel.table.item(0, 1).flags() & Qt.ItemFlag.ItemIsEditable)
-    for editable_col in (3, 4, 5, 6):
-        assert bool(panel.table.item(0, editable_col).flags() & Qt.ItemFlag.ItemIsEditable)
-
-    # Inline edit table cells directly and verify auto-save persistence without save button.
-    panel.table.item(0, 3).setText("S099")
-    panel.table.item(0, 4).setText("左手")
-    panel.table.item(0, 5).setText("Fist Flex")
-    panel.table.item(0, 6).setText("clean signal")
+    # Edit directly in right "实验摘要（可编辑）" card -> auto-saves without separate save button.
+    panel.meta_subject_edit.setText("S099")
+    panel.meta_subject_edit.editingFinished.emit()
+    panel.meta_hand_combo.setCurrentIndex(panel.meta_hand_combo.findData("left"))
+    panel.meta_task_edit.setText("Fist Flex")
+    panel.meta_task_edit.editingFinished.emit()
+    panel.meta_notes_edit.setPlainText("clean signal")
+    panel.meta_notes_edit.editing_committed.emit()
     app.processEvents()
 
     saved = ledger.get_session("sess-meta-001")
@@ -563,8 +564,6 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
     assert saved.task == "Fist Flex"
     assert saved.notes == "clean signal"
     assert panel.table.item(0, 3).text() == "S099"
-    assert panel.summary_grid._rows[2][1].text().startswith("S099")
-    assert panel.summary_grid._rows[4][1].text() == "clean signal"
 
     # Add & remove tag
     panel.tag_name.setText("cohort")

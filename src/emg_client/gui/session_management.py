@@ -7,33 +7,26 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import (
-    QAbstractItemModel,
-    QModelIndex,
-    QSignalBlocker,
-    Qt,
-    QTimer,
-    QUrl,
-    Signal,
-)
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QFocusEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
     QSpinBox,
     QSplitter,
-    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
@@ -45,107 +38,21 @@ from emg_client.cloud.auth_client import ApiError
 from emg_client.cloud.mirror_sync import MetadataConflict, MirrorSyncClient
 from emg_client.cloud.upload_worker import CloudUploadManager, UploadFrozen
 from emg_client.config.models import AppConfig
-from emg_client.gui.components import CollapsibleSectionCard, KeyValueGrid, StatusPill
+from emg_client.gui.components import CollapsibleSectionCard, StatusPill
 from emg_client.storage.garbage_collector import StorageGarbageCollector
 from emg_client.storage.sqlite_repo import LocalSessionRecord, SessionLedger
 
-_COL_TIME = 0
-_COL_SESSION = 1
-_COL_MODE = 2
-_COL_SUBJECT = 3
-_COL_HAND = 4
-_COL_TASK = 5
-_COL_NOTES = 6
-_COL_QUALITY = 7
-_COL_SIZE = 8
-_COL_UPLOAD = 9
-_EDITABLE_COLUMNS = {_COL_SUBJECT, _COL_HAND, _COL_TASK, _COL_NOTES}
 _HAND_LABELS = {"right": "右手", "left": "左手", "unknown": "未指定"}
 
 
-def _normalize_hand_side(text: str) -> str:
-    raw = str(text or "").strip().lower()
-    if raw in {"left", "左手", "l"}:
-        return "left"
-    if raw in {"right", "右手", "r"}:
-        return "right"
-    if raw in {"unknown", "未指定", "未知", ""}:
-        return "unknown"
-    raise ValueError("手别请输入或选择：左手 / 右手 / 未指定")
+class _AutoSavePlainTextEdit(QPlainTextEdit):
+    """Compact multi-line editor that emits `editing_committed` on focus loss."""
 
+    editing_committed = Signal()
 
-class _MetadataTextDelegate(QStyledItemDelegate):
-    """Inline text editor clearing placeholder dashes ('—') when double-clicked."""
-
-    def createEditor(self, parent: QWidget, option, index: QModelIndex) -> QWidget:  # noqa: N802
-        del option
-        editor = QLineEdit(parent)
-        col = index.column()
-        if col == _COL_SUBJECT:
-            editor.setPlaceholderText("受试者 ID（留空清除）")
-        elif col == _COL_TASK:
-            editor.setPlaceholderText("实验任务（留空恢复 free）")
-        elif col == _COL_NOTES:
-            editor.setPlaceholderText("实验备注（留空清除）")
-        return editor
-
-    def setEditorData(self, editor: QWidget, index: QModelIndex) -> None:  # noqa: N802
-        if not isinstance(editor, QLineEdit):
-            super().setEditorData(editor, index)
-            return
-        value = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
-        if value == "—":
-            value = ""
-        elif index.column() == _COL_TASK and value == "free":
-            value = ""
-        editor.setText(value)
-
-    def setModelData(
-        self, editor: QWidget, model: QAbstractItemModel, index: QModelIndex
-    ) -> None:  # noqa: N802
-        if not isinstance(editor, QLineEdit):
-            super().setModelData(editor, model, index)
-            return
-        model.setData(index, editor.text().strip(), Qt.ItemDataRole.EditRole)
-
-
-class _HandSideDelegate(QStyledItemDelegate):
-    """Inline dropdown delegate for hand_side that commits immediately on selection."""
-
-    def createEditor(self, parent: QWidget, option, index: QModelIndex) -> QWidget:  # noqa: N802
-        del option, index
-        combo = QComboBox(parent)
-        combo.addItem("右手", "right")
-        combo.addItem("左手", "left")
-        combo.addItem("未指定", "unknown")
-        combo.activated.connect(self._commit_and_close)
-        return combo
-
-    def _commit_and_close(self, _idx: int) -> None:
-        editor = self.sender()
-        if isinstance(editor, QComboBox):
-            self.commitData.emit(editor)
-            self.closeEditor.emit(editor)
-
-    def setEditorData(self, editor: QWidget, index: QModelIndex) -> None:  # noqa: N802
-        if not isinstance(editor, QComboBox):
-            super().setEditorData(editor, index)
-            return
-        try:
-            code = _normalize_hand_side(str(index.data(Qt.ItemDataRole.DisplayRole) or ""))
-        except ValueError:
-            code = "unknown"
-        idx = editor.findData(code)
-        editor.setCurrentIndex(idx if idx >= 0 else 2)
-
-    def setModelData(
-        self, editor: QWidget, model: QAbstractItemModel, index: QModelIndex
-    ) -> None:  # noqa: N802
-        if not isinstance(editor, QComboBox):
-            super().setModelData(editor, model, index)
-            return
-        code = str(editor.currentData() or "unknown")
-        model.setData(index, _HAND_LABELS.get(code, "未指定"), Qt.ItemDataRole.EditRole)
+    def focusOutEvent(self, event: QFocusEvent) -> None:  # noqa: N802
+        super().focusOutEvent(event)
+        self.editing_committed.emit()
 
 
 def _format_bytes(value: int) -> str:
@@ -181,6 +88,8 @@ class SessionManagementPanel(QWidget):
         self._net_op = ""
         self._closed = False
         self._records: dict[str, LocalSessionRecord] = {}
+        self._active_session_id: str | None = None
+        self._populating_summary = False
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -285,62 +194,30 @@ class SessionManagementPanel(QWidget):
         list_header = QHBoxLayout()
         list_title = QLabel("本地实验列表")
         list_title.setProperty("role", "monitorTitle")
-        self.list_hint_label = QLabel("双击「受试者 / 手别 / 任务 / 备注」直接编辑并自动保存")
-        self.list_hint_label.setProperty("role", "caption")
         self.list_count_label = QLabel("0 条记录")
         self.list_count_label.setProperty("role", "muted")
         list_header.addWidget(list_title)
-        list_header.addSpacing(8)
-        list_header.addWidget(self.list_hint_label)
         list_header.addStretch(1)
         list_header.addWidget(self.list_count_label)
         list_layout.addLayout(list_header)
 
-        self.table = QTableWidget(0, 10)
+        self.table = QTableWidget(0, 7)
         self.table.setMinimumHeight(140)
         self.table.setHorizontalHeaderLabels(
-            ("时间", "会话", "模式", "受试者", "手别", "任务", "备注", "质量", "大小", "上传")
+            ("时间", "会话", "模式", "受试者", "质量", "大小", "上传")
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(
-            QAbstractItemView.EditTrigger.DoubleClicked
-            | QAbstractItemView.EditTrigger.EditKeyPressed
-        )
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
-        self._text_delegate = _MetadataTextDelegate(self.table)
-        self._hand_delegate = _HandSideDelegate(self.table)
-        for col in (_COL_SUBJECT, _COL_TASK, _COL_NOTES):
-            self.table.setItemDelegateForColumn(col, self._text_delegate)
-        self.table.setItemDelegateForColumn(_COL_HAND, self._hand_delegate)
-
         tbl_header = self.table.horizontalHeader()
-        tbl_header.setMinimumSectionSize(56)
-        for col in (
-            _COL_TIME,
-            _COL_MODE,
-            _COL_SUBJECT,
-            _COL_HAND,
-            _COL_QUALITY,
-            _COL_SIZE,
-            _COL_UPLOAD,
-        ):
+        tbl_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        tbl_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for col in (2, 3, 4, 5, 6):
             tbl_header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        tbl_header.setSectionResizeMode(_COL_SESSION, QHeaderView.ResizeMode.Interactive)
-        tbl_header.setSectionResizeMode(_COL_TASK, QHeaderView.ResizeMode.Interactive)
-        tbl_header.setSectionResizeMode(_COL_NOTES, QHeaderView.ResizeMode.Stretch)
-        self.table.setColumnWidth(_COL_SESSION, 130)
-        self.table.setColumnWidth(_COL_TASK, 84)
         self.table.itemSelectionChanged.connect(self._show_selected)
-        self.table.itemChanged.connect(self._on_table_item_changed)
         list_layout.addWidget(self.table, 1)
-
-        self.list_status_label = QLabel("")
-        self.list_status_label.setProperty("role", "caption")
-        self.list_status_label.setWordWrap(True)
-        self.list_status_label.hide()
-        list_layout.addWidget(self.list_status_label)
 
         self.empty_label = QLabel("暂无本地实验记录；完成采集或调整上方筛选条件后显示。")
         self.empty_label.setProperty("role", "muted")
@@ -353,39 +230,106 @@ class SessionManagementPanel(QWidget):
         # Right: Scrollable inspector (prevents overlap at 960x600 / 1380x840)
         inspector_scroll = QScrollArea()
         inspector_scroll.setWidgetResizable(True)
-        inspector_scroll.setMinimumWidth(310)
+        inspector_scroll.setMinimumWidth(330)
         inspector_host = QWidget()
         inspector_layout = QVBoxLayout(inspector_host)
         inspector_layout.setContentsMargins(0, 0, 8, 0)
         inspector_layout.setSpacing(10)
 
-        # Summary card (left-aligned metadata, no separate edit dialog)
+        # Summary card: left-aligned inline-editable metadata with auto-save
         summary_card = QFrame()
         summary_card.setProperty("role", "surface")
         summary_box = QVBoxLayout(summary_card)
         summary_box.setContentsMargins(12, 10, 12, 10)
         summary_box.setSpacing(8)
         summary_hdr = QHBoxLayout()
-        summary_title = QLabel("选中实验摘要")
-        summary_title.setProperty("role", "monitorTitle")
+        self.summary_title_label = QLabel("实验摘要（可编辑）")
+        self.summary_title_label.setProperty("role", "monitorTitle")
         self.selected_quality_pill = StatusPill("未选择")
-        summary_hdr.addWidget(summary_title)
+        summary_hdr.addWidget(self.summary_title_label)
         summary_hdr.addStretch(1)
         summary_hdr.addWidget(self.selected_quality_pill)
         summary_box.addLayout(summary_hdr)
-        self.summary_grid = KeyValueGrid()
-        self.summary_grid.set_items(
-            [
-                ("会话 ID", "未选择实验"),
-                ("模式与手侧", "—"),
-                ("受试者 / 来源", "—"),
-                ("实验任务", "—"),
-                ("实验备注", "—"),
-                ("采样参数", "—"),
-                ("文件大小", "—"),
-            ]
+
+        self.summary_grid_widget = QWidget()
+        self.summary_grid = QGridLayout(self.summary_grid_widget)
+        self.summary_grid.setContentsMargins(0, 0, 0, 0)
+        self.summary_grid.setHorizontalSpacing(12)
+        self.summary_grid.setVerticalSpacing(6)
+        self.summary_grid.setColumnMinimumWidth(0, 86)
+        self.summary_grid.setColumnStretch(1, 1)
+
+        def _add_summary_row(
+            row_idx: int, label_text: str, field_widget: QWidget, *, top_align: bool = False
+        ) -> None:
+            lbl = QLabel(label_text, self.summary_grid_widget)
+            lbl.setProperty("role", "caption")
+            align = Qt.AlignmentFlag.AlignLeft | (
+                Qt.AlignmentFlag.AlignTop if top_align else Qt.AlignmentFlag.AlignVCenter
+            )
+            lbl.setAlignment(align)
+            self.summary_grid.addWidget(lbl, row_idx, 0)
+            self.summary_grid.addWidget(field_widget, row_idx, 1)
+
+        def _ro_value(default_text: str) -> QLabel:
+            lbl = QLabel(default_text, self.summary_grid_widget)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            lbl.setWordWrap(True)
+            return lbl
+
+        self.summary_session_label = _ro_value("未选择实验")
+        self.summary_session_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        summary_box.addWidget(self.summary_grid)
+        self.summary_mode_label = _ro_value("—")
+
+        self.meta_subject_edit = QLineEdit(self.summary_grid_widget)
+        self.meta_subject_edit.setPlaceholderText("输入受试者 ID（回车或失焦自动保存）")
+        self.meta_subject_edit.setAccessibleName("受试者 ID")
+        self.meta_subject_edit.editingFinished.connect(self._flush_pending_metadata_save)
+
+        self.meta_hand_combo = QComboBox(self.summary_grid_widget)
+        self.meta_hand_combo.setAccessibleName("采集手别")
+        self.meta_hand_combo.addItem("右手", "right")
+        self.meta_hand_combo.addItem("左手", "left")
+        self.meta_hand_combo.addItem("未指定", "unknown")
+        self.meta_hand_combo.currentIndexChanged.connect(self._flush_pending_metadata_save)
+
+        self.meta_task_edit = QLineEdit(self.summary_grid_widget)
+        self.meta_task_edit.setPlaceholderText("如 Pinch / Fist（留空为 free）")
+        self.meta_task_edit.setAccessibleName("实验任务")
+        self.meta_task_edit.editingFinished.connect(self._flush_pending_metadata_save)
+
+        self.meta_notes_edit = _AutoSavePlainTextEdit(self.summary_grid_widget)
+        self.meta_notes_edit.setPlaceholderText("输入实验备注（停顿、失焦或切换实验自动保存）")
+        self.meta_notes_edit.setAccessibleName("实验备注")
+        self.meta_notes_edit.setTabChangesFocus(True)
+        self.meta_notes_edit.setFixedHeight(64)
+        self.meta_notes_edit.editing_committed.connect(self._flush_pending_metadata_save)
+        self.meta_notes_edit.textChanged.connect(self._on_notes_text_changed)
+
+        self.summary_source_label = _ro_value("—")
+        self.summary_size_label = _ro_value("—")
+
+        _add_summary_row(0, "会话 ID", self.summary_session_label)
+        _add_summary_row(1, "采集模式", self.summary_mode_label)
+        _add_summary_row(2, "受试者 ID", self.meta_subject_edit)
+        _add_summary_row(3, "采集手别", self.meta_hand_combo)
+        _add_summary_row(4, "实验任务", self.meta_task_edit)
+        _add_summary_row(5, "实验备注", self.meta_notes_edit, top_align=True)
+        _add_summary_row(6, "来源与采样", self.summary_source_label)
+        _add_summary_row(7, "文件大小", self.summary_size_label)
+        summary_box.addWidget(self.summary_grid_widget)
+
+        self.meta_status_label = QLabel(
+            "修改受试者、手别、任务或备注后将自动保存至本地 ZIP 与台账。"
+        )
+        self.meta_status_label.setProperty("role", "caption")
+        self.meta_status_label.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.meta_status_label.setWordWrap(True)
+        summary_box.addWidget(self.meta_status_label)
         inspector_layout.addWidget(summary_card)
 
         # Upload & Cloud Playback Card
@@ -571,6 +515,10 @@ class SessionManagementPanel(QWidget):
         self._net_poll = QTimer(self)
         self._net_poll.setInterval(60)
         self._net_poll.timeout.connect(self._poll_net_action)
+        self._notes_save_timer = QTimer(self)
+        self._notes_save_timer.setSingleShot(True)
+        self._notes_save_timer.setInterval(800)
+        self._notes_save_timer.timeout.connect(self._flush_pending_metadata_save)
 
         self._set_action_state(False)
         self._sync_account_badge()
@@ -584,6 +532,8 @@ class SessionManagementPanel(QWidget):
     def shutdown(self) -> None:
         if self._closed:
             return
+        self._notes_save_timer.stop()
+        self._flush_pending_metadata_save()
         self._closed = True
         self.cloud_poll.stop()
         self._net_poll.stop()
@@ -617,6 +567,15 @@ class SessionManagementPanel(QWidget):
         already_completed = bool(record and record.uploaded and exp_id is not None)
         active_job = bool(job and job.get("status") in {"queued", "uploading", "ingesting"})
         uploading_this = bool(self._cloud_future is not None and active_job)
+        if hasattr(self, "meta_subject_edit"):
+            editable = record is not None and not active_job
+            for widget in (
+                self.meta_subject_edit,
+                self.meta_hand_combo,
+                self.meta_task_edit,
+                self.meta_notes_edit,
+            ):
+                widget.setEnabled(editable)
         if hasattr(self, "sync_meta_button"):
             self.sync_meta_button.setEnabled(
                 available
@@ -648,6 +607,7 @@ class SessionManagementPanel(QWidget):
         return self._records.get(session_id) if session_id else None
 
     def refresh(self) -> None:
+        self._flush_pending_metadata_save()
         previous_id = self._selected_id()
         self.ledger.discover_bundles()
         records = self.ledger.list_sessions(
@@ -669,15 +629,8 @@ class SessionManagementPanel(QWidget):
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(str(value))
                     item.setData(Qt.ItemDataRole.UserRole, record.session_id)
-                    item.setToolTip(
-                        str(value)
-                        + ("\n（双击直接修改并自动保存）" if column in _EDITABLE_COLUMNS else "")
-                    )
-                    if column in _EDITABLE_COLUMNS:
-                        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
-                    else:
-                        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                    if column == _COL_SIZE:
+                    item.setToolTip(str(value))
+                    if column == 5:
                         item.setTextAlignment(
                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
                         )
@@ -696,9 +649,6 @@ class SessionManagementPanel(QWidget):
             record.session_id,
             "离散" if record.mode == "discrete" else "连续",
             record.subject_id or "—",
-            _HAND_LABELS.get(record.hand_side, record.hand_side or "未指定"),
-            record.task or "free",
-            record.notes or "—",
             record.quality_state,
             _format_bytes(record.size_bytes),
             "已上传" if record.uploaded else "未上传",
@@ -721,54 +671,80 @@ class SessionManagementPanel(QWidget):
         )
 
     def _show_selected(self) -> None:
+        current_id = self._selected_id()
+        if (
+            self._active_session_id is not None
+            and self._active_session_id != current_id
+            and not self._populating_summary
+        ):
+            self._flush_pending_metadata_save()
+
         record = self._selected_record()
-        self._set_action_state(record is not None)
-        if record is None:
-            self.selected_quality_pill.set_status("未选择", "neutral")
-            self.summary_grid.set_items(
-                [
-                    ("会话 ID", "未选择实验"),
-                    ("模式与手侧", "—"),
-                    ("受试者 / 来源", "—"),
-                    ("实验任务", "—"),
-                    ("实验备注", "—"),
-                    ("采样参数", "—"),
-                    ("文件大小", "—"),
-                ]
+        same_session = record is not None and record.session_id == self._active_session_id
+        self._active_session_id = record.session_id if record is not None else None
+        self._populating_summary = True
+        try:
+            self._notes_save_timer.stop()
+            if record is None:
+                self.selected_quality_pill.set_status("未选择", "neutral")
+                self.summary_session_label.setText("未选择实验")
+                self.summary_mode_label.setText("—")
+                self.meta_subject_edit.clear()
+                self.meta_hand_combo.setCurrentIndex(2)
+                self.meta_task_edit.clear()
+                self.meta_notes_edit.clear()
+                self.summary_source_label.setText("—")
+                self.summary_size_label.setText("—")
+                self.meta_status_label.setText("请在左侧列表选择一条实验记录。")
+                self._rebuild_tag_chips(None)
+                self.upload_state_pill.set_status("未选择", "neutral")
+                self.upload_progress_bar.hide()
+                self.upload_status.setText("请在左侧列表选择一条实验记录。")
+                self.details.clear()
+                self.tag_name.clear()
+                self.tag_value.clear()
+                return
+
+            q_tone = {
+                "TRACKED": "positive",
+                "WEAK": "warning",
+                "NO_HAND": "danger",
+            }.get(record.quality_state, "neutral")
+            self.selected_quality_pill.set_status(record.quality_state, q_tone)
+            mode_text = "离散手势" if record.mode == "discrete" else "连续采集"
+            source_text = "Mock 模拟" if record.source_kind == "mock" else record.source_kind
+            self.summary_session_label.setText(record.session_id)
+            self.summary_mode_label.setText(mode_text)
+            self.meta_subject_edit.setText(record.subject_id or "")
+            hand_idx = self.meta_hand_combo.findData(record.hand_side)
+            self.meta_hand_combo.setCurrentIndex(hand_idx if hand_idx >= 0 else 2)
+            self.meta_task_edit.setText("" if record.task == "free" else (record.task or ""))
+            self.meta_notes_edit.setPlainText(record.notes or "")
+            self.summary_source_label.setText(
+                f"{source_text} · EMG {record.sample_rate_hz} Hz · 视觉 {record.rate_hint_fps} FPS"
             )
-            self._rebuild_tag_chips(None)
-            self.upload_state_pill.set_status("未选择", "neutral")
-            self.upload_progress_bar.hide()
-            self.upload_status.setText("请在左侧列表选择一条实验记录。")
-            self.details.clear()
+            self.summary_size_label.setText(_format_bytes(record.size_bytes))
+            if not same_session:
+                self.meta_status_label.setText(
+                    "修改受试者、手别、任务或备注后将自动保存至本地 ZIP 与台账。"
+                )
+        finally:
+            self._populating_summary = False
+            self._set_action_state(record is not None)
+
+        self._rebuild_tag_chips(record)
+        self._render_upload_state(record)
+        self._update_details_view(record)
+
+        if record.tags:
+            name, value = next(iter(record.tags.items()))
+            self.tag_name.setText(name)
+            self.tag_value.setText(value)
+        else:
             self.tag_name.clear()
             self.tag_value.clear()
-            return
 
-        q_tone = {
-            "TRACKED": "positive",
-            "WEAK": "warning",
-            "NO_HAND": "danger",
-        }.get(record.quality_state, "neutral")
-        self.selected_quality_pill.set_status(record.quality_state, q_tone)
-        mode_text = "离散手势" if record.mode == "discrete" else "连续采集"
-        hand_text = _HAND_LABELS.get(record.hand_side, record.hand_side or "—")
-        source_text = "Mock 模拟" if record.source_kind == "mock" else record.source_kind
-        self.summary_grid.set_items(
-            [
-                ("会话 ID", record.session_id),
-                ("模式与手侧", f"{mode_text} · {hand_text}"),
-                ("受试者 / 来源", f"{record.subject_id or '未填'} · {source_text}"),
-                ("实验任务", record.task or "free"),
-                ("实验备注", record.notes or "无"),
-                ("采样参数", f"EMG {record.sample_rate_hz} Hz · 视觉 {record.rate_hint_fps} FPS"),
-                ("文件大小", _format_bytes(record.size_bytes)),
-            ]
-        )
-        self._rebuild_tag_chips(record)
-
-        self._render_upload_state(record)
-
+    def _update_details_view(self, record: LocalSessionRecord) -> None:
         quality = json.dumps(record.quality, ensure_ascii=False, indent=2, sort_keys=True)
         self.details.setPlainText(
             f"会话 {record.session_id}\n"
@@ -779,13 +755,6 @@ class SessionManagementPanel(QWidget):
             f"来源 {record.source_kind}\n"
             f"SHA-256 {record.sha256}\n\n质量诊断\n{quality}"
         )
-        if record.tags:
-            name, value = next(iter(record.tags.items()))
-            self.tag_name.setText(name)
-            self.tag_value.setText(value)
-        else:
-            self.tag_name.clear()
-            self.tag_value.clear()
 
     def _rebuild_tag_chips(self, record: LocalSessionRecord | None) -> None:
         while self.tags_chip_row.count():
@@ -931,7 +900,7 @@ class SessionManagementPanel(QWidget):
                 self.account_status.setText(f"同步失败：{exc}")
             elif op == "meta_sync":
                 self.upload_status.setText(f"平台元数据同步失败：{exc}")
-                self._set_list_feedback(f"平台元数据同步失败：{exc}")
+                self.meta_status_label.setText(f"平台元数据同步失败：{exc}")
             self._sync_account_badge()
             self._update_cloud_buttons()
             return
@@ -961,10 +930,10 @@ class SessionManagementPanel(QWidget):
                     "请先点击“同步云端实验”后再重试。"
                 )
                 self.upload_status.setText(msg)
-                self._set_list_feedback(msg)
+                self.meta_status_label.setText(msg)
             else:
                 self.upload_status.setText("云端实验描述与标签已同步更新。")
-                self._set_list_feedback("云端实验描述与标签已同步更新。")
+                self.meta_status_label.setText("云端实验描述与标签已同步更新。")
                 self.refresh()
 
         self._sync_account_badge()
@@ -999,6 +968,7 @@ class SessionManagementPanel(QWidget):
         self._run_net_task("devices", "正在查询已登记设备…", client.list_devices)
 
     def upload_selected(self) -> None:
+        self._flush_pending_metadata_save()
         record = self._selected_record()
         if record is None or self.upload_manager is None:
             return
@@ -1080,56 +1050,81 @@ class SessionManagementPanel(QWidget):
         )
         self.refresh()
 
-    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
-        col = item.column()
-        if col not in _EDITABLE_COLUMNS:
+    def _on_notes_text_changed(self) -> None:
+        if self._populating_summary or self._active_session_id is None:
             return
-        session_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        self._notes_save_timer.start()
+
+    def _flush_pending_metadata_save(self, *_args: object) -> None:
+        self._notes_save_timer.stop()
+        session_id = self._active_session_id
+        if self._populating_summary or not session_id:
+            return
         record = self._records.get(session_id)
-        if not session_id or record is None:
+        if record is None:
             return
-        row = item.row()
-        raw_text = item.text().strip()
+
+        new_subject = self.meta_subject_edit.text().strip() or None
+        new_hand = str(self.meta_hand_combo.currentData() or "unknown")
+        raw_task = self.meta_task_edit.text().strip()
+        new_task = raw_task or "free"
+        new_notes = self.meta_notes_edit.toPlainText().strip() or None
+
+        if (
+            new_subject == record.subject_id
+            and new_hand == record.hand_side
+            and new_task == (record.task or "free")
+            and new_notes == record.notes
+        ):
+            return
+
         try:
-            kwargs: dict[str, Any] = {}
-            if col == _COL_SUBJECT:
-                kwargs["subject_id"] = None if raw_text in {"", "—"} else raw_text
-            elif col == _COL_HAND:
-                kwargs["hand_side"] = _normalize_hand_side(raw_text)
-            elif col == _COL_TASK:
-                kwargs["task"] = None if raw_text in {"", "free"} else raw_text
-            elif col == _COL_NOTES:
-                kwargs["notes"] = None if raw_text in {"", "—"} else raw_text
-            updated = self.ledger.update_session_metadata(session_id, **kwargs)
+            updated = self.ledger.update_session_metadata(
+                session_id,
+                subject_id=new_subject,
+                hand_side=new_hand,
+                task=raw_task or None,
+                notes=new_notes,
+            )
         except (RuntimeError, OSError, ValueError, KeyError) as exc:
-            reverted = self._record_row_values(record)
-            with QSignalBlocker(self.table):
-                item.setText(reverted[col])
-            self._set_list_feedback(f"自动保存失败：{exc}")
+            self.meta_status_label.setText(f"自动保存失败：{exc}")
+            self._populating_summary = True
+            try:
+                self.meta_subject_edit.setText(record.subject_id or "")
+                hand_idx = self.meta_hand_combo.findData(record.hand_side)
+                self.meta_hand_combo.setCurrentIndex(hand_idx if hand_idx >= 0 else 2)
+                self.meta_task_edit.setText("" if record.task == "free" else (record.task or ""))
+                self.meta_notes_edit.setPlainText(record.notes or "")
+            finally:
+                self._populating_summary = False
             return
 
         self._records[session_id] = updated
         new_values = self._record_row_values(updated)
         with QSignalBlocker(self.table):
-            for c_idx in (col, _COL_SIZE):
-                cell = self.table.item(row, c_idx)
-                if cell is not None:
-                    cell.setText(new_values[c_idx])
-                    cell.setToolTip(
-                        new_values[c_idx]
-                        + ("\n（双击直接修改并自动保存）" if c_idx in _EDITABLE_COLUMNS else "")
-                    )
+            for row in range(self.table.rowCount()):
+                first = self.table.item(row, 0)
+                if first is not None and str(first.data(Qt.ItemDataRole.UserRole)) == session_id:
+                    for c_idx in (3, 5):
+                        cell = self.table.item(row, c_idx)
+                        if cell is not None:
+                            cell.setText(new_values[c_idx])
+                            cell.setToolTip(new_values[c_idx])
+                    break
         if self._selected_id() == session_id:
-            self._show_selected()
+            self.summary_size_label.setText(_format_bytes(updated.size_bytes))
+            self._update_details_view(updated)
+
         mirror = self.ledger.get_cloud_mirror(session_id)
         if mirror and mirror.get("experiment_id") is not None:
-            self._set_list_feedback(
-                "已自动保存至本地 ZIP 与台账（已上传实验可点右侧“同步到平台”更新云端描述）。"
+            self.meta_status_label.setText(
+                "已自动保存本地 ZIP 与台账；如需同步已上传云端描述与标签，请点下方“同步到平台”。"
             )
         else:
-            self._set_list_feedback("已自动保存至本地 ZIP manifest 与台账。")
+            self.meta_status_label.setText("已自动保存至本地 ZIP manifest 与 SQLite 台账。")
 
     def sync_selected_metadata_cloud(self) -> None:
+        self._flush_pending_metadata_save()
         record = self._selected_record()
         if record is None or self.upload_manager is None:
             return

@@ -318,7 +318,7 @@ def _stylesheet(tokens: dict[str, str]) -> str:
     QToolButton[role="section"]:hover {{
         background: {tokens['surface_subtle']};
     }}
-    QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit {{
+    QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit, QPlainTextEdit {{
         background: {tokens['surface']};
         border: 1px solid {tokens['border']};
         border-radius: 8px;
@@ -415,7 +415,7 @@ def _stylesheet(tokens: dict[str, str]) -> str:
     }}
     QPushButton:focus, QToolButton:focus, QLineEdit:focus, QComboBox:focus,
     QSpinBox:focus, QDoubleSpinBox:focus, QListWidget:focus, QTableWidget:focus,
-    QCheckBox:focus {{
+    QTextEdit:focus, QPlainTextEdit:focus, QCheckBox:focus {{
         border: 1px solid {tokens['focus']};
         outline: none;
     }}
