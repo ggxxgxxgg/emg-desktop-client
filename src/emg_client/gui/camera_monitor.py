@@ -333,11 +333,16 @@ class CameraMonitor(QWidget):
     def _draw_empty_state(
         self, painter: QPainter, bounds: QRectF, tokens: dict[str, str]
     ) -> None:
-        painter.fillRect(bounds, QColor(tokens["surface_subtle"]))
+        painter.fillRect(bounds, QColor(tokens["surface"]))
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        card = bounds.adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(QPen(QColor(tokens["border_subtle"]), 1))
+        painter.setBrush(QColor(tokens["surface_subtle"]))
+        painter.drawRoundedRect(card, 12, 12)
         # Subtle viewfinder reticle so the aspect-fitted stage reads cleanly before frames arrive.
         pen_color = QColor(tokens["border"])
         painter.setPen(QPen(pen_color, 1.5))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         inset = bounds.adjusted(14, 14, -14, -14)
         corner = min(18.0, inset.width() * 0.08, inset.height() * 0.08)
         for sx, sy, dx, dy in (
@@ -416,7 +421,7 @@ class CameraMonitor(QWidget):
         painter.restore()
 
     def _badge(self, painter: QPainter, bounds: QRectF, text: str, color: QColor) -> None:
-        self._card(painter, bounds, _SCRIM, 4)
+        self._card(painter, bounds, _SCRIM, 11)
         painter.setPen(color)
         painter.setFont(self._font(9, bold=True))
         painter.drawText(bounds, _ALIGN_CENTER, text)
@@ -443,7 +448,7 @@ class CameraMonitor(QWidget):
         card.moveCenter(bounds.center() - QPointF(0, 12))
         if card.bottom() > bounds.bottom() - 42:
             card.moveBottom(bounds.bottom() - 42)
-        self._card(painter, card, _SCRIM, 8)
+        self._card(painter, card, _SCRIM, 14)
 
         label = QRectF(card.left() + 14, card.top() + 7, card.width() - 62, 20)
         painter.setFont(self._font(9))
@@ -525,11 +530,11 @@ class CameraMonitor(QWidget):
 
     def _draw_motion_bar(self, painter: QPainter, bounds: QRectF, snapshot: dict) -> None:
         bar = QRectF(12, bounds.bottom() - 37, bounds.width() - 24, 25)
-        self._card(painter, bar, QColor(13, 49, 35, 234), 5)
+        self._card(painter, bar, QColor(13, 49, 35, 234), 12)
         fill = QRectF(bar)
         fill.setWidth(bar.width() * _fraction(snapshot["motion_progress_ratio"]))
         if fill.width() > 0:
-            self._card(painter, fill, QColor(33, 131, 77, 235), 5)
+            self._card(painter, fill, QColor(33, 131, 77, 235), 12)
         painter.setPen(_TEXT)
         painter.setFont(self._font(9, bold=True))
         evidence = snapshot.get("motion_evidence_state", "idle")

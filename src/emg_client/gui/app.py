@@ -259,13 +259,13 @@ class EmgMainWindow(QMainWindow):
     def _make_workbench(self) -> QWidget:
         page = QWidget()
         root = QVBoxLayout(page)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
+        root.setContentsMargins(12, 10, 12, 12)
+        root.setSpacing(10)
         root.addWidget(self.task_panel.task_bar)
 
         self._workbench_body = QWidget()
         self._body_layout = QHBoxLayout(self._workbench_body)
-        self._body_layout.setContentsMargins(12, 12, 12, 12)
+        self._body_layout.setContentsMargins(0, 0, 0, 0)
         self._body_layout.setSpacing(12)
 
         self.monitor_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -428,14 +428,14 @@ class EmgMainWindow(QMainWindow):
             ("motion", "调参"),
         ):
             tab = QPushButton(title)
-            tab.setProperty("role", "ghost")
+            tab.setProperty("role", "compactGhost")
             tab.setCheckable(True)
             tab.clicked.connect(lambda _c=False, k=key: self.open_drawer_section(k))
             self._drawer_tabs[key] = tab
             hdr.addWidget(tab)
         hdr.addStretch(1)
         close_btn = QPushButton("收起")
-        close_btn.setProperty("role", "ghost")
+        close_btn.setProperty("role", "compactGhost")
         close_btn.clicked.connect(lambda: self.drawer_button.setChecked(False))
         hdr.addWidget(close_btn)
         outer.addLayout(hdr)
@@ -532,10 +532,10 @@ class EmgMainWindow(QMainWindow):
             drawer_w = min(_DRAWER_WIDTH_PX, max(280, self._workbench_body.width() - 48))
             self.drawer.setFixedWidth(drawer_w)
             self.drawer.setGeometry(
-                max(0, self._workbench_body.width() - drawer_w - 8),
-                8,
+                max(0, self._workbench_body.width() - drawer_w),
+                0,
                 drawer_w,
-                max(200, self._workbench_body.height() - 16),
+                max(200, self._workbench_body.height()),
             )
             if self.drawer.isVisible():
                 self.drawer.raise_()

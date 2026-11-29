@@ -91,28 +91,29 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         border-bottom: 1px solid {tokens['border']};
     }}
     QFrame#workbenchTaskBar {{
-        background: {tokens['surface_subtle']};
-        border-bottom: 1px solid {tokens['border']};
+        background: {tokens['surface']};
+        border: 1px solid {tokens['border']};
+        border-radius: 12px;
     }}
     QFrame[role="surface"] {{
         background: {tokens['surface']};
         border: 1px solid {tokens['border']};
-        border-radius: 6px;
+        border-radius: 14px;
     }}
     QFrame[role="monitorPane"] {{
         background: {tokens['surface']};
         border: 1px solid {tokens['border']};
-        border-radius: 4px;
+        border-radius: 14px;
     }}
     QFrame[role="inset"] {{
         background: {tokens['surface_subtle']};
         border: 1px solid {tokens['border_subtle']};
-        border-radius: 4px;
+        border-radius: 10px;
     }}
     QFrame[role="subtleCard"] {{
         background: {tokens['surface_subtle']};
         border: 1px solid {tokens['border_subtle']};
-        border-radius: 6px;
+        border-radius: 12px;
     }}
     QFrame[role="divider"] {{
         background: {tokens['border_subtle']};
@@ -157,8 +158,8 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         font-weight: 600;
     }}
     QLabel[role="metric"] {{
-        padding: 3px 9px;
-        border-radius: 4px;
+        padding: 3px 10px;
+        border-radius: 11px;
         background: {tokens['surface_subtle']};
         border: 1px solid {tokens['border_subtle']};
         color: {tokens['text']};
@@ -167,27 +168,28 @@ def _stylesheet(tokens: dict[str, str]) -> str:
     }}
     QFrame[role="banner"] {{
         background: {tokens['surface']};
-        border-bottom: 1px solid {tokens['border']};
-        border-left: 3px solid {tokens['accent']};
+        border: 1px solid {tokens['border']};
+        border-radius: 10px;
+        margin: 6px 12px 0 12px;
     }}
     QFrame[role="banner"][tone="danger"] {{
         background: {tokens['danger_bg']};
-        border-left: 3px solid {tokens['danger']};
+        border: 1px solid {tokens['danger']};
     }}
     QFrame[role="banner"][tone="warning"] {{
         background: {tokens['warning_bg']};
-        border-left: 3px solid {tokens['warning']};
+        border: 1px solid {tokens['warning']};
     }}
     QFrame[role="banner"][tone="positive"] {{
         background: {tokens['positive_bg']};
-        border-left: 3px solid {tokens['positive']};
+        border: 1px solid {tokens['positive']};
     }}
     QPushButton, QToolButton {{
         background: {tokens['surface']};
         border: 1px solid {tokens['border']};
-        border-radius: 5px;
+        border-radius: 9px;
         min-height: 28px;
-        padding: 4px 11px;
+        padding: 4px 12px;
         font-weight: 500;
     }}
     QPushButton:hover, QToolButton:hover {{
@@ -203,7 +205,7 @@ def _stylesheet(tokens: dict[str, str]) -> str:
     QPushButton[role="navTab"] {{
         background: transparent;
         border: 1px solid transparent;
-        border-radius: 5px;
+        border-radius: 10px;
         min-height: 28px;
         padding: 4px 14px;
         color: {tokens['muted']};
@@ -221,8 +223,9 @@ def _stylesheet(tokens: dict[str, str]) -> str:
     QPushButton[role="ghost"], QToolButton[role="ghost"] {{
         background: transparent;
         border: 1px solid {tokens['border_subtle']};
+        border-radius: 8px;
         min-height: 24px;
-        padding: 2px 9px;
+        padding: 2px 10px;
         font-size: 12px;
     }}
     QPushButton[role="ghost"]:hover, QToolButton[role="ghost"]:hover {{
@@ -230,6 +233,23 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         border-color: {tokens['border']};
     }}
     QPushButton[role="ghost"]:checked, QToolButton[role="ghost"]:checked {{
+        background: {tokens['accent_soft']};
+        border-color: {tokens['accent']};
+        color: {tokens['accent']};
+    }}
+    QPushButton[role="compactGhost"] {{
+        background: transparent;
+        border: 1px solid {tokens['border_subtle']};
+        border-radius: 8px;
+        min-height: 24px;
+        padding: 2px 7px;
+        font-size: 12px;
+    }}
+    QPushButton[role="compactGhost"]:hover {{
+        background: {tokens['surface_subtle']};
+        border-color: {tokens['border']};
+    }}
+    QPushButton[role="compactGhost"]:checked {{
         background: {tokens['accent_soft']};
         border-color: {tokens['accent']};
         color: {tokens['accent']};
@@ -271,9 +291,10 @@ def _stylesheet(tokens: dict[str, str]) -> str:
     QToolButton[role="section"] {{
         background: transparent;
         border: 1px solid transparent;
+        border-radius: 8px;
         font-weight: 650;
         text-align: left;
-        padding: 3px 4px;
+        padding: 4px 6px;
         min-height: 24px;
     }}
     QToolButton[role="section"]:hover {{
@@ -282,16 +303,30 @@ def _stylesheet(tokens: dict[str, str]) -> str:
     QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit {{
         background: {tokens['surface']};
         border: 1px solid {tokens['border']};
-        border-radius: 5px;
+        border-radius: 8px;
         min-height: 28px;
-        padding: 3px 8px;
+        padding: 3px 9px;
         selection-background-color: {tokens['selected']};
         selection-color: {tokens['text']};
+    }}
+    QSpinBox, QDoubleSpinBox {{
+        padding: 2px 4px 2px 9px;
+    }}
+    QSpinBox::up-button, QDoubleSpinBox::up-button,
+    QSpinBox::down-button, QDoubleSpinBox::down-button {{
+        right: 5px;
+    }}
+    QComboBox::drop-down {{
+        border: 0;
+        width: 22px;
+        border-top-right-radius: 8px;
+        border-bottom-right-radius: 8px;
     }}
     QListWidget, QTableWidget {{
         background: {tokens['surface']};
         border: 1px solid {tokens['border']};
-        border-radius: 5px;
+        border-radius: 10px;
+        padding: 1px;
         alternate-background-color: {tokens['surface_subtle']};
         gridline-color: {tokens['border_subtle']};
         selection-background-color: {tokens['accent_soft']};
@@ -318,13 +353,15 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         background: {tokens['surface']};
         color: {tokens['text']};
         border: 1px solid {tokens['border']};
+        border-radius: 8px;
+        padding: 2px;
         selection-background-color: {tokens['accent_soft']};
         selection-color: {tokens['text']};
     }}
     QProgressBar {{
         background: {tokens['inset']};
         border: 1px solid {tokens['border_subtle']};
-        border-radius: 4px;
+        border-radius: 8px;
         min-height: 16px;
         text-align: center;
         font-size: 11px;
@@ -332,12 +369,12 @@ def _stylesheet(tokens: dict[str, str]) -> str:
     }}
     QProgressBar::chunk {{
         background: {tokens['accent']};
-        border-radius: 3px;
+        border-radius: 7px;
     }}
     QGroupBox {{
         background: {tokens['surface']};
         border: 1px solid {tokens['border']};
-        border-radius: 6px;
+        border-radius: 12px;
         margin-top: 10px;
         padding: 12px 10px 10px 10px;
         font-weight: 650;

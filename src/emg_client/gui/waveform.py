@@ -433,13 +433,15 @@ class EmgWaveformMonitor(QWidget):
         warning_color = QColor(tokens["warning"])
         accent_color = QColor(tokens["accent"])
 
-        painter.fillRect(0, 0, width, height, bg)
+        painter.fillRect(0, 0, width, height, surface)
 
         if not self._count:
             self._draw_message(
                 painter,
                 width,
                 height,
+                border,
+                bg,
                 text_color,
                 muted_color,
                 "等待 EMG 波形数据",
@@ -454,6 +456,8 @@ class EmgWaveformMonitor(QWidget):
                 painter,
                 width,
                 height,
+                border,
+                bg,
                 text_color,
                 muted_color,
                 "滤波数据等待中",
@@ -473,6 +477,8 @@ class EmgWaveformMonitor(QWidget):
                 painter,
                 width,
                 height,
+                border,
+                bg,
                 warning_color,
                 muted_color,
                 "滤波预热中（暂不绘制伪平线）",
@@ -498,40 +504,50 @@ class EmgWaveformMonitor(QWidget):
             self._last_scale_value = max_abs
             self._refresh_meta_labels()
 
-        # Draw dedicated gutter and plot frame so channel labels never collide with traces.
-        painter.fillRect(QRectF(plot_x0, plot_y0, plot_w, plot_h), surface)
-        painter.setPen(QPen(border, 1))
-        painter.drawLine(plot_x0, plot_y0, plot_x0, plot_y0 + plot_h)
-        painter.drawLine(plot_x0, plot_y0 + plot_h, plot_x0 + plot_w, plot_y0 + plot_h)
+        # Draw dedicated gutter and rounded plot container so channel labels stay legible.
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(grid_color, 1))
+        painter.setBrush(bg)
+        painter.drawRoundedRect(QRectF(plot_x0, plot_y0, plot_w, plot_h), 10, 10)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
         row_count = len(channels_to_draw)
-        row_height = max(12.0, plot_h / row_count)
+        inner_y0 = plot_y0 + 3.0
+        inner_h = max(24.0, plot_h - 6.0)
+        row_height = max(12.0, inner_h / row_count)
         font = QFont(self.font())
         font.setPointSize(9)
         painter.setFont(font)
 
         for idx, channel in enumerate(channels_to_draw):
-            top = plot_y0 + idx * row_height
+            top = inner_y0 + idx * row_height
             bottom = top + row_height
             center = (top + bottom) / 2.0
             half_height = max(2.0, row_height * (0.42 if row_count == 1 else 0.39))
 
             if idx % 2 == 1 and row_count > 1:
-                painter.fillRect(QRectF(plot_x0 + 1, top, plot_w - 1, row_height), bg)
+                painter.fillRect(
+                    QRectF(plot_x0 + 2, top, max(1.0, plot_w - 4), row_height), surface
+                )
 
             # Zero baseline
             baseline_pen = QPen(grid_color, 1, Qt.PenStyle.DotLine)
             painter.setPen(baseline_pen)
-            painter.drawLine(QPointF(plot_x0 + 1, center), QPointF(plot_x0 + plot_w, center))
+            painter.drawLine(
+                QPointF(plot_x0 + 2, center), QPointF(plot_x0 + plot_w - 2, center)
+            )
 
             if row_count == 1:
                 for factor in (-0.5, 0.5):
                     y_ref = center - factor * half_height
-                    painter.drawLine(QPointF(plot_x0 + 1, y_ref), QPointF(plot_x0 + plot_w, y_ref))
+                    painter.drawLine(
+                        QPointF(plot_x0 + 2, y_ref), QPointF(plot_x0 + plot_w - 2, y_ref)
+                    )
 
             # Row divider
-            painter.setPen(QPen(grid_color, 1))
-            painter.drawLine(QPointF(0, bottom), QPointF(plot_x0 + plot_w, bottom))
+            if idx < row_count - 1:
+                painter.setPen(QPen(grid_color, 1))
+                painter.drawLine(QPointF(4, bottom), QPointF(plot_x0 + plot_w - 2, bottom))
 
             # Warmup zone marker (never masquerading as flat line)
             if self._display_mode == "filtered" and warmup_bins.any():
@@ -677,11 +693,18 @@ class EmgWaveformMonitor(QWidget):
         painter: QPainter,
         width: int,
         height: int,
+        border_color: QColor,
+        card_bg: QColor,
         title_color: QColor,
         muted_color: QColor,
         title: str,
         subtitle: str,
     ) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(border_color, 1))
+        painter.setBrush(card_bg)
+        painter.drawRoundedRect(QRectF(4, 4, max(20, width - 8), max(20, height - 8)), 12, 12)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         title_font = QFont(self.font())
         title_font.setPointSize(11)
         title_font.setBold(True)
