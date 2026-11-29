@@ -8,6 +8,7 @@ import queue
 import threading
 import time
 import traceback
+from collections import deque
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -159,6 +160,11 @@ class P2EmgRuntime:
         self._session_id: str | None = None
         self._session_errors: list[dict[str, Any]] = []
         self._last_heartbeat_mono: float = time.monotonic()
+        self._background_mode = False
+        self._lifecycle_thread: threading.Thread | None = None
+        self._lifecycle_result = True
+        self._deferred_commands: deque[ControlCommand] = deque()
+        self._status_lock = threading.Lock()
 
     @property
     def config(self) -> AppConfig:
@@ -180,7 +186,7 @@ class P2EmgRuntime:
     def session_id(self) -> str | None:
         return self._session_id
 
-    def build_telemetry_payload(self, **extra: Any) -> dict[str, Any]:
+    def build_telemetry_payload(self, *, full_audit: bool = True, **extra: Any) -> dict[str, Any]:
         """Construct a rich telemetry snapshot of stream quality, filter epochs, and queues."""
         payload: dict[str, Any] = {
             "platform": self._bundle.platform.value,
@@ -192,23 +198,30 @@ class P2EmgRuntime:
             "sample_rate_hz": self._source.sample_rate_hz,
             "is_connected": self._source.is_connected,
             "is_streaming": self._source.is_streaming,
-            "quality_metrics": asdict(self._source.quality_metrics),
+            "quality_metrics": asdict(self._source.quality_snapshot(full_audit=full_audit)),
             "data_accounting": asdict(self.data_accounting),
             "sample_accounting": asdict(self.sample_accounting),
             "gui_accounting": asdict(self.gui_accounting),
             "filter_epoch_id": self._pipeline.epoch_id,
-            "filter_epochs": [ep.to_dict() for ep in self._pipeline.epoch_history],
+            "filter_epoch_count": self._pipeline.epoch_id + 1,
             "total_samples_processed": self._pipeline.total_samples_processed,
             "last_process_time_ms": self._pipeline.last_process_time_ms,
             "max_process_time_ms": self._pipeline.max_process_time_ms,
         }
+        if full_audit:
+            payload["filter_epochs"] = [ep.to_dict() for ep in self._pipeline.epoch_history]
+        else:
+            payload["quality_metrics"].pop("clock_epochs", None)
         if isinstance(self._source, BleakEmgSource):
-            payload["ble_link_diagnostics"] = self._source.link_diagnostics.to_dict()
+            payload["ble_link_diagnostics"] = self._source.link_snapshot(full_audit=full_audit)
+            if full_audit:
+                # P4 persists this exact terminal audit in quality.json.
+                payload["quality_metrics"]["ble_link_diagnostics"] = payload["ble_link_diagnostics"]
             payload["connection_requested"] = self._source.connection_requested
             payload["notification_accounting"] = self._source.notification_accounting()
-            if self._acceptance_single_connection:
+            if self._acceptance_single_connection and full_audit:
                 payload["acceptance_transport_errors"] = self._source.transport.async_errors
-        if self._session_errors:
+        if self._session_errors and full_audit:
             payload["quality_metrics"]["session_errors"] = list(self._session_errors)
         payload.update(extra)
         payload["pending_micro_batch_samples"] = self._micro_batcher.sample_count
@@ -231,28 +244,29 @@ class P2EmgRuntime:
         payload: dict[str, Any] | None = None,
     ) -> StatusEvent:
         """Emit a StatusEvent to P1 while maintaining strict status_accounting conservation."""
-        self.status_accounting.record_put_success(1)
-        snapshot = QueueAccounting(
-            queue_name=self.status_accounting.queue_name,
-            produced=self.status_accounting.produced,
-            enqueued=self.status_accounting.enqueued,
-            consumed=self.status_accounting.consumed,
-            drop_overflow=self.status_accounting.drop_overflow,
-        )
-        event = StatusEvent(
-            event_type=event_type,
-            source_role=self._role,
-            pid=self._pid,
-            correlation_id=correlation_id,
-            accounting=snapshot,
-            payload=payload if payload is not None else {},
-        )
-        try:
-            self._status_queue.put_nowait(event)
-        except queue.Full:
-            self.status_accounting.enqueued -= 1
-            self.status_accounting.drop_overflow += 1
-        return event
+        with self._status_lock:
+            self.status_accounting.record_put_success(1)
+            snapshot = QueueAccounting(
+                queue_name=self.status_accounting.queue_name,
+                produced=self.status_accounting.produced,
+                enqueued=self.status_accounting.enqueued,
+                consumed=self.status_accounting.consumed,
+                drop_overflow=self.status_accounting.drop_overflow,
+            )
+            event = StatusEvent(
+                event_type=event_type,
+                source_role=self._role,
+                pid=self._pid,
+                correlation_id=correlation_id,
+                accounting=snapshot,
+                payload=payload if payload is not None else {},
+            )
+            try:
+                self._status_queue.put_nowait(event)
+            except queue.Full:
+                self.status_accounting.enqueued -= 1
+                self.status_accounting.drop_overflow += 1
+            return event
 
     def _enqueue_processed_batch(self, batch: EmgBatch, warmup_samples: int = 0) -> None:
         n_samples = batch.sample_count
@@ -425,6 +439,8 @@ class P2EmgRuntime:
                 self._ble_transport = transport
                 self._bluez_adapter = config.bluez_adapter
             self._source = candidate
+            if self._background_mode and isinstance(candidate, BleakEmgSource):
+                candidate.enable_background_control()
         if self._pipeline.config != pipeline_config:
             self._pipeline.update_config(pipeline_config)
         self._config.emg = config
@@ -687,7 +703,16 @@ class P2EmgRuntime:
         self.emit_status(event, correlation_id=cmd.command_id, payload=payload)
 
     def handle_command(self, cmd: ControlCommand) -> bool:
-        """Process a single ControlCommand. Returns False when SHUTDOWN is processed."""
+        """Process a command; the worker keeps GATT lifecycle waits off its command loop."""
+        if (self._background_mode and threading.current_thread() is not self._lifecycle_thread
+                and cmd.command_type not in (ControlCommandType.PING,
+                                             ControlCommandType.CANCEL_DISCOVERY)):
+            if cmd.command_type in (ControlCommandType.STOP_SESSION, ControlCommandType.SHUTDOWN,
+                                    ControlCommandType.CONFIGURE_DEVICE):
+                if isinstance(self._source, BleakEmgSource):
+                    self._source.cancel_control()
+            self._deferred_commands.append(cmd)
+            return True
         if cmd.command_type == ControlCommandType.PING:
             self.emit_status(
                 StatusEventType.PONG,
@@ -846,6 +871,10 @@ class P2EmgRuntime:
         """Drain and handle pending control commands. Returns False if SHUTDOWN received."""
         first = True
         while True:
+            if self._background_mode and len(self._deferred_commands) >= 256:
+                if self._lifecycle_thread is not None and wait_timeout_s > 0:
+                    self._lifecycle_thread.join(timeout=wait_timeout_s)
+                break
             try:
                 if first and wait_timeout_s > 0.0:
                     cmd = self._cmd_queue.get(timeout=wait_timeout_s)
@@ -867,7 +896,7 @@ class P2EmgRuntime:
         if (now - self._last_heartbeat_mono) >= self._heartbeat_interval_sec:
             self.emit_status(
                 StatusEventType.HEARTBEAT,
-                payload=self.build_telemetry_payload(),
+                payload=self.build_telemetry_payload(full_audit=False),
             )
             self._last_heartbeat_mono = now
             return True
@@ -882,9 +911,41 @@ class P2EmgRuntime:
             except BleCommandRejected as exc:
                 self._report_session_failure(exc, operation="recover_connection")
 
+    def _poll_lifecycle(self) -> bool:
+        thread = self._lifecycle_thread
+        if thread is not None:
+            if thread.is_alive():
+                return True
+            thread.join()
+            self._lifecycle_thread = None
+            if not self._lifecycle_result:
+                return False
+        if self._deferred_commands:
+            cmd = self._deferred_commands.popleft()
+
+            def run() -> None:
+                try:
+                    if isinstance(self._source, BleakEmgSource):
+                        try:
+                            self._source.settle_control()
+                        except BleCommandRejected as exc:
+                            self._report_session_failure(exc, operation="recover_stream")
+                    self._lifecycle_result = self.handle_command(cmd)
+                except Exception as exc:
+                    self._report_session_failure(exc, operation=cmd.command_type.value,
+                                                 correlation_id=cmd.command_id)
+                    self._lifecycle_result = cmd.command_type != ControlCommandType.SHUTDOWN
+
+            self._lifecycle_thread = threading.Thread(target=run, name="p2-device-control")
+            self._lifecycle_thread.start()
+        return True
+
     def run_forever(self) -> None:
         """Execute the main P2 EMG worker event loop until SHUTDOWN command."""
         logger = configure_process_logging(process_role=self._role.value)
+        self._background_mode = True
+        if isinstance(self._source, BleakEmgSource):
+            self._source.enable_background_control()
         with self._bundle.timer:
             logger.info(
                 "P2 EMG worker started on platform=%s source_kind=%s sample_rate_hz=%d",
@@ -899,14 +960,25 @@ class P2EmgRuntime:
             self._last_heartbeat_mono = time.monotonic()
 
             while True:
+                if not self._poll_lifecycle():
+                    break
                 self.poll_device_scan()
+                if self._lifecycle_thread is not None or self._deferred_commands:
+                    self.process_pending_commands(wait_timeout_s=self._idle_cmd_timeout_sec)
+                    continue
+                if isinstance(self._source, BleakEmgSource):
+                    try:
+                        self._source.poll_control()
+                    except BleCommandRejected as exc:
+                        self._report_session_failure(exc, operation="recover_stream")
                 self.maybe_emit_heartbeat()
 
                 if self._session_active and self._source.is_streaming:
                     if not self.process_pending_commands(wait_timeout_s=0.0):
                         logger.info("P2 EMG worker shutting down cleanly from active session")
                         break
-                    if self._session_active and self._source.is_streaming:
+                    if (not self._deferred_commands and self._session_active
+                            and self._source.is_streaming):
                         self.acquire_and_process_once(read_timeout_s=self._read_timeout_sec)
                 else:
                     self.flush_pending_samples()
@@ -915,7 +987,8 @@ class P2EmgRuntime:
                     ):
                         logger.info("P2 EMG worker shutting down cleanly from idle state")
                         break
-                    self.maintain_idle_connection()
+                    if not self._deferred_commands:
+                        self.maintain_idle_connection()
 
 
 def run_p2_emg_worker(

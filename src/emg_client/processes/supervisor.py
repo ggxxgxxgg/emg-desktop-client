@@ -7,6 +7,7 @@ import queue
 import time
 import uuid
 from dataclasses import dataclass
+from multiprocessing.connection import wait
 from multiprocessing.process import BaseProcess
 from typing import Any
 
@@ -73,6 +74,7 @@ class ProcessSupervisor:
         self.vision_tracked_accounting = QueueAccounting(
             queue_name="P3-VISION->P4.tracked_landmarks"
         )
+        self._closed = False
         self.received_events: list[StatusEvent] = []
         self.received_emg_batches: list[EmgBatch] = []
         self.received_vision_frames: list[HandLandmarkFrame] = []
@@ -189,6 +191,39 @@ class ProcessSupervisor:
                 drained.append(frame)
         return drained
 
+    def _wait_for_activity(
+        self, deadline: float, *, discard_data: bool = False, discard_gui: bool = False,
+    ) -> None:
+        readers = [self._status_queue._reader]
+        if discard_data:
+            readers += [self._emg_data_queue._reader, self._vision_data_queue._reader]
+        if discard_gui:
+            readers.append(self._vision_gui_queue._reader)
+        # A finished sentinel is permanently ready; never wait on it again.
+        readers += [w.process.sentinel for w in self._workers.values() if w.process.is_alive()]
+        wait(readers, timeout=max(0.0, deadline - time.monotonic()))
+
+    @staticmethod
+    def _discard_queue_bytes(channel: Any, max_items: int = 5000) -> int:
+        """CPython Queue.get(False) without unpickling deliberately discarded payloads.
+
+        Only used after the storage reader exits (or when it was never started).
+        Keep the Queue read lock and capacity semaphore protocol in one place.
+        """
+        count = 0
+        for _ in range(max_items):
+            if not channel._rlock.acquire(False):
+                break
+            try:
+                if not channel._poll():
+                    break
+                channel._recv_bytes()
+                channel._sem.release()
+                count += 1
+            finally:
+                channel._rlock.release()
+        return count
+
     def start_all(
         self,
         roles: tuple[ProcessRole, ...] = WORKER_ROLES,
@@ -256,7 +291,7 @@ class ProcessSupervisor:
                         and ev.pid == self._workers[ev.source_role].process.pid):
                     ready_pids[ev.source_role] = ev.pid
             if len(ready_pids) < len(roles):
-                time.sleep(0.01)
+                self._wait_for_activity(deadline)
 
         if len(ready_pids) < len(roles):
             missing = [r.value for r in roles if r not in ready_pids]
@@ -305,7 +340,7 @@ class ProcessSupervisor:
                 ):
                     pongs[ev.source_role] = ev
             if len(pongs) < len(expected_ids):
-                time.sleep(0.01)
+                self._wait_for_activity(deadline)
 
         if len(pongs) < len(expected_ids):
             missing = [r.value for r in expected_ids.values() if r not in pongs]
@@ -313,52 +348,84 @@ class ProcessSupervisor:
 
         return pongs
 
-    def shutdown_all(self, timeout_sec: float = 5.0) -> dict[ProcessRole, int]:
-        """Gracefully shut down workers while draining queues to prevent deadlock."""
-        for role, worker in self._workers.items():
+    def shutdown_all(
+        self, timeout_sec: float = 5.0, *, retain: bool = True,
+    ) -> dict[ProcessRole, int]:
+        """Stop producers, let their feeders flush into P4, then finalize storage.
+
+        P4 exclusively owns recording queues until it exits. GUI payloads are
+        discarded as bytes; retained status events preserve the shutdown audit.
+        """
+        if self._closed:
+            return {role: worker.process.exitcode for role, worker in self._workers.items()}
+        deadline = time.monotonic() + timeout_sec
+        storage = self._workers.get(ProcessRole.P4_STORAGE)
+        producers = [w for role, w in self._workers.items() if role != ProcessRole.P4_STORAGE]
+        final_payloads: dict[ProcessRole, dict[str, Any]] = {}
+
+        def send_shutdown(worker: ManagedWorker, payload: dict | None = None) -> None:
             if worker.process.is_alive():
                 try:
-                    self.send_command(role, ControlCommandType.SHUTDOWN)
-                except Exception:
+                    self.send_command(worker.role, ControlCommandType.SHUTDOWN, payload,
+                                      timeout_sec=0)
+                except (RuntimeError, queue.Full):
                     pass
 
-        deadline = time.monotonic() + timeout_sec
-        while time.monotonic() < deadline:
-            self.drain_status_events()
-            self.drain_emg_batches(max_items=5000)
-            self.drain_vision_frames(max_items=5000)
-            self.drain_emg_gui_batches(max_items=5000)
-            self.drain_vision_gui_updates(max_items=5000)
-            if all(not w.process.is_alive() for w in self._workers.values()):
-                break
-            time.sleep(0.01)
+        def drain() -> None:
+            for event in self.drain_status_events(retain=retain):
+                if event.event_type == StatusEventType.SESSION_STOPPED:
+                    final_payloads[event.source_role] = event.payload
+                elif event.event_type == StatusEventType.SHUTTING_DOWN:
+                    final_payloads.setdefault(event.source_role, event.payload)
+            self._discard_queue_bytes(self._vision_gui_queue)
+            if storage is None or not storage.process.is_alive():
+                self._discard_queue_bytes(self._emg_data_queue)
+                self._discard_queue_bytes(self._vision_data_queue)
 
-        exit_codes: dict[ProcessRole, int] = {}
-        for role, worker in self._workers.items():
-            if worker.process.is_alive():
-                worker.process.terminate()
-            worker.process.join(timeout=1.0)
-            if worker.process.is_alive():
-                worker.process.kill()
-                worker.process.join(timeout=0.5)
-            self.drain_status_events()
-            self.drain_emg_batches(max_items=5000)
-            self.drain_vision_frames(max_items=5000)
-            self.drain_emg_gui_batches(max_items=5000)
-            self.drain_vision_gui_updates(max_items=5000)
-            exit_codes[role] = (
-                worker.process.exitcode if worker.process.exitcode is not None else -1
-            )
+        def finish_phase(workers: list[ManagedWorker]) -> None:
+            while any(w.process.is_alive() for w in workers):
+                drain()
+                if time.monotonic() >= deadline:
+                    break
+                if any(w.process.is_alive() for w in workers):
+                    self._wait_for_activity(
+                        deadline, discard_data=storage is None or not storage.process.is_alive(),
+                        discard_gui=True,
+                    )
+            for worker in workers:
+                if worker.process.is_alive():
+                    worker.process.terminate()
+                    worker.process.join(timeout=1.0)
+                if worker.process.is_alive():
+                    worker.process.kill()
+                worker.process.join(timeout=.5)
+            drain()
+
+        for worker in producers:
+            send_shutdown(worker)
+        finish_phase(producers)
+        if storage is not None:
+            emg = final_payloads.get(ProcessRole.P2_EMG, {})
+            vision = final_payloads.get(ProcessRole.P3_VISION, {})
+            send_shutdown(storage, {
+                "emg_quality_metrics": emg.get("quality_metrics"),
+                "filter_epochs": emg.get("filter_epochs"),
+                "vision_diagnostics": vision.get("diagnostics"),
+                "video_recording": vision.get("video_recording"),
+                "offline_backfill": vision.get("offline_backfill"),
+                "backfill_frames_path": vision.get("backfill_frames_path"),
+            })
+            finish_phase([storage])
+        drain()
+        exit_codes = {role: worker.process.exitcode if worker.process.exitcode is not None else -1
+                      for role, worker in self._workers.items()}
+        for worker in self._workers.values():
             worker.cmd_queue.close()
             worker.cmd_queue.cancel_join_thread()
-
-        self._status_queue.close()
-        self._status_queue.cancel_join_thread()
-        self._emg_data_queue.close()
-        self._emg_data_queue.cancel_join_thread()
-        self._vision_data_queue.close()
-        self._vision_data_queue.cancel_join_thread()
+        for channel in (self._status_queue, self._emg_data_queue,
+                        self._vision_data_queue, self._vision_gui_queue):
+            channel.close()
+            channel.cancel_join_thread()
         self._close_waveform()
-        self._vision_gui_queue.close()
-        self._vision_gui_queue.cancel_join_thread()
+        self._closed = True
         return exit_codes

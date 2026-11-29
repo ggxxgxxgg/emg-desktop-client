@@ -63,9 +63,12 @@ class EmgDeviceSource(ABC):
     @property
     def quality_metrics(self) -> EmgQualityMetrics:
         """Snapshot current stream diagnostics with explicit source_kind and device_id."""
+        return self.quality_snapshot()
+
+    def quality_snapshot(self, *, full_audit: bool = True) -> EmgQualityMetrics:
         return self.diagnostics.to_quality_metrics(
-            source_kind=self.source_kind,
-            device_id=self._device_id,
+            source_kind=self.source_kind, device_id=self._device_id,
+            include_clock_epochs=full_audit,
         )
 
     @abstractmethod

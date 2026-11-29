@@ -507,6 +507,7 @@ class EmgStreamDiagnostics:
         *,
         source_kind: EmgSourceKind,
         device_id: str,
+        include_clock_epochs: bool = True,
     ) -> EmgQualityMetrics:
         return EmgQualityMetrics(
             source_kind=source_kind,
@@ -534,5 +535,6 @@ class EmgStreamDiagnostics:
             last_host_mono_ns=self.last_host_mono_ns,
             tick_unit=self.tick_unit, first_tick_raw=self.first_tick_raw,
             last_tick_raw=self.last_tick_raw, clock_epoch_count=self.clock_epoch_count,
-            clock_epochs=tuple(dict(epoch) for epoch in self.clock_epochs),
+            clock_epochs=(tuple(dict(epoch) for epoch in self.clock_epochs)
+                          if include_clock_epochs else ()),
         )

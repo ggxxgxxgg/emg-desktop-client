@@ -11,7 +11,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from enum import StrEnum
 from typing import Any
 
@@ -147,8 +147,20 @@ class BleLinkDiagnostics:
     last_reconnect_delay_ms: int = 0
     last_error: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        payload = asdict(self)
+    def to_dict(self, *, full_audit: bool = True) -> dict[str, Any]:
+        if full_audit:
+            payload = asdict(self)
+        else:
+            histories = {"fad2_responses", "reconnect_backoff_delays_ms"}
+            payload = {f.name: getattr(self, f.name) for f in fields(self)
+                       if f.name not in histories}
+            payload = {k: v[:1024] if isinstance(v, str) else v for k, v in payload.items()}
+            for name in histories:
+                values = getattr(self, name)
+                payload[name + "_count"] = len(values)
+                # Bound both the number and byte length of device supplied strings.
+                payload[name + "_recent"] = [v[:256] if isinstance(v, str) else v
+                                               for v in values[-4:]]
         payload["phase"] = self.phase.value
         return payload
 
@@ -287,6 +299,10 @@ class BleGattTransport(ABC):
             emit("scan_finished", {"raw_devices": [d.scan_record() for d in devices],
                                    "advertisement_count": len(devices), "invalid_id_count": 0})
 
+    def cancel_pending(self) -> None:
+        """Request cancellation of in-flight I/O; the caller still waits for settlement."""
+        return None
+
     def close(self) -> None:
         """Release this transport after its final use."""
         self.disconnect()
@@ -360,6 +376,8 @@ class BleakGattTransport(BleGattTransport):
         self._loop_thread: threading.Thread | None = None
         self._client: Any = None
         self._lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._pending: set[Any] = set()
         self._mtu_details: dict[str, Any] = {"observation": "not_observed", "error": None}
         self._async_errors: list[str] = []
 
@@ -408,6 +426,8 @@ class BleakGattTransport(BleGattTransport):
                 settled.set()
 
         future = asyncio.run_coroutine_threadsafe(run(), loop)
+        with self._pending_lock:
+            self._pending.add(future)
         try:
             return future.result(timeout=max(1.0, timeout_s))
         except BaseException:
@@ -416,6 +436,14 @@ class BleakGattTransport(BleGattTransport):
             if not settled.wait(timeout=5.0):
                 self._record_backend_error("BLE operation cancellation did not settle within 5s")
             raise
+        finally:
+            with self._pending_lock:
+                self._pending.discard(future)
+
+    def cancel_pending(self) -> None:
+        with self._pending_lock:
+            for future in self._pending:
+                future.cancel()
 
     def find_device(self, device_id: str, timeout_s: float) -> BleDiscoveredDevice | None:
         target = normalize_ble_device_id(device_id)
@@ -1075,10 +1103,18 @@ class BleakEmgSource(EmgDeviceSource):
         self._packet_queue: queue.Queue[tuple[int, bytes]] = queue.Queue(
             maxsize=notification_queue_size
         )
-        self._notification_lock = threading.Lock()
+        self._parser_lock = threading.Lock()
+        self._notification_lock = threading.RLock()
+        # Only the maintenance thread touches GATT while a job is running. P2
+        # owns decoding; it pauses decoding during reconnect's epoch transition.
+        self._background_control = False
+        self._control_thread: threading.Thread | None = None
+        self._control_kind: str | None = None
+        self._control_error: Exception | None = None
+        self._control_cancel = threading.Event()
         self._accept_fad3 = False
         self._stream_start_requested = False
-        self._ack_lock = threading.Lock()
+        self._ack_lock = self._notification_lock
         self._ack_event = threading.Event()
         self._expected_ack: tuple[int, int] | None = None
         self._command_ack: dict[str, Any] | None = None
@@ -1094,6 +1130,84 @@ class BleakEmgSource(EmgDeviceSource):
         self._stream_start_mono_ns: int = 0
         self._last_packet_mono_ns: int = 0
         self._last_heartbeat_mono_ns: int = 0
+
+    def enable_background_control(self) -> None:
+        """P2 worker mode; synchronous acceptance callers keep their deterministic API."""
+        self._background_control = True
+
+    @property
+    def control_busy(self) -> bool:
+        return self._control_thread is not None and self._control_thread.is_alive()
+
+    def cancel_control(self) -> None:
+        self._control_cancel.set()
+        self._ack_event.set()
+        self._transport.cancel_pending()
+
+    def settle_control(self) -> None:
+        """Called by the lifecycle worker, never by the P2 command loop."""
+        thread = self._control_thread
+        if thread is not None and thread is not threading.current_thread():
+            self.cancel_control()
+            thread.join()
+        self._control_thread = None
+        self._control_kind = None
+        # A device rejection is a terminal audit event even if STOP races it.
+        error, self._control_error = self._control_error, None
+        if error is not None:
+            raise error
+
+    def _check_control_cancelled(self) -> None:
+        if (threading.current_thread() is self._control_thread
+                and self._control_cancel.is_set()):
+            raise InterruptedError("BLE maintenance cancelled")
+
+    def _control_sleep(self, seconds: float) -> None:
+        self._check_control_cancelled()
+        if threading.current_thread() is self._control_thread and not self._uses_custom_sleep:
+            if self._control_cancel.wait(seconds):
+                raise InterruptedError("BLE maintenance cancelled")
+        else:
+            self._sleep_fn(seconds)
+        self._check_control_cancelled()
+
+    def _poll_control(self) -> None:
+        if self._control_thread is not None and not self._control_thread.is_alive():
+            self._control_thread.join()
+            self._control_thread = None
+            self._control_kind = None
+            error, self._control_error = self._control_error, None
+            if error is not None:
+                raise error
+
+    def _schedule_control(self, kind: str, operation: Callable[[], Any]) -> None:
+        self._poll_control()
+        if self.control_busy:
+            return
+        self._control_cancel.clear()
+        self._control_kind = kind
+
+        def run() -> None:
+            try:
+                operation()
+            except Exception as exc:
+                if not self._control_cancel.is_set() or isinstance(exc, BleCommandRejected):
+                    self._control_error = exc
+
+        self._control_thread = threading.Thread(target=run, name="ble-maintenance", daemon=True)
+        self._control_thread.start()
+
+    def quality_snapshot(self, *, full_audit: bool = True):
+        with self._parser_lock:
+            return super().quality_snapshot(full_audit=full_audit)
+
+    def poll_control(self) -> None:
+        """Deliver maintenance errors even while recovery has cleared streaming state."""
+        self._poll_control()
+
+    def link_snapshot(self, *, full_audit: bool = True) -> dict[str, Any]:
+        with self._notification_lock:
+            return self._link_diagnostics.to_dict(full_audit=full_audit)
 
     @property
     def source_kind(self) -> EmgSourceKind:
@@ -1140,7 +1254,8 @@ class BleakEmgSource(EmgDeviceSource):
         """Discover nearby BLE devices prioritizing FADE/FADD service UUIDs over name."""
         prev_phase = self._link_diagnostics.phase
         if prev_phase == BleConnectionPhase.IDLE:
-            self._link_diagnostics.phase = BleConnectionPhase.SCANNING
+            with self._notification_lock:
+                self._link_diagnostics.phase = BleConnectionPhase.SCANNING
 
         scan_timeout = (
             float(timeout_s)
@@ -1159,47 +1274,49 @@ class BleakEmgSource(EmgDeviceSource):
             return ranked
         finally:
             if self._link_diagnostics.phase == BleConnectionPhase.SCANNING:
-                self._link_diagnostics.phase = prev_phase
+                with self._notification_lock:
+                    self._link_diagnostics.phase = prev_phase
 
     def _on_fad2_notification(self, payload: bytes) -> None:
-        text = payload.decode("utf-8", errors="replace")
-        self._link_diagnostics.fad2_responses.append(text)
-        self._record_event("fad2_response", payload_hex=payload.hex(), text=text)
-        try:
-            response = json.loads(text)
-        except (ValueError, TypeError):
-            return
-        if not isinstance(response, dict):
-            return
-        with self._ack_lock:
-            if (response.get("cmd"), response.get("req")) == (5, BleConstants.STOP_REQUEST_ID):
-                if self._stop_ack_deadline_ns is not None:
-                    self._stop_ack_deadline_ns = None
-                    accepted = self._ack_is_success(response)
-                    self._link_diagnostics.stop_response_status = (
-                        "acknowledged" if accepted else "rejected"
-                    )
-                    if accepted:
-                        self._link_diagnostics.stop_ack_count += 1
-                    else:
-                        self._link_diagnostics.stop_rejected_count += 1
-                    self._record_event("stop_response_observed", response=response,
-                                       ack_required=False)
+        with self._notification_lock:
+            text = payload.decode("utf-8", errors="replace")
+            self._link_diagnostics.fad2_responses.append(text)
+            self._record_event("fad2_response", payload_hex=payload.hex(), text=text)
+            try:
+                response = json.loads(text)
+            except (ValueError, TypeError):
                 return
-            if (response.get("cmd"), response.get("req")) == (4, 4):
-                if self._heartbeat_deadline_ns is not None:
-                    self._heartbeat_deadline_ns = None
-                    if self._ack_is_success(response):
-                        self._link_diagnostics.heartbeat_ack_count += 1
-                        self._record_event("heartbeat_acknowledged", response=response)
-                    else:
-                        self._link_diagnostics.heartbeat_rejected_count += 1
-                        self._record_event("heartbeat_rejected", response=response)
+            if not isinstance(response, dict):
                 return
-            if (self._expected_ack == (response.get("cmd"), response.get("req"))
-                    and self._command_ack is None):
-                self._command_ack = response
-                self._ack_event.set()
+            with self._ack_lock:
+                if (response.get("cmd"), response.get("req")) == (5, BleConstants.STOP_REQUEST_ID):
+                    if self._stop_ack_deadline_ns is not None:
+                        self._stop_ack_deadline_ns = None
+                        accepted = self._ack_is_success(response)
+                        self._link_diagnostics.stop_response_status = (
+                            "acknowledged" if accepted else "rejected"
+                        )
+                        if accepted:
+                            self._link_diagnostics.stop_ack_count += 1
+                        else:
+                            self._link_diagnostics.stop_rejected_count += 1
+                        self._record_event("stop_response_observed", response=response,
+                                           ack_required=False)
+                    return
+                if (response.get("cmd"), response.get("req")) == (4, 4):
+                    if self._heartbeat_deadline_ns is not None:
+                        self._heartbeat_deadline_ns = None
+                        if self._ack_is_success(response):
+                            self._link_diagnostics.heartbeat_ack_count += 1
+                            self._record_event("heartbeat_acknowledged", response=response)
+                        else:
+                            self._link_diagnostics.heartbeat_rejected_count += 1
+                            self._record_event("heartbeat_rejected", response=response)
+                    return
+                if (self._expected_ack == (response.get("cmd"), response.get("req"))
+                        and self._command_ack is None):
+                    self._command_ack = response
+                    self._ack_event.set()
 
     @staticmethod
     def _ack_is_success(response: dict[str, Any]) -> bool:
@@ -1211,6 +1328,7 @@ class BleakEmgSource(EmgDeviceSource):
 
     def _write_acknowledged_command(self, payload: bytes) -> None:
         """Serialize application commands using matching FAD2 replies, not write completion."""
+        self._check_control_cancelled()
         command = json.loads(payload)
         cmd, req = command["cmd"], command.get("req", 4)
         deadline = self._clock_fn() + self._ble_config.handshake_timeout_ms * 1_000_000
@@ -1228,12 +1346,16 @@ class BleakEmgSource(EmgDeviceSource):
                 7: "cmd7_load_config_sent_count", 8: "cmd8_config_sent_count",
                 3: "cmd3_start_sent_count", 5: "cmd5_stop_sent_count",
             }[cmd]
-            setattr(self._link_diagnostics, counter, getattr(self._link_diagnostics, counter) + 1)
+            with self._notification_lock:
+                setattr(self._link_diagnostics, counter,
+                        getattr(self._link_diagnostics, counter) + 1)
             self._record_event("command_sent", cmd=cmd, req=req)
             while not self._ack_event.is_set():
+                self._check_control_cancelled()
                 remaining_s = (deadline - self._clock_fn()) / 1e9
                 if remaining_s <= 0:
-                    self._link_diagnostics.command_ack_timeout_count += 1
+                    with self._notification_lock:
+                        self._link_diagnostics.command_ack_timeout_count += 1
                     raise TimeoutError(f"FAD2 acknowledgement timed out: cmd={cmd} req={req}")
                 if not self._transport.is_connected():
                     raise ConnectionError(f"Disconnected while awaiting FAD2 cmd={cmd} req={req}")
@@ -1241,18 +1363,22 @@ class BleakEmgSource(EmgDeviceSource):
                     self._sleep_fn(min(0.01, remaining_s))
                 else:
                     self._ack_event.wait(min(0.05, remaining_s))
+            self._check_control_cancelled()
             with self._ack_lock:
                 response = self._command_ack
             if response is None:
                 raise ConnectionError(f"Disconnected while awaiting FAD2 cmd={cmd} req={req}")
             accepted = self._ack_is_success(response)
             if not accepted:
-                self._link_diagnostics.command_rejected_count += 1
+                with self._notification_lock:
+                    self._link_diagnostics.command_rejected_count += 1
                 raise BleCommandRejected(response)
             if cmd == 8 and "sr" in response and response["sr"] != command["sr"]:
-                self._link_diagnostics.command_rejected_count += 1
+                with self._notification_lock:
+                    self._link_diagnostics.command_rejected_count += 1
                 raise RuntimeError(f"FAD2 rejected/mismatched cmd={cmd} req={req}: {response}")
-            self._link_diagnostics.command_ack_count += 1
+            with self._notification_lock:
+                self._link_diagnostics.command_ack_count += 1
             self._record_event("command_acknowledged", cmd=cmd, req=req, response=response)
         finally:
             with self._ack_lock:
@@ -1291,24 +1417,25 @@ class BleakEmgSource(EmgDeviceSource):
             }
 
     def _on_transport_disconnected(self) -> None:
-        was_connected = self._connected
-        self._connected = False
-        self._link_diagnostics.connected = False
-        self._link_diagnostics.phase1_ready = False
-        self._link_diagnostics.fad2_subscribed = False
-        self._link_diagnostics.fad3_subscribed = False
         with self._notification_lock:
-            self._accept_fad3 = False
-        self._ack_event.set()
-        with self._ack_lock:
-            self._heartbeat_deadline_ns = None
-            self._stop_ack_deadline_ns = None
-        if not self._manual_disconnect and was_connected:
-            self._unexpected_disconnect_pending = True
-            self._link_diagnostics.unexpected_disconnect_count += 1
-            self._record_event("unexpected_disconnect")
-        elif not self._manual_disconnect:
-            self._record_event("connection_attempt_disconnected")
+            was_connected = self._connected
+            self._connected = False
+            self._link_diagnostics.connected = False
+            self._link_diagnostics.phase1_ready = False
+            self._link_diagnostics.fad2_subscribed = False
+            self._link_diagnostics.fad3_subscribed = False
+            with self._notification_lock:
+                self._accept_fad3 = False
+            self._ack_event.set()
+            with self._ack_lock:
+                self._heartbeat_deadline_ns = None
+                self._stop_ack_deadline_ns = None
+            if not self._manual_disconnect and was_connected:
+                self._unexpected_disconnect_pending = True
+                self._link_diagnostics.unexpected_disconnect_count += 1
+                self._record_event("unexpected_disconnect")
+            elif not self._manual_disconnect:
+                self._record_event("connection_attempt_disconnected")
 
     def _record_event(self, event_name: str, **details: Any) -> None:
         if self._event_callback is not None:
@@ -1320,12 +1447,15 @@ class BleakEmgSource(EmgDeviceSource):
         continue_after_probe: bool = False,
     ) -> None:
         """Execute Phase 1 GATT connection, FAD2 subscription, and optional battery/cmd=7."""
-        self._link_diagnostics.phase = BleConnectionPhase.CONNECTING
+        self._check_control_cancelled()
+        with self._notification_lock:
+            self._link_diagnostics.phase = BleConnectionPhase.CONNECTING
         requested_services = (
             BleConstants.SERVICE_UUID_PRIMARY,
             BleConstants.SERVICE_UUID_ALTERNATE,
         )
-        self._link_diagnostics.requested_services = requested_services
+        with self._notification_lock:
+            self._link_diagnostics.requested_services = requested_services
 
         cached_dev = self._discovered_cache.get(self._device_id)
         raw_dev = cached_dev.raw_device if cached_dev is not None else None
@@ -1339,6 +1469,7 @@ class BleakEmgSource(EmgDeviceSource):
             disconnect_cb=self._on_transport_disconnected,
         )
 
+        self._check_control_cancelled()
         if gatt_probe is not None:
             # Acceptance may stop here or resume phase1 on this exact native link.
             gatt_probe(active_service, mtu)
@@ -1346,25 +1477,29 @@ class BleakEmgSource(EmgDeviceSource):
                 return
 
         self._transport.subscribe_fad2(self._on_fad2_notification)
-        self._link_diagnostics.fad2_subscribed = True
-        self._link_diagnostics.active_service_uuid = active_service
-        self._link_diagnostics.negotiated_mtu = int(mtu) if mtu is not None else None
-        self._link_diagnostics.mtu_observation = self._transport.mtu_details["observation"]
-        self._link_diagnostics.mtu_error = self._transport.mtu_details["error"]
+        with self._notification_lock:
+            self._link_diagnostics.fad2_subscribed = True
+            self._link_diagnostics.active_service_uuid = active_service
+            self._link_diagnostics.negotiated_mtu = int(mtu) if mtu is not None else None
+            self._link_diagnostics.mtu_observation = self._transport.mtu_details["observation"]
+            self._link_diagnostics.mtu_error = self._transport.mtu_details["error"]
 
         battery = self._transport.read_battery_level()
         if battery is not None:
-            self._link_diagnostics.battery_level = int(battery)
+            with self._notification_lock:
+                self._link_diagnostics.battery_level = int(battery)
 
         if self._load_config_on_connect:
             cmd7 = BleGattCommandBuilder.build_load_config_command()
             self._write_acknowledged_command(cmd7)
 
+        self._check_control_cancelled()
         self._connected = True
         self._unexpected_disconnect_pending = False
-        self._link_diagnostics.connected = True
-        self._link_diagnostics.phase1_ready = True
-        self._link_diagnostics.phase = BleConnectionPhase.CONNECTED_PHASE1
+        with self._notification_lock:
+            self._link_diagnostics.connected = True
+            self._link_diagnostics.phase1_ready = True
+            self._link_diagnostics.phase = BleConnectionPhase.CONNECTED_PHASE1
         self._last_heartbeat_mono_ns = self._clock_fn()
         self._idle_reconnect_attempt = 0
         self._idle_reconnect_after_ns = 0
@@ -1375,11 +1510,14 @@ class BleakEmgSource(EmgDeviceSource):
         if not self._connected or not self._transport.is_connected():
             raise RuntimeError("Cannot start Phase 2 stream before Phase 1 connect()")
 
-        self._link_diagnostics.phase = BleConnectionPhase.STARTING_PHASE2
-        self._parser.begin_clock_epoch(
-            "initial_start" if self._link_diagnostics.cmd3_start_sent_count == 0
-            else "stream_restart_or_reconnect"
-        )
+        self._check_control_cancelled()
+        with self._notification_lock:
+            self._link_diagnostics.phase = BleConnectionPhase.STARTING_PHASE2
+        with self._parser_lock:
+            self._parser.begin_clock_epoch(
+                "initial_start" if self._link_diagnostics.cmd3_start_sent_count == 0
+                else "stream_restart_or_reconnect"
+            )
 
         # Clear any stale notification frames from previous stream epoch
         while True:
@@ -1399,10 +1537,11 @@ class BleakEmgSource(EmgDeviceSource):
                 config_d=self._ble_config.config_d,
             )
             self._write_acknowledged_command(cmd8)
-            self._link_diagnostics.last_cmd8_sampling_rate = self._sample_rate_hz
+            with self._notification_lock:
+                self._link_diagnostics.last_cmd8_sampling_rate = self._sample_rate_hz
 
             if self._config_to_start_delay_s > 0.0:
-                self._sleep_fn(self._config_to_start_delay_s)
+                self._control_sleep(self._config_to_start_delay_s)
 
             stage = "cmd=3 start"
             # Accept early samples while awaiting the start response. A failed start
@@ -1413,15 +1552,17 @@ class BleakEmgSource(EmgDeviceSource):
             self._write_acknowledged_command(BleGattCommandBuilder.build_start_command())
 
             if self._start_to_subscribe_delay_s > 0.0:
-                self._sleep_fn(self._start_to_subscribe_delay_s)
+                self._control_sleep(self._start_to_subscribe_delay_s)
 
             stage = "FAD3 StartNotify"
             if not self._link_diagnostics.fad3_subscribed:
                 self._transport.subscribe_fad3(self._on_fad3_notification)
-                self._link_diagnostics.fad3_subscribed = True
+                with self._notification_lock:
+                    self._link_diagnostics.fad3_subscribed = True
         except Exception as exc:
             error = f"BLE stream start failed at {stage}: {type(exc).__name__}: {exc}"
-            self._link_diagnostics.last_error = error
+            with self._notification_lock:
+                self._link_diagnostics.last_error = error
             self._record_event("stream_start_failed", stage=stage,
                                error_type=type(exc).__name__, error=error)
             manual_disconnect = self._manual_disconnect
@@ -1441,14 +1582,16 @@ class BleakEmgSource(EmgDeviceSource):
                 raise
             raise RuntimeError(error) from exc
 
+        self._check_control_cancelled()
         now_ns = self._clock_fn()
         self._stream_start_mono_ns = now_ns
         self._last_packet_mono_ns = now_ns
         self._last_heartbeat_mono_ns = now_ns
 
         self._streaming = True
-        self._link_diagnostics.phase2_streaming = True
-        self._link_diagnostics.phase = BleConnectionPhase.STREAMING
+        with self._notification_lock:
+            self._link_diagnostics.phase2_streaming = True
+            self._link_diagnostics.phase = BleConnectionPhase.STREAMING
         self._record_event("phase2_started")
 
     def connect(
@@ -1456,6 +1599,8 @@ class BleakEmgSource(EmgDeviceSource):
         continue_after_probe: bool = False,
     ) -> None:
         """Establish Phase 1 persistent BLE GATT connection."""
+        if self._background_control and threading.current_thread() is not self._control_thread:
+            self.settle_control()
         self._manual_disconnect = False
         self._perform_phase1_connect(gatt_probe=gatt_probe,
                                      continue_after_probe=continue_after_probe)
@@ -1463,12 +1608,16 @@ class BleakEmgSource(EmgDeviceSource):
 
     def start_stream(self) -> None:
         """Execute Phase 2 handshake (cmd=8 -> cmd=3 -> FAD3) on an active Phase 1 link."""
+        if self._background_control and threading.current_thread() is not self._control_thread:
+            self.settle_control()
         if not self._connected:
             raise RuntimeError("Cannot start_stream() before connect()")
         self._perform_phase2_start()
 
     def stop_stream(self) -> None:
         """Submit cmd5 once and stop local collection; its optional reply cannot close GATT."""
+        if self._background_control and threading.current_thread() is not self._control_thread:
+            self.settle_control()
         if not self._streaming and not self._stream_start_requested:
             return
 
@@ -1480,11 +1629,13 @@ class BleakEmgSource(EmgDeviceSource):
                         self._clock_fn() + self._ble_config.handshake_timeout_ms * 1_000_000
                     )
                 self._transport.write_fad1(BleGattCommandBuilder.build_stop_command())
-                self._link_diagnostics.cmd5_stop_sent_count += 1
+                with self._notification_lock:
+                    self._link_diagnostics.cmd5_stop_sent_count += 1
                 self._record_event("command_sent", cmd=5, req=BleConstants.STOP_REQUEST_ID,
                                    acknowledgement_policy="optional_observation")
             else:
-                self._link_diagnostics.stop_response_status = "disconnected_before_write"
+                with self._notification_lock:
+                    self._link_diagnostics.stop_response_status = "disconnected_before_write"
         except Exception as exc:
             with self._ack_lock:
                 self._stop_ack_deadline_ns = None
@@ -1498,13 +1649,17 @@ class BleakEmgSource(EmgDeviceSource):
                 self._accept_fad3 = False
             self._stream_start_requested = False
             self._streaming = False
-            self._link_diagnostics.phase2_streaming = False
-            self._link_diagnostics.phase = (
-                BleConnectionPhase.CONNECTED_PHASE1 if self._connected else BleConnectionPhase.IDLE
-            )
+            with self._notification_lock:
+                self._link_diagnostics.phase2_streaming = False
+                self._link_diagnostics.phase = (
+                    BleConnectionPhase.CONNECTED_PHASE1 if self._connected
+                    else BleConnectionPhase.IDLE
+                )
 
     def disconnect(self) -> None:
         """Gracefully stop active streaming (if any) and close the BLE GATT connection."""
+        if self._background_control and threading.current_thread() is not self._control_thread:
+            self.settle_control()
         self._manual_disconnect = True
         self._keep_connection = False
         self._idle_reconnect_attempt = 0
@@ -1517,10 +1672,12 @@ class BleakEmgSource(EmgDeviceSource):
                 self._record_event("stop_during_disconnect_failed", error=str(exc),
                                    error_type=type(exc).__name__)
                 self._streaming = False
-                self._link_diagnostics.phase2_streaming = False
-                self._link_diagnostics.fad3_subscribed = False
+                with self._notification_lock:
+                    self._link_diagnostics.phase2_streaming = False
+                    self._link_diagnostics.fad3_subscribed = False
 
-        self._link_diagnostics.phase = BleConnectionPhase.DISCONNECTING
+        with self._notification_lock:
+            self._link_diagnostics.phase = BleConnectionPhase.DISCONNECTING
         try:
             self._transport.unsubscribe_fad2()
         except Exception:
@@ -1534,13 +1691,21 @@ class BleakEmgSource(EmgDeviceSource):
         with self._ack_lock:
             self._heartbeat_deadline_ns = None
             self._stop_ack_deadline_ns = None
-        self._link_diagnostics.connected = False
-        self._link_diagnostics.phase1_ready = False
-        self._link_diagnostics.fad2_subscribed = False
-        self._link_diagnostics.fad3_subscribed = False
-        self._link_diagnostics.phase = BleConnectionPhase.IDLE
+        with self._notification_lock:
+            self._link_diagnostics.connected = False
+            self._link_diagnostics.phase1_ready = False
+            self._link_diagnostics.fad2_subscribed = False
+            self._link_diagnostics.fad3_subscribed = False
+            self._link_diagnostics.phase = BleConnectionPhase.IDLE
 
     def _maybe_send_time_sync_heartbeat(self, now_ns: int) -> None:
+        if self._background_control and threading.current_thread() is not self._control_thread:
+            if (now_ns - self._last_heartbeat_mono_ns >=
+                    self._ble_config.time_sync_interval_ms * 1_000_000):
+                self._schedule_control("heartbeat", lambda: self._maybe_send_time_sync_heartbeat(
+                    now_ns))
+            return
+        self._check_control_cancelled()
         with self._ack_lock:
             if self._stop_ack_deadline_ns is not None and now_ns >= self._stop_ack_deadline_ns:
                 self._stop_ack_deadline_ns = None
@@ -1575,12 +1740,14 @@ class BleakEmgSource(EmgDeviceSource):
                 # does not prove a dead link; keep reading FAD3 and let the data
                 # watchdog / actual disconnect callback decide recovery.
                 self._transport.write_fad1(cmd4)
-                self._link_diagnostics.cmd4_heartbeat_sent_count += 1
+                with self._notification_lock:
+                    self._link_diagnostics.cmd4_heartbeat_sent_count += 1
                 self._record_event("command_sent", cmd=4, req=4,
                                    acknowledgement_policy="observed_without_blocking_reader")
             except Exception as exc:
                 with self._ack_lock:
                     self._heartbeat_deadline_ns = None
+                self._check_control_cancelled()
                 self._record_event("heartbeat_failed", error_type=type(exc).__name__,
                                    error=str(exc))
                 if not self._enable_auto_reconnect or self._manual_disconnect:
@@ -1588,7 +1755,8 @@ class BleakEmgSource(EmgDeviceSource):
                 # Power loss can arrive while waiting for cmd=4, between read_batch's
                 # initial link check and packet drain. Let its normal recovery path run.
                 self._unexpected_disconnect_pending = True
-                self._link_diagnostics.last_error = str(exc)
+                with self._notification_lock:
+                    self._link_diagnostics.last_error = str(exc)
                 return
             self._last_heartbeat_mono_ns = now_ns
 
@@ -1598,6 +1766,16 @@ class BleakEmgSource(EmgDeviceSource):
         Re-discovery is bounded to one second per due attempt; GATT establishment
         retains its normal timeout. Active acquisition owns its existing recovery path.
         """
+        if self._background_control and threading.current_thread() is not self._control_thread:
+            self._poll_control()
+            if self._streaming or self._manual_disconnect or not self._keep_connection:
+                return
+            if self._connected and not self._unexpected_disconnect_pending:
+                self._maybe_send_time_sync_heartbeat(self._clock_fn())
+            elif self._clock_fn() >= self._idle_reconnect_after_ns:
+                self._schedule_control("reconnect", self.maintain_connection)
+            return
+        self._check_control_cancelled()
         if self._streaming or self._manual_disconnect or not self._keep_connection:
             return
         now_ns = self._clock_fn()
@@ -1610,10 +1788,12 @@ class BleakEmgSource(EmgDeviceSource):
         self._prepare_reconnect()
         if not self._enable_auto_reconnect:
             self._keep_connection = False
-            self._link_diagnostics.phase = BleConnectionPhase.IDLE
+            with self._notification_lock:
+                self._link_diagnostics.phase = BleConnectionPhase.IDLE
             return
         self._idle_reconnect_attempt += 1
-        self._link_diagnostics.reconnect_attempt_count += 1
+        with self._notification_lock:
+            self._link_diagnostics.reconnect_attempt_count += 1
         self._record_event("reconnect_attempt", attempt=self._idle_reconnect_attempt,
                            delay_ms=0, scope="idle_connection")
         if self._reconnect_once(recover_phase2=False, scan_timeout_s=1.0):
@@ -1623,8 +1803,9 @@ class BleakEmgSource(EmgDeviceSource):
             max_ms=self._ble_config.reconnect_backoff_max_ms,
         )
         self._idle_reconnect_after_ns = self._clock_fn() + delay_ms * 1_000_000
-        self._link_diagnostics.last_reconnect_delay_ms = delay_ms
-        self._link_diagnostics.reconnect_backoff_delays_ms.append(delay_ms)
+        with self._notification_lock:
+            self._link_diagnostics.last_reconnect_delay_ms = delay_ms
+            self._link_diagnostics.reconnect_backoff_delays_ms.append(delay_ms)
         self._record_event("idle_reconnect_scheduled", delay_ms=delay_ms)
 
     def set_reconnect_deadline(self, deadline_ns: int | None) -> None:
@@ -1636,6 +1817,7 @@ class BleakEmgSource(EmgDeviceSource):
         self._reconnect_deadline_ns = deadline_ns
 
     def _reconnect_timeout(self, maximum_s: float) -> float:
+        self._check_control_cancelled()
         if self._reconnect_deadline_ns is None:
             return maximum_s
         remaining = (self._reconnect_deadline_ns - self._clock_fn()) / 1e9
@@ -1644,20 +1826,23 @@ class BleakEmgSource(EmgDeviceSource):
         return min(maximum_s, remaining)
 
     def _prepare_reconnect(self) -> None:
-        self._link_diagnostics.phase = BleConnectionPhase.RECONNECTING
+        self._check_control_cancelled()
+        with self._notification_lock:
+            self._link_diagnostics.phase = BleConnectionPhase.RECONNECTING
         with self._ack_lock:
             self._heartbeat_deadline_ns = None
         self._connected = False
         with self._notification_lock:
             self._accept_fad3 = False
-        self._link_diagnostics.fad3_subscribed = False
+            self._link_diagnostics.fad3_subscribed = False
         try:
             self._transport.disconnect()
         except Exception:
             pass
-        self._link_diagnostics.connected = False
-        self._link_diagnostics.phase1_ready = False
-        self._link_diagnostics.fad2_subscribed = False
+        with self._notification_lock:
+            self._link_diagnostics.connected = False
+            self._link_diagnostics.phase1_ready = False
+            self._link_diagnostics.fad2_subscribed = False
         self._unexpected_disconnect_pending = False
         self._discovered_cache.pop(self._device_id, None)
 
@@ -1670,7 +1855,9 @@ class BleakEmgSource(EmgDeviceSource):
             devices = self._transport.scan_devices(
                 self._reconnect_timeout(scan_timeout_s), device_id=self._device_id,
                 on_event=lambda name, details: self._record_event(f"reconnect_{name}", **details),
+                stop_event=self._control_cancel if self._background_control else None,
             )
+            self._check_control_cancelled()
             found = next((d for d in devices if d.device_id == self._device_id), None)
             if found is None:
                 raise ConnectionError("Target has not resumed advertising during rediscovery")
@@ -1685,38 +1872,56 @@ class BleakEmgSource(EmgDeviceSource):
                 stage = "phase2"
                 self._perform_phase2_start()
             self._reconnect_timeout(self._ble_config.connect_timeout_ms / 1000.0)
-            self._link_diagnostics.reconnect_success_count += 1
-            self._link_diagnostics.last_error = None
+            with self._notification_lock:
+                self._link_diagnostics.reconnect_success_count += 1
+                self._link_diagnostics.last_error = None
             self._record_event("reconnect_succeeded", recovered_stream=recover_phase2)
             return True
         except Exception as exc:
-            self._link_diagnostics.reconnect_failure_count += 1
-            self._link_diagnostics.last_error = str(exc)
+            with self._notification_lock:
+                self._link_diagnostics.reconnect_failure_count += 1
+                self._link_diagnostics.last_error = str(exc)
             try:
                 self._transport.disconnect()
             except Exception as cleanup_exc:
                 self._record_event("reconnect_cleanup_failed", error=str(cleanup_exc))
             self._connected = False
-            self._link_diagnostics.connected = False
-            self._link_diagnostics.phase1_ready = False
-            self._link_diagnostics.fad2_subscribed = False
-            self._link_diagnostics.fad3_subscribed = False
-            self._link_diagnostics.phase2_streaming = False
+            with self._notification_lock:
+                self._link_diagnostics.connected = False
+                self._link_diagnostics.phase1_ready = False
+                self._link_diagnostics.fad2_subscribed = False
+                self._link_diagnostics.fad3_subscribed = False
+                self._link_diagnostics.phase2_streaming = False
             self._record_event("reconnect_failed", stage=stage, error=str(exc))
             if isinstance(exc, BleCommandRejected):
                 self._keep_connection = False
                 self._manual_disconnect = True
                 self._streaming = False
                 self._stream_start_requested = False
-                self._link_diagnostics.phase = BleConnectionPhase.IDLE
+                with self._notification_lock:
+                    self._link_diagnostics.phase = BleConnectionPhase.IDLE
                 raise
             return False
 
     def _attempt_auto_reconnect(self, *, recover_phase2: bool) -> bool:
         """Run exponential backoff reconnection (2s..30s) and optionally recover Phase 2 stream."""
+        if self._background_control and threading.current_thread() is not self._control_thread:
+            if self.control_busy:
+                return False
+            # Freeze the notification boundary before moving epoch creation off
+            # thread. A packet racing the watchdog belongs to the old epoch and
+            # must be delivered by P2 before phase2 can clear the input queue.
+            with self._notification_lock:
+                self._accept_fad3 = False
+                if not self._packet_queue.empty():
+                    return False
+            self._schedule_control("reconnect", lambda: self._attempt_auto_reconnect(
+                recover_phase2=recover_phase2))
+            return False
         self._prepare_reconnect()
         attempt = 0
         while self._reconnect_deadline_ns is not None or attempt < self._max_reconnect_attempts:
+            self._check_control_cancelled()
             attempt += 1
             delay_ms = calculate_reconnect_backoff_ms(
                 attempt,
@@ -1726,15 +1931,16 @@ class BleakEmgSource(EmgDeviceSource):
             if self._reconnect_deadline_ns is not None:
                 remaining_s = (self._reconnect_deadline_ns - self._clock_fn()) / 1e9
                 if remaining_s <= delay_ms / 1000.0:
-                    self._sleep_fn(max(0.0, remaining_s))
+                    self._control_sleep(max(0.0, remaining_s))
                     self._record_event("reconnect_window_expired")
                     break
-            self._link_diagnostics.reconnect_attempt_count += 1
-            self._link_diagnostics.last_reconnect_delay_ms = delay_ms
-            self._link_diagnostics.reconnect_backoff_delays_ms.append(delay_ms)
+            with self._notification_lock:
+                self._link_diagnostics.reconnect_attempt_count += 1
+                self._link_diagnostics.last_reconnect_delay_ms = delay_ms
+                self._link_diagnostics.reconnect_backoff_delays_ms.append(delay_ms)
             self._record_event("reconnect_attempt", attempt=attempt, delay_ms=delay_ms)
 
-            self._sleep_fn(delay_ms / 1000.0)
+            self._control_sleep(delay_ms / 1000.0)
 
             if self._reconnect_once(
                 recover_phase2=recover_phase2,
@@ -1742,7 +1948,8 @@ class BleakEmgSource(EmgDeviceSource):
             ):
                 return True
 
-        self._link_diagnostics.phase = BleConnectionPhase.IDLE
+        with self._notification_lock:
+            self._link_diagnostics.phase = BleConnectionPhase.IDLE
         if recover_phase2 and self._keep_connection and not self._manual_disconnect:
             # Failed phase2 cleanup stops the local source. Keep the active
             # session's read/recovery intent after this retry cycle is exhausted,
@@ -1788,10 +1995,17 @@ class BleakEmgSource(EmgDeviceSource):
         if self._packet_observer is not None:
             for pkt_ns, raw_bytes in packets:
                 self._packet_observer(pkt_ns, raw_bytes)
-        return self._parser.parse_packets_to_batch(packets)
+        with self._parser_lock:
+            return self._parser.parse_packets_to_batch(packets)
 
     def read_batch(self, timeout_s: float = 0.05) -> EmgBatch | None:
         """Read next decoded EmgBatch while driving 5s cmd=4 heartbeat and stall watchdog."""
+        if self._background_control:
+            self._poll_control()
+            if self._control_kind == "reconnect":
+                # No parser access until the maintenance epoch transition settles.
+                self._control_cancel.wait(max(0.0, timeout_s))
+                return None
         if not self._streaming:
             raise RuntimeError("BleakEmgSource must be streaming before read_batch()")
 
@@ -1827,7 +2041,8 @@ class BleakEmgSource(EmgDeviceSource):
             )
             stall_timeout_ns = int(self._ble_config.stall_timeout_ms) * 1_000_000
             if anchor_ns > 0 and (now_ns - anchor_ns) >= stall_timeout_ns:
-                self._link_diagnostics.watchdog_trigger_count += 1
+                with self._notification_lock:
+                    self._link_diagnostics.watchdog_trigger_count += 1
                 if self._enable_auto_reconnect and not self._manual_disconnect:
                     recovered = self._attempt_auto_reconnect(recover_phase2=True)
                     if recovered:
@@ -1835,7 +2050,8 @@ class BleakEmgSource(EmgDeviceSource):
                 else:
                     self._transport.disconnect()
                     self._connected = False
-                    self._link_diagnostics.connected = False
+                    with self._notification_lock:
+                        self._link_diagnostics.connected = False
             if not packets:
                 return None
 
