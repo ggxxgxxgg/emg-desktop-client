@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
+import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -13,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 DB_FILENAME = "sessions.sqlite3"
+_UNSET = object()
 
 
 def _utc_now() -> str:
@@ -47,6 +50,7 @@ class LocalSessionRecord:
     quality: dict[str, Any] = field(default_factory=dict)
     uploaded: bool = False
     tags: dict[str, str] = field(default_factory=dict)
+    notes: str | None = None
 
     @property
     def quality_state(self) -> str:
@@ -87,6 +91,7 @@ class SessionLedger:
                     rate_hint_fps INTEGER NOT NULL DEFAULT 0,
                     size_bytes INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '',
                     quality_json TEXT NOT NULL DEFAULT '{}', uploaded INTEGER NOT NULL DEFAULT 0,
+                    notes TEXT,
                     deleted_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS tags (
@@ -113,6 +118,9 @@ class SessionLedger:
                 CREATE INDEX IF NOT EXISTS idx_sessions_uploaded ON sessions(uploaded);
                 """
             )
+            session_columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
+            if "notes" not in session_columns:
+                db.execute("ALTER TABLE sessions ADD COLUMN notes TEXT")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(upload_jobs)")}
             if "file_hash" not in columns:
                 db.execute("ALTER TABLE upload_jobs ADD COLUMN file_hash TEXT NOT NULL DEFAULT ''")
@@ -147,6 +155,8 @@ class SessionLedger:
         manifest, quality = self._read_bundle(path)
         session_id = str(manifest.get("session_id") or path.stem)
         now = _utc_now()
+        notes_raw = manifest.get("notes")
+        notes_val = str(notes_raw).strip() or None if notes_raw is not None else None
         record = LocalSessionRecord(
             session_id=session_id,
             bundle_path=str(path),
@@ -159,12 +169,17 @@ class SessionLedger:
             producer=str(manifest.get("producer") or ""),
             created_utc=manifest.get("created_utc"),
             finalized_utc=finalized_utc or now,
-            sample_rate_hz=int(manifest.get("sample_rate_hz") or 0),
-            rate_hint_fps=int(manifest.get("rate_hint_fps") or 0),
+            sample_rate_hz=int(
+                manifest.get("sample_rate_hz") or manifest.get("emg_sample_rate_hz") or 0
+            ),
+            rate_hint_fps=int(
+                manifest.get("rate_hint_fps") or manifest.get("camera_fps") or 0
+            ),
             size_bytes=path.stat().st_size,
             sha256=_sha256(path),
             quality=quality,
             uploaded=bool(uploaded) if uploaded is not None else False,
+            notes=notes_val,
         )
         self.initialize()
         with self._connect() as db:
@@ -177,9 +192,9 @@ class SessionLedger:
                 INSERT INTO sessions (
                     session_id, bundle_path, subject_id, mode, task, hand_side, source,
                     source_kind, producer, created_utc, finalized_utc, sample_rate_hz,
-                    rate_hint_fps, size_bytes, sha256, quality_json, uploaded, deleted_at,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                    rate_hint_fps, size_bytes, sha256, quality_json, uploaded, notes,
+                    deleted_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     bundle_path=excluded.bundle_path, subject_id=excluded.subject_id,
                     mode=excluded.mode, task=excluded.task, hand_side=excluded.hand_side,
@@ -188,7 +203,8 @@ class SessionLedger:
                     finalized_utc=excluded.finalized_utc, sample_rate_hz=excluded.sample_rate_hz,
                     rate_hint_fps=excluded.rate_hint_fps, size_bytes=excluded.size_bytes,
                     sha256=excluded.sha256, quality_json=excluded.quality_json,
-                    uploaded=excluded.uploaded, deleted_at=NULL, updated_at=excluded.updated_at
+                    uploaded=excluded.uploaded, notes=excluded.notes, deleted_at=NULL,
+                    updated_at=excluded.updated_at
                 """,
                 (
                     record.session_id,
@@ -208,6 +224,7 @@ class SessionLedger:
                     record.sha256,
                     json.dumps(record.quality, ensure_ascii=False, sort_keys=True),
                     int(effective_uploaded),
+                    record.notes,
                     now,
                     now,
                 ),
@@ -250,6 +267,7 @@ class SessionLedger:
             quality=quality if isinstance(quality, dict) else {},
             uploaded=bool(row["uploaded"]),
             tags=tags or {},
+            notes=row["notes"] if "notes" in row.keys() else None,
         )
 
     def get_session(self, session_id: str) -> LocalSessionRecord | None:
@@ -280,8 +298,11 @@ class SessionLedger:
         params: list[Any] = []
         if search.strip():
             needle = f"%{search.strip()}%"
-            clauses.append("(session_id LIKE ? OR subject_id LIKE ? OR task LIKE ?)")
-            params.extend([needle, needle, needle])
+            clauses.append(
+                "(session_id LIKE ? OR subject_id LIKE ? OR task LIKE ? "
+                "OR COALESCE(notes, '') LIKE ?)"
+            )
+            params.extend([needle, needle, needle, needle])
         if mode:
             clauses.append("mode = ?")
             params.append(mode)
@@ -330,6 +351,145 @@ class SessionLedger:
                     if str(name).strip()
                 ],
             )
+
+    def remove_tag(self, session_id: str, name: str) -> None:
+        self.initialize()
+        with self._connect() as db:
+            db.execute(
+                "DELETE FROM tags WHERE session_id = ? AND name = ?",
+                (session_id, str(name)),
+            )
+
+    def update_session_metadata(
+        self,
+        session_id: str,
+        *,
+        subject_id: Any = _UNSET,
+        hand_side: Any = _UNSET,
+        task: Any = _UNSET,
+        notes: Any = _UNSET,
+    ) -> LocalSessionRecord:
+        """Atomically update editable metadata in the local ZIP manifest and SQLite ledger."""
+        self.initialize()
+        record = self.get_session(session_id)
+        if record is None:
+            raise KeyError(session_id)
+        job = self.get_upload_job_for_session(session_id)
+        if job and job.get("status") in {"queued", "uploading", "ingesting"}:
+            raise RuntimeError("当前实验正在上传或入库处理中，请等待完成后再修改本地元数据")
+
+        if subject_id is _UNSET:
+            new_subject = record.subject_id
+        else:
+            cleaned_subject = "" if subject_id is None else str(subject_id).strip()
+            new_subject = cleaned_subject or None
+        if hand_side is _UNSET:
+            new_hand = record.hand_side
+        else:
+            new_hand = str(hand_side or "").strip().lower()
+            if new_hand not in {"left", "right", "unknown"}:
+                raise ValueError(f"hand_side must be left, right, or unknown, got {hand_side!r}")
+        if task is _UNSET:
+            new_task = record.task
+            manifest_task: str | None = record.task
+        else:
+            cleaned_task = "" if task is None else str(task).strip()
+            new_task = cleaned_task or "free"
+            manifest_task = cleaned_task or None
+        new_notes = (
+            record.notes
+            if notes is _UNSET
+            else (None if notes is None or not str(notes).strip() else str(notes).strip())
+        )
+
+        zip_path = Path(record.bundle_path)
+        if not zip_path.is_file():
+            raise FileNotFoundError(zip_path)
+
+        manifest = self._rewrite_zip_manifest(
+            zip_path,
+            {
+                "subject_id": new_subject,
+                "hand_side": new_hand,
+                "task": manifest_task,
+                "notes": new_notes,
+            },
+        )
+        del manifest
+        new_size = zip_path.stat().st_size
+        new_sha = _sha256(zip_path)
+        now = _utc_now()
+        with self._connect() as db:
+            db.execute(
+                """
+                UPDATE sessions
+                SET subject_id = ?, hand_side = ?, task = ?, notes = ?,
+                    size_bytes = ?, sha256 = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (new_subject, new_hand, new_task, new_notes, new_size, new_sha, now, session_id),
+            )
+            db.execute(
+                "DELETE FROM upload_jobs WHERE session_id = ? AND status IN ('paused', 'failed')",
+                (session_id,),
+            )
+        return self.get_session(session_id) or record
+
+    @staticmethod
+    def _rewrite_zip_manifest(zip_path: Path, updates: dict[str, Any]) -> dict[str, Any]:
+        with zipfile.ZipFile(zip_path, "r") as zin:
+            try:
+                manifest = json.loads(zin.read("manifest.json").decode("utf-8"))
+            except (KeyError, UnicodeDecodeError, json.JSONDecodeError):
+                manifest = {}
+            if not isinstance(manifest, dict):
+                manifest = {}
+            for key in ("subject_id", "hand_side", "task"):
+                if key in updates:
+                    manifest[key] = updates[key]
+            if "notes" in updates:
+                if updates["notes"] is not None:
+                    manifest["notes"] = updates["notes"]
+                else:
+                    manifest.pop("notes", None)
+
+            fd, tmp_name = tempfile.mkstemp(
+                dir=zip_path.parent,
+                prefix=f".{zip_path.stem}.",
+                suffix=".tmp.zip",
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                with zipfile.ZipFile(
+                    tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+                ) as zout:
+                    manifest_bytes = json.dumps(
+                        manifest, ensure_ascii=False, indent=2
+                    ).encode("utf-8")
+                    m_info = zipfile.ZipInfo(
+                        "manifest.json",
+                        date_time=datetime.now(UTC).timetuple()[:6],
+                    )
+                    m_info.compress_type = zipfile.ZIP_DEFLATED
+                    zout.writestr(m_info, manifest_bytes)
+                    for info in zin.infolist():
+                        if info.filename == "manifest.json":
+                            continue
+                        new_info = zipfile.ZipInfo(
+                            filename=info.filename, date_time=info.date_time
+                        )
+                        new_info.compress_type = info.compress_type
+                        new_info.external_attr = info.external_attr
+                        with zin.open(info, "r") as src, zout.open(new_info, "w") as dst:
+                            shutil.copyfileobj(src, dst, 1024 * 1024)
+                with tmp_path.open("rb") as handle:
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, zip_path)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        return manifest
 
     def set_uploaded(self, session_id: str, uploaded: bool = True) -> None:
         self.initialize()

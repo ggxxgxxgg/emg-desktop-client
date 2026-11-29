@@ -254,6 +254,24 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         border-color: {tokens['accent']};
         color: {tokens['accent']};
     }}
+    QPushButton[role="chipToggle"] {{
+        background: transparent;
+        border: 1px solid {tokens['border_subtle']};
+        border-radius: 6px;
+        min-height: 22px;
+        padding: 1px 4px;
+        font-size: 11px;
+        font-weight: 600;
+    }}
+    QPushButton[role="chipToggle"]:hover {{
+        background: {tokens['surface_subtle']};
+        border-color: {tokens['border']};
+    }}
+    QPushButton[role="chipToggle"]:checked {{
+        background: {tokens['accent_soft']};
+        border-color: {tokens['accent']};
+        color: {tokens['accent']};
+    }}
     QPushButton[role="accent"] {{
         background: {tokens['accent']};
         color: #FFFFFF;

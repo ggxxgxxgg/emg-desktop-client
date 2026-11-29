@@ -148,6 +148,67 @@ class EmgZoomDialog(QDialog):
         hdr.addWidget(close_btn)
         card_layout.addLayout(hdr)
 
+        compare_frame = QFrame(card)
+        compare_frame.setProperty("role", "subtleCard")
+        cmp_box = QVBoxLayout(compare_frame)
+        cmp_box.setContentsMargins(10, 6, 10, 6)
+        cmp_box.setSpacing(6)
+
+        chips_row = QHBoxLayout()
+        chips_row.setSpacing(4)
+        chips_lbl = _label("多通道对比", "caption")
+        chips_row.addWidget(chips_lbl)
+        self.channel_chips: list[QPushButton] = []
+        for ch in range(source.channels):
+            chip = QPushButton(f"{ch + 1:02d}", compare_frame)
+            chip.setProperty("role", "chipToggle")
+            chip.setCheckable(True)
+            chip.setFixedWidth(28)
+            chip.setAccessibleName(f"对比通道 CH{ch + 1:02d}")
+            chip.setToolTip(f"勾选或取消 CH{ch + 1:02d}（选中多个通道时自动开启多通道对比）")
+            self.channel_chips.append(chip)
+            chips_row.addWidget(chip)
+        chips_row.addStretch(1)
+        cmp_box.addLayout(chips_row)
+
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(6)
+        self.preset_4ch_btn = QPushButton("前 4 道对比", compare_frame)
+        self.preset_4ch_btn.setProperty("role", "compactGhost")
+        self.preset_4ch_btn.setToolTip("快速对比 CH01~CH04")
+
+        self.stacked_mode_btn = QPushButton("分行对比", compare_frame)
+        self.stacked_mode_btn.setProperty("role", "compactGhost")
+        self.stacked_mode_btn.setCheckable(True)
+        self.stacked_mode_btn.setChecked(True)
+        self.stacked_mode_btn.setToolTip("每个对比通道占一行，时间轴严格对齐")
+
+        self.overlay_mode_btn = QPushButton("同轴叠加", compare_frame)
+        self.overlay_mode_btn.setProperty("role", "compactGhost")
+        self.overlay_mode_btn.setCheckable(True)
+        self.overlay_mode_btn.setToolTip("同一坐标系彩色叠加多通道波形，直接观察同步与幅值差异")
+
+        self.per_ch_scale_btn = QPushButton("各道独立刻度", compare_frame)
+        self.per_ch_scale_btn.setProperty("role", "compactGhost")
+        self.per_ch_scale_btn.setCheckable(True)
+        self.per_ch_scale_btn.setToolTip(
+            "分行对比时各通道独立自适应居中；关闭则共用同一幅度刻度便于比较强弱"
+        )
+
+        cmp_hint = _label(
+            "提示：点选 2~16 个通道即可对比 · 左键按住波形可冻结并拖动回看历史",
+            "caption",
+        )
+        mode_row.addWidget(_label("对比布局", "caption"))
+        mode_row.addWidget(self.stacked_mode_btn)
+        mode_row.addWidget(self.overlay_mode_btn)
+        mode_row.addWidget(self.per_ch_scale_btn)
+        mode_row.addWidget(self.preset_4ch_btn)
+        mode_row.addStretch(1)
+        mode_row.addWidget(cmp_hint)
+        cmp_box.addLayout(mode_row)
+        card_layout.addWidget(compare_frame)
+
         self.monitor = EmgWaveformMonitor(
             self,
             channels=source.channels,
@@ -159,16 +220,62 @@ class EmgZoomDialog(QDialog):
         card_layout.addWidget(self.monitor, 1)
         root.addWidget(card, 1)
 
-        self.all_btn.clicked.connect(lambda: self.monitor.set_focused_channel(None))
-        self.focus_ch_btn.clicked.connect(lambda: self.monitor.step_focused_channel(1))
-        self.monitor.channel_focus_changed.connect(self._sync_view_pill)
-        self._sync_view_pill(self.monitor.focused_channel)
+        for chip in self.channel_chips:
+            chip.toggled.connect(self._on_channel_chip_toggled)
+        self.preset_4ch_btn.clicked.connect(self._apply_preset_4ch)
+        self.stacked_mode_btn.clicked.connect(self._select_stacked_layout)
+        self.overlay_mode_btn.clicked.connect(self._select_overlay_layout)
+        self.per_ch_scale_btn.toggled.connect(self.monitor.set_per_channel_scale)
+
+        self.all_btn.clicked.connect(self._reset_all_channels)
+        self.focus_ch_btn.clicked.connect(self._step_next_channel)
+        self.monitor.channel_focus_changed.connect(self._sync_compare_controls)
+        self.monitor.visible_channels_changed.connect(self._sync_compare_controls)
+        self.monitor.compare_layout_changed.connect(self._sync_compare_controls)
+        self.monitor.per_channel_scale_changed.connect(self._sync_compare_controls)
+        self._sync_compare_controls()
 
         self._source = source
         source.batch_appended.connect(self._on_batch)
         source.cleared.connect(self.monitor.clear)
         source.sample_rate_changed.connect(self.monitor.set_sample_rate)
         source.processing_changed.connect(self._sync_processing)
+
+    def _apply_preset_4ch(self) -> None:
+        self.set_compared_channels([0, 1, 2, 3])
+
+    def _select_stacked_layout(self) -> None:
+        self.monitor.set_compare_layout("stacked")
+
+    def _select_overlay_layout(self) -> None:
+        self.monitor.set_compare_layout("overlay")
+
+    def _step_next_channel(self) -> None:
+        self.monitor.step_focused_channel(1)
+
+    def set_compared_channels(self, channels: list[int] | tuple[int, ...] | None) -> None:
+        """Select a channel subset for comparison (or None/all-16 for default overview)."""
+        if channels is None:
+            self._reset_all_channels()
+            return
+        unique = sorted({int(ch) for ch in channels})
+        if not unique or len(unique) >= self.monitor.channels:
+            self._reset_all_channels()
+            return
+        self.monitor.set_visible_channels(unique)
+
+    def _reset_all_channels(self) -> None:
+        self.monitor.set_compare_layout("stacked")
+        self.monitor.set_per_channel_scale(False)
+        self.monitor.set_visible_channels(None)
+        self.monitor.set_focused_channel(None)
+
+    def _on_channel_chip_toggled(self, _checked: bool) -> None:
+        selected = [idx for idx, chip in enumerate(self.channel_chips) if chip.isChecked()]
+        if not selected or len(selected) >= self.monitor.channels:
+            self._reset_all_channels()
+        else:
+            self.monitor.set_visible_channels(selected)
 
     def _sync_processing(self, mode: str, normalized: bool) -> None:
         self.monitor.set_rectify_mode(mode)
@@ -177,15 +284,50 @@ class EmgZoomDialog(QDialog):
     def _on_batch(self, batch, warmup: int) -> None:
         self.monitor.append_batch(batch, warmup_samples=warmup)
 
-    def _sync_view_pill(self, ch: int | None) -> None:
-        if ch is None:
-            self.view_pill.set_status("16 通道总览", "neutral")
-            self.all_btn.setEnabled(False)
-            self.focus_ch_btn.setText("放大 CH01")
-        else:
+    def _sync_compare_controls(self, *_args: object) -> None:
+        ch = self.monitor.focused_channel
+        vis = self.monitor.visible_channels
+        layout = self.monitor.compare_layout
+        per_ch = self.monitor.per_channel_scale
+
+        vis_set = set(vis) if vis is not None else set()
+        for idx, chip in enumerate(self.channel_chips):
+            chip.blockSignals(True)
+            chip.setChecked(idx in vis_set)
+            chip.blockSignals(False)
+
+        self.stacked_mode_btn.blockSignals(True)
+        self.overlay_mode_btn.blockSignals(True)
+        self.per_ch_scale_btn.blockSignals(True)
+        self.stacked_mode_btn.setChecked(layout == "stacked")
+        self.overlay_mode_btn.setChecked(layout == "overlay")
+        self.per_ch_scale_btn.setChecked(per_ch)
+        self.stacked_mode_btn.blockSignals(False)
+        self.overlay_mode_btn.blockSignals(False)
+        self.per_ch_scale_btn.blockSignals(False)
+
+        multi_active = ch is None and (vis is None or len(vis) >= 2)
+        self.stacked_mode_btn.setEnabled(multi_active)
+        self.overlay_mode_btn.setEnabled(multi_active)
+        self.per_ch_scale_btn.setEnabled(multi_active and layout == "stacked")
+
+        if ch is not None:
             self.view_pill.set_status(f"单通道放大 · CH{ch + 1:02d}", "accent")
             self.all_btn.setEnabled(True)
             self.focus_ch_btn.setText("下一通道 ▶")
+        elif vis is not None:
+            if len(vis) == 1:
+                self.view_pill.set_status(f"单通道对比 · CH{vis[0] + 1:02d}", "accent")
+            else:
+                mode_text = "同轴叠加" if layout == "overlay" else "分行对比"
+                self.view_pill.set_status(f"对比 {len(vis)} 通道 · {mode_text}", "accent")
+            self.all_btn.setEnabled(True)
+            self.focus_ch_btn.setText("放大 CH01")
+        else:
+            mode_suffix = " · 同轴叠加" if layout == "overlay" else ""
+            self.view_pill.set_status(f"16 通道总览{mode_suffix}", "neutral")
+            self.all_btn.setEnabled(layout == "overlay")
+            self.focus_ch_btn.setText("放大 CH01")
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         for sig, slot in (
