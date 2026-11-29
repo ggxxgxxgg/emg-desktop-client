@@ -405,6 +405,9 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         background: transparent;
         border: 0;
     }}
+    QScrollArea > QWidget > QWidget, QWidget#drawerStack {{
+        background: transparent;
+    }}
     QSplitter::handle {{
         background: {tokens['border_subtle']};
     }}

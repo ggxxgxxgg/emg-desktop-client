@@ -23,11 +23,34 @@ from PySide6.QtWidgets import (
 
 
 class StatusPill(QLabel):
+    clicked = Signal()
+
     def __init__(self, text: str = "", tone: str = "neutral", parent: QWidget | None = None):
         super().__init__(text, parent)
+        self._clickable = False
         self.setProperty("role", "metric")
         self.setProperty("tone", tone)
         self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+
+    def set_clickable(self, clickable: bool = True, tooltip: str = "") -> None:
+        self._clickable = bool(clickable)
+        if self._clickable:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.unsetCursor()
+        if tooltip:
+            self.setToolTip(tooltip)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if (
+            self._clickable
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.rect().contains(event.position().toPoint())
+        ):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def set_status(self, text: str, tone: str = "neutral") -> None:
         self.setText(text)
@@ -62,7 +85,7 @@ class CollapsibleSectionCard(QFrame):
         super().__init__(parent)
         self.setProperty("role", "subtleCard" if subtle else "surface")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 8, 12, 10)
+        layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(8)
         header = QHBoxLayout()
         header.setSpacing(8)
@@ -79,7 +102,7 @@ class CollapsibleSectionCard(QFrame):
         layout.addLayout(header)
         self.body = QWidget(self)
         self.body_layout = QVBoxLayout(self.body)
-        self.body_layout.setContentsMargins(2, 2, 2, 2)
+        self.body_layout.setContentsMargins(0, 2, 0, 2)
         self.body_layout.setSpacing(8)
         layout.addWidget(self.body)
         self.toggle.toggled.connect(self.set_expanded)
@@ -183,7 +206,9 @@ class DeviceSelectorRow(QWidget):
         self.device.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self.device.setMinimumContentsLength(10)
+        self.device.setMinimumContentsLength(6)
+        self.device.setMinimumWidth(0)
+        self.device.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.refresh = QPushButton("刷新", self)
         self.refresh.setAccessibleName(f"刷新{label}")
         self.refresh.clicked.connect(self.refresh_requested)

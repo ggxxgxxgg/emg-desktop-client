@@ -51,6 +51,7 @@ class CameraVisionPanel(CollapsibleSectionCard):
         self.body_layout.addWidget(self.preview_button)
 
         common_form = QFormLayout()
+        common_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         common_form.setSpacing(8)
         common_form.addRow("分辨率", self.resolution)
         self.body_layout.addLayout(common_form)
@@ -61,6 +62,7 @@ class CameraVisionPanel(CollapsibleSectionCard):
             "高级视觉与补算设置", expanded=False, subtle=True
         )
         adv_form = QFormLayout()
+        adv_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         adv_form.setSpacing(8)
         adv_form.addRow("加速策略", self.accelerator)
         self.advanced_section.body_layout.addLayout(adv_form)

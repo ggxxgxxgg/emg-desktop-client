@@ -474,24 +474,11 @@ class WorkbenchController(QObject):
         }[self._state]
         self.window.session_badge.set_status(text, tone)
         self.window.waveform_monitor.set_acquisition_active(self._state == "active")
-        self.window.live_phase_pill.set_status(text, tone)
 
         self._update_readiness_display()
 
     def _update_readiness_display(self) -> None:
         task = self.window.task_panel
-        ble_text = (
-            "Mock 就绪"
-            if self.config.emg.source_kind == "mock"
-            else ("BLE 已连接" if self.window.ble_panel.connection_ready else "BLE 未连接")
-        )
-        cam_text = (
-            "摄像头就绪"
-            if (self._camera_ready or not self._prepare_camera_on_start)
-            else ("预加载中" if self._camera_request else "预览未就绪")
-        )
-        rec_text = " · 录原始视频" if self.config.vision.record_raw_video else ""
-        self.window.live_hw_label.setText(f"EMG：{ble_text} · 视觉：{cam_text}{rec_text}")
 
         if self._state == "active":
             elapsed = max(0, int(time.monotonic() - self._session_clock))

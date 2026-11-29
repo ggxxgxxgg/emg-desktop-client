@@ -22,11 +22,30 @@ from emg_client.emg.contracts import BleConstants, EmgBatch
 from emg_client.gui.theme import get_theme_tokens
 
 _LEFT_GUTTER_PX = 56
-_RIGHT_PAD_PX = 10
+_RIGHT_PAD_PX = 12
 _TOP_PAD_PX = 8
 _BOTTOM_AXIS_PX = 24
 _UV_SCALE_STEPS = (10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0)
 _NORM_SCALE_STEPS = (0.1, 0.25, 0.5, 1.0, 2.0, 4.0)
+_VIEW_WINDOW_STEPS = (6.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.1, 0.05, 0.025)
+
+
+def _format_duration_label(seconds: float) -> str:
+    if seconds >= 1.0 - 1e-6:
+        return f"{seconds:g} 秒"
+    ms = seconds * 1000.0
+    if abs(ms - round(ms)) < 1e-3:
+        return f"{round(ms):d} ms"
+    return f"{ms:.1f} ms"
+
+
+def _format_duration_compact(seconds: float) -> str:
+    if seconds >= 1.0 - 1e-6:
+        return f"{seconds:.1f} s"
+    ms = seconds * 1000.0
+    if abs(ms - round(ms)) < 0.05:
+        return f"{round(ms):d} ms"
+    return f"{ms:.1f} ms"
 
 
 def _nice_scale(raw_max: float) -> float:
@@ -53,6 +72,7 @@ class EmgWaveformMonitor(QWidget):
     """Display a rolling raw or filtered waveform without dropping narrow peaks."""
 
     channel_focus_changed = Signal(object)
+    view_seconds_changed = Signal(object)
     batch_appended = Signal(object, int)
     cleared = Signal()
     sample_rate_changed = Signal(int)
@@ -110,11 +130,11 @@ class EmgWaveformMonitor(QWidget):
 
         self.window_combo = QComboBox(self)
         self.window_combo.setAccessibleName("波形时间窗")
-        for seconds in (6.0, 4.0, 2.0, 1.0, 0.5):
-            if seconds <= self.history_seconds + 1e-6 or seconds == 6.0:
-                label = f"{seconds:g} 秒"
-                data = None if seconds >= self.history_seconds else seconds
-                self.window_combo.addItem(label, userData=data)
+        self.window_combo.setToolTip("选择最近显示的时间范围（也可在波形区直接滚动鼠标滚轮缩放）")
+        for seconds in self._view_steps():
+            label = _format_duration_label(seconds)
+            data = None if seconds >= self.history_seconds - 1e-6 else seconds
+            self.window_combo.addItem(label, userData=data)
         self.window_combo.currentIndexChanged.connect(self._window_changed)
 
         self.scale_combo = QComboBox(self)
@@ -185,7 +205,7 @@ class EmgWaveformMonitor(QWidget):
         self.all_channels_button.hide()
         self.all_channels_button.clicked.connect(lambda: self.set_focused_channel(None))
 
-        self.hint_label = QLabel("点左侧 CHxx 或双击波形放大单通道 · ＋/－缩放波幅", self)
+        self.hint_label = QLabel("点 CHxx 或双击放大单道 · 滚轮缩放时间 · Ctrl+滚轮调幅", self)
         self.hint_label.setProperty("role", "caption")
         self.hint_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
@@ -326,6 +346,41 @@ class EmgWaveformMonitor(QWidget):
     def _refresh_hint_visibility(self) -> None:
         self.hint_label.setVisible(self._focused_channel is None and self.width() >= 520)
 
+    def _view_steps(self) -> tuple[float, ...]:
+        steps = [self.history_seconds]
+        steps.extend(s for s in _VIEW_WINDOW_STEPS if s < self.history_seconds - 1e-6)
+        return tuple(steps)
+
+    def zoom_time_in(self) -> float:
+        """Zoom into a shorter recent time window anchored at 0.0 s."""
+        steps = self._view_steps()
+        current = self._view_seconds if self._view_seconds is not None else self.history_seconds
+        if self._view_seconds is None and self._count > 0:
+            buffered_s = self._count / max(1, self.sample_rate_hz)
+            current = min(current, buffered_s)
+        smaller = [s for s in steps if s < current * 0.99]
+        target = smaller[0] if smaller else steps[-1]
+        self.set_view_seconds(target)
+        return target
+
+    def zoom_time_out(self) -> float | None:
+        """Expand the displayed recent time window back toward full history."""
+        if self._view_seconds is None:
+            return None
+        steps = self._view_steps()
+        current = self._view_seconds
+        larger = [s for s in steps if s > current * 1.01]
+        buffered_s = self._count / max(1, self.sample_rate_hz) if self._count > 0 else None
+        if not larger or larger[-1] >= self.history_seconds - 1e-6:
+            self.set_view_seconds(None)
+            return None
+        target = larger[-1]
+        if buffered_s is not None and target >= buffered_s - 1e-6:
+            self.set_view_seconds(None)
+            return None
+        self.set_view_seconds(target)
+        return target
+
     def _scale_steps(self) -> tuple[float, ...]:
         return _NORM_SCALE_STEPS if self.current_unit == "归一化" else _UV_SCALE_STEPS
 
@@ -404,18 +459,27 @@ class EmgWaveformMonitor(QWidget):
         self._dirty = True
 
     def set_view_seconds(self, seconds: float | None) -> None:
-        self._view_seconds = None if seconds is None else max(0.1, float(seconds))
-        target = (
-            None
-            if self._view_seconds is None or self._view_seconds >= self.history_seconds
-            else self._view_seconds
-        )
-        idx = self.window_combo.findData(target)
+        if seconds is None or float(seconds) >= self.history_seconds - 1e-6:
+            self._view_seconds = None
+        else:
+            self._view_seconds = max(0.01, float(seconds))
+        target = self._view_seconds
+        idx = -1
+        for i in range(self.window_combo.count()):
+            data = self.window_combo.itemData(i)
+            if target is None and data is None:
+                idx = i
+                break
+            if target is not None and data is not None and abs(float(data) - target) < 1e-4:
+                idx = i
+                break
         if idx >= 0 and self.window_combo.currentIndex() != idx:
             with QSignalBlocker(self.window_combo):
                 self.window_combo.setCurrentIndex(idx)
         self._refresh_meta_labels()
         self._dirty = True
+        self.view_seconds_changed.emit(self._view_seconds)
+        self.canvas.update()
 
     def set_fixed_scale(self, scale: float | None) -> None:
         self._fixed_scale = None if scale is None else max(1e-6, float(scale))
@@ -553,11 +617,19 @@ class EmgWaveformMonitor(QWidget):
             self.sample_label.setText("等待 EMG 数据")
             self.scale_label.setText(f"单位 {self.current_unit}")
             return
-        duration_s = self._visible_count() / max(1, self.sample_rate_hz)
+        visible = self._visible_count()
+        duration_s = visible / max(1, self.sample_rate_hz)
+        dur_text = _format_duration_compact(duration_s)
         state = "实时" if self._acquisition_active else "末段"
-        self.sample_label.setText(
-            f"{state} · {self.sample_rate_hz} Hz · {duration_s:.1f} s ({self._count:,} 样本)"
-        )
+        if visible < self._count:
+            self.sample_label.setText(
+                f"{state} · {self.sample_rate_hz} Hz · 最近 {dur_text} "
+                f"({visible:,} / {self._count:,} 样本)"
+            )
+        else:
+            self.sample_label.setText(
+                f"{state} · {self.sample_rate_hz} Hz · {dur_text} ({self._count:,} 样本)"
+            )
         view_tag = (
             f"CH{self._focused_channel + 1:02d} · "
             if self._focused_channel is not None
@@ -804,26 +876,41 @@ class EmgWaveformMonitor(QWidget):
                     y_max = center - max_norm * half_height
                     y_min = center - min_norm * half_height
                     if row_count == 1:
+                        px_per_bin = plot_w / max(1, bins)
+                        is_single_sample_bins = bool(np.allclose(y_max, y_min, atol=1e-6))
                         top_pts = [
                             QPointF(float(x), float(y))
                             for x, y in zip(x_coords, y_max, strict=True)
                         ]
-                        bot_pts = [
-                            QPointF(float(x), float(y))
-                            for x, y in zip(x_coords, y_min, strict=True)
-                        ]
-                        fill = QColor(wave)
-                        fill.setAlpha(46)
-                        painter.setPen(Qt.PenStyle.NoPen)
-                        painter.setBrush(fill)
-                        painter.drawPolygon(QPolygonF(top_pts + bot_pts[::-1]))
-                        painter.setPen(QPen(wave, 1))
+                        if not is_single_sample_bins:
+                            bot_pts = [
+                                QPointF(float(x), float(y))
+                                for x, y in zip(x_coords, y_min, strict=True)
+                            ]
+                            fill = QColor(wave)
+                            fill.setAlpha(46)
+                            painter.setPen(Qt.PenStyle.NoPen)
+                            painter.setBrush(fill)
+                            painter.drawPolygon(QPolygonF(top_pts + bot_pts[::-1]))
+                        if px_per_bin >= 2.0:
+                            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                        painter.setPen(QPen(wave, 1.35 if px_per_bin >= 2.0 else 1.0))
                         painter.setBrush(Qt.BrushStyle.NoBrush)
                         if len(top_pts) == 1:
-                            painter.drawLine(top_pts[0], bot_pts[0])
+                            if is_single_sample_bins:
+                                painter.drawEllipse(top_pts[0], 2.0, 2.0)
+                            else:
+                                painter.drawLine(top_pts[0], bot_pts[0])
                         else:
                             painter.drawPolyline(QPolygonF(top_pts))
-                            painter.drawPolyline(QPolygonF(bot_pts))
+                            if not is_single_sample_bins:
+                                painter.drawPolyline(QPolygonF(bot_pts))
+                        if is_single_sample_bins and px_per_bin >= 6.0:
+                            painter.setPen(Qt.PenStyle.NoPen)
+                            painter.setBrush(wave)
+                            for pt in top_pts:
+                                painter.drawEllipse(pt, 2.2, 2.2)
+                        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
                     else:
                         hi = y_max.copy()
                         lo = y_min.copy()
@@ -890,7 +977,8 @@ class EmgWaveformMonitor(QWidget):
         muted_color: QColor,
         text_color: QColor,
     ) -> None:
-        span_s = max(0.01, visible_samples / max(1, self.sample_rate_hz))
+        span_s = max(0.005, visible_samples / max(1, self.sample_rate_hz))
+        sub_second = span_s < 1.0 - 1e-6
         font = QFont(self.font())
         font.setPointSize(9)
         painter.setFont(font)
@@ -901,16 +989,25 @@ class EmgWaveformMonitor(QWidget):
             painter.setPen(QPen(muted_color, 1))
             painter.drawLine(QPointF(tx, axis_y), QPointF(tx, axis_y + 4))
             rel_s = -(1.0 - frac) * span_s
-            lbl = "0.0 s" if i == ticks else f"{rel_s:.1f} s"
+            if sub_second:
+                rel_ms = rel_s * 1000.0
+                if i == ticks:
+                    lbl = "0 ms"
+                elif abs(rel_ms - round(rel_ms)) < 0.05:
+                    lbl = f"{round(rel_ms):d} ms"
+                else:
+                    lbl = f"{rel_ms:.1f} ms"
+            else:
+                lbl = "0.0 s" if i == ticks else f"{rel_s:.1f} s"
             align = (
                 Qt.AlignmentFlag.AlignLeft
                 if i == 0
                 else (Qt.AlignmentFlag.AlignRight if i == ticks else Qt.AlignmentFlag.AlignHCenter)
             )
             rect = QRectF(
-                tx + 4 if i == 0 else (tx - 60 if i == ticks else tx - 30),
+                tx + 4 if i == 0 else (tx - 70 if i == ticks else tx - 35),
                 axis_y + 4,
-                60,
+                70,
                 18,
             )
             painter.setPen(text_color if i == ticks else muted_color)
@@ -965,10 +1062,11 @@ class _WaveformCanvas(QWidget):
     def __init__(self, monitor: EmgWaveformMonitor) -> None:
         super().__init__(monitor)
         self.monitor = monitor
+        self._wheel_accum = 0
         self.setMinimumHeight(200)
         self.setMouseTracking(True)
         self.setToolTip(
-            "点击左侧 CH01..CH16 或双击行放大单通道（再点恢复）；Ctrl+滚轮缩放波幅"
+            "点左侧 CHxx 或双击行放大单通道（再点恢复）；滚轮放大最近波形；Ctrl+滚轮缩放波幅"
         )
 
     def _hit_test(self, x: float, y: float) -> tuple[bool, int | None]:
@@ -1030,15 +1128,32 @@ class _WaveformCanvas(QWidget):
         super().mouseDoubleClickEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        delta = event.angleDelta().y()
+        if delta == 0:
+            delta = event.pixelDelta().y()
+        if delta == 0:
+            super().wheelEvent(event)
+            return
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            delta = event.angleDelta().y()
             if delta > 0:
                 self.monitor.zoom_scale_in()
-            elif delta < 0:
+            else:
                 self.monitor.zoom_scale_out()
             event.accept()
             return
-        super().wheelEvent(event)
+        # Accumulate high-resolution trackpad deltas; discrete mouse notches (120) step immediately.
+        if (delta > 0 > self._wheel_accum) or (delta < 0 < self._wheel_accum):
+            self._wheel_accum = 0
+        self._wheel_accum += delta
+        step_unit = 120
+        if abs(self._wheel_accum) >= step_unit:
+            while self._wheel_accum >= step_unit:
+                self.monitor.zoom_time_in()
+                self._wheel_accum -= step_unit
+            while self._wheel_accum <= -step_unit:
+                self.monitor.zoom_time_out()
+                self._wheel_accum += step_unit
+        event.accept()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         del event

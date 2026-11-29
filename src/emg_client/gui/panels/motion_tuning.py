@@ -51,6 +51,7 @@ class MotionTuningPanel(CollapsibleSectionCard):
         self.body_layout.addWidget(feedback_card)
 
         self._primary_form = QFormLayout()
+        self._primary_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         self._primary_form.setSpacing(8)
         self._primary_form.addRow("检测方式", self.mode)
 
@@ -75,6 +76,7 @@ class MotionTuningPanel(CollapsibleSectionCard):
             "高级时间与深度参数", expanded=False, subtle=True
         )
         self._advanced_form = QFormLayout()
+        self._advanced_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         self._advanced_form.setSpacing(8)
         advanced_specs = (
             ("min_motion_duration_ms", "运动确认时长", " ms", 1.0, 2000.0, 1, 10.0),

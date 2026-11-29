@@ -3,7 +3,7 @@
 from dataclasses import asdict
 
 from PySide6.QtCore import QSignalBlocker, Signal
-from PySide6.QtWidgets import QFormLayout, QHBoxLayout, QLabel, QPushButton
+from PySide6.QtWidgets import QFormLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy
 
 from emg_client.config.models import EmgConfig
 from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID
@@ -58,6 +58,7 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.ticks = MetricBadge("异常 tick")
 
         form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         form.setSpacing(8)
         form.addRow("数据源", self.source)
         self.body_layout.addLayout(form)
@@ -65,11 +66,13 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.device_details = QLabel()
         self.device_details.setProperty("role", "caption")
         self.device_details.setWordWrap(True)
+        self.device_details.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.body_layout.addWidget(self.device_details)
 
         self.scan_status = QLabel("点击“扫描设备”查看周围腕带，选择后连接。")
         self.scan_status.setProperty("role", "caption")
         self.scan_status.setWordWrap(True)
+        self.scan_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.body_layout.addWidget(self.scan_status)
         self.body_layout.addWidget(self.sample_rate)
         self.body_layout.addWidget(self.connect_button)
@@ -77,6 +80,7 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.link_summary = QLabel("连接后自动保活，停止采集保持长连接。")
         self.link_summary.setProperty("role", "caption")
         self.link_summary.setWordWrap(True)
+        self.link_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.body_layout.addWidget(self.link_summary)
 
         # Keep detailed protocol metrics and tick unit cleanly tucked in an expandable section.
@@ -84,6 +88,7 @@ class BleDevicePanel(CollapsibleSectionCard):
             "链路诊断与时间戳单位", expanded=False, subtle=True
         )
         diag_form = QFormLayout()
+        diag_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         diag_form.setSpacing(6)
         diag_form.addRow("时间戳单位", self.tick_unit)
         self.diagnostics_section.body_layout.addLayout(diag_form)

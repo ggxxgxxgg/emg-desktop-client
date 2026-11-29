@@ -217,7 +217,7 @@ class SessionManagementPanel(QWidget):
         inspector_scroll.setMinimumWidth(310)
         inspector_host = QWidget()
         inspector_layout = QVBoxLayout(inspector_host)
-        inspector_layout.setContentsMargins(0, 0, 4, 0)
+        inspector_layout.setContentsMargins(0, 0, 8, 0)
         inspector_layout.setSpacing(10)
 
         # Summary card

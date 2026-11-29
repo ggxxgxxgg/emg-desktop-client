@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QSignalBlocker, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -16,7 +16,9 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -88,6 +90,8 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.readiness_label = QLabel("就绪")
         self.readiness_label.setProperty("role", "muted")
         self.readiness_label.setWordWrap(False)
+        self.readiness_label.setMinimumWidth(0)
+        self.readiness_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.readiness_action = QPushButton()
         self.readiness_action.setProperty("role", "ghost")
         self.readiness_action.hide()
@@ -112,7 +116,14 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         bar_layout.addLayout(cta_row)
 
         # Secondary settings hosted inside the collapsible task drawer section.
-        self.discrete_section = CollapsibleSectionCard("离散试次编排", expanded=True, subtle=True)
+        self.discrete_section = QWidget(self)
+        discrete_layout = QVBoxLayout(self.discrete_section)
+        discrete_layout.setContentsMargins(0, 2, 0, 0)
+        discrete_layout.setSpacing(8)
+        discrete_title = QLabel("离散试次编排", self.discrete_section)
+        discrete_title.setProperty("role", "sectionTitle")
+        discrete_layout.addWidget(discrete_title)
+
         self.timing_section = self._build_timing_section()
         self.motion_section = MotionTuningPanel(config)
         self.motion_section.setParent(self)
@@ -123,31 +134,39 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.trial_count.setAccessibleName("试次数")
         self.trial_count.setRange(1, config.max_actions_per_session)
         self.trial_count.setValue(config.max_actions_per_session)
+        self.trial_count.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.trial_count.setMinimumWidth(84)
         self.strategy = combo(
             "生成顺序",
             (("均衡随机", "balanced_random"), ("顺序排列", "sequential")),
             "balanced_random",
         )
+        self.strategy.setMinimumWidth(0)
+        self.strategy.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.generate_button = QPushButton("生成列表")
         self.generate_button.setProperty("role", "accent")
         self.generate_button.clicked.connect(self.generate_trials)
+
         generation = QHBoxLayout()
         generation.setSpacing(6)
-        generation.addWidget(QLabel("试次数"))
+        count_lbl = QLabel("试次数")
+        count_lbl.setProperty("role", "caption")
+        generation.addWidget(count_lbl)
         generation.addWidget(self.trial_count)
         generation.addWidget(self.strategy, 1)
-        generation.addWidget(self.generate_button)
 
         self.trial_list = DraggableTrialListWidget()
         self.trial_list.setFixedHeight(144)
-        self.discrete_section.body_layout.addLayout(generation)
-        self.discrete_section.body_layout.addWidget(self.trial_list)
+        self.trial_list.setMinimumWidth(0)
+        discrete_layout.addLayout(generation)
+        discrete_layout.addWidget(self.generate_button)
+        discrete_layout.addWidget(self.trial_list)
         self.plan_status = QLabel()
         self.plan_status.setProperty("role", "caption")
         self.plan_status.setWordWrap(True)
-        self.discrete_section.body_layout.addWidget(self.plan_status)
+        discrete_layout.addWidget(self.plan_status)
         for section in (self.timing_section, self.catalog_section):
-            self.discrete_section.body_layout.addWidget(section)
+            discrete_layout.addWidget(section)
 
         self.error = QLabel()
         self.error.setWordWrap(True)
@@ -195,13 +214,17 @@ class CollectionTaskPanel(CollapsibleSectionCard):
             self.readiness_action.hide()
 
     def _build_timing_section(self) -> CollapsibleSectionCard:
-        section = CollapsibleSectionCard("动作时序与节奏", expanded=False)
+        section = CollapsibleSectionCard("动作时序与节奏", expanded=False, subtle=True)
         self.sub_mode = combo(
             "完成后切换",
             (("快速流转", "fast_transition"), ("固定窗口", "fixed_window")),
             self.config.sub_mode,
         )
+        self.sub_mode.setMinimumWidth(0)
+        self.sub_mode.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form.setSpacing(6)
         form.addRow("完成后切换", self.sub_mode)
         section.body_layout.addLayout(form)
         self.sub_mode.currentIndexChanged.connect(
@@ -231,33 +254,37 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.changed.emit()
 
     def _build_catalog_section(self) -> CollapsibleSectionCard:
-        section = CollapsibleSectionCard("手势标签与素材管理", expanded=False)
+        section = CollapsibleSectionCard("手势标签与素材管理", expanded=False, subtle=True)
         self.labels = QComboBox()
         self.labels.setAccessibleName("选择手势标签")
+        self.labels.setMinimumWidth(0)
+        self.labels.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.label_name = QLineEdit()
         self.label_name.setAccessibleName("手势名称")
         self.label_name.setPlaceholderText("手势名称")
+        self.label_name.setMinimumWidth(0)
         self.asset_display = QLineEdit()
         self.asset_display.setAccessibleName("绑定素材路径")
         self.asset_display.setPlaceholderText("可选图片或 GIF")
         self.asset_display.setReadOnly(True)
+        self.asset_display.setMinimumWidth(0)
         self.choose_asset_button = QPushButton("选择素材")
         self.clear_asset_button = QPushButton("移除素材")
         self.choose_asset_button.clicked.connect(self._choose_asset)
         self.clear_asset_button.clicked.connect(self.asset_display.clear)
         asset_buttons = QHBoxLayout()
-        asset_buttons.addWidget(self.choose_asset_button)
-        asset_buttons.addWidget(self.clear_asset_button)
-        asset_buttons.addStretch()
+        asset_buttons.setSpacing(6)
+        asset_buttons.addWidget(self.choose_asset_button, 1)
+        asset_buttons.addWidget(self.clear_asset_button, 1)
 
         self.save_label_button = QPushButton("新增标签")
         self.delete_label_button = QPushButton("删除标签")
         self.save_label_button.clicked.connect(self._save_label)
         self.delete_label_button.clicked.connect(self._delete_label)
         edit_buttons = QHBoxLayout()
-        edit_buttons.addWidget(self.save_label_button)
-        edit_buttons.addWidget(self.delete_label_button)
-        edit_buttons.addStretch()
+        edit_buttons.setSpacing(6)
+        edit_buttons.addWidget(self.save_label_button, 1)
+        edit_buttons.addWidget(self.delete_label_button, 1)
         for widget in (self.labels, self.label_name, self.asset_display):
             section.body_layout.addWidget(widget)
         section.body_layout.addLayout(asset_buttons)

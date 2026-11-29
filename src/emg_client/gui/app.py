@@ -68,7 +68,8 @@ class _CameraMonitorPane(QFrame):
         self._layout.setSpacing(8)
         self._layout.addWidget(self.header_widget)
         self._layout.addWidget(self.stage)
-        self._layout.addWidget(self.feedback_widget, 1)
+        self._layout.addWidget(self.feedback_widget)
+        self._layout.addStretch(1)
 
         self.stage.monitor.aspect_changed.connect(lambda _ratio: self._update_stage_geometry())
 
@@ -76,13 +77,15 @@ class _CameraMonitorPane(QFrame):
         self._focus_mode = focused
         self.stage.set_focus_mode(focused)
         if focused:
-            self._layout.setStretchFactor(self.stage, 1)
-            self._layout.setStretchFactor(self.feedback_widget, 0)
+            self._layout.setStretch(1, 1)
+            self._layout.setStretch(2, 0)
+            self._layout.setStretch(3, 0)
             self.stage.setMinimumHeight(200)
             self.stage.setMaximumHeight(16_777_215)
         else:
-            self._layout.setStretchFactor(self.stage, 0)
-            self._layout.setStretchFactor(self.feedback_widget, 1)
+            self._layout.setStretch(1, 0)
+            self._layout.setStretch(2, 0)
+            self._layout.setStretch(3, 1)
             self._update_stage_geometry()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -95,11 +98,13 @@ class _CameraMonitorPane(QFrame):
             return
         avail_w = max(180, self.width() - 20)
         header_h = max(28, self.header_widget.sizeHint().height())
-        feedback_min_h = max(118, self.feedback_widget.minimumSizeHint().height())
+        feedback_min_h = max(44, self.feedback_widget.minimumSizeHint().height())
         max_stage_h = max(150, self.height() - header_h - feedback_min_h - 34)
         target_h = self.stage.target_height_for_width(avail_w, max_stage_h)
         if self.stage.height() != target_h or self.stage.maximumHeight() != target_h:
             self.stage.setFixedHeight(target_h)
+            self._layout.invalidate()
+            self._layout.activate()
 
 
 class EmgZoomDialog(QDialog):
@@ -155,11 +160,7 @@ class EmgZoomDialog(QDialog):
         root.addWidget(card, 1)
 
         self.all_btn.clicked.connect(lambda: self.monitor.set_focused_channel(None))
-        self.focus_ch_btn.clicked.connect(
-            lambda: self.monitor.set_focused_channel(
-                0 if self.monitor.focused_channel is None else self.monitor.focused_channel
-            )
-        )
+        self.focus_ch_btn.clicked.connect(lambda: self.monitor.step_focused_channel(1))
         self.monitor.channel_focus_changed.connect(self._sync_view_pill)
         self._sync_view_pill(self.monitor.focused_channel)
 
@@ -184,7 +185,7 @@ class EmgZoomDialog(QDialog):
         else:
             self.view_pill.set_status(f"单通道放大 · CH{ch + 1:02d}", "accent")
             self.all_btn.setEnabled(True)
-            self.focus_ch_btn.setText(f"CH{ch + 1:02d}")
+            self.focus_ch_btn.setText("下一通道 ▶")
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         for sig, slot in (
@@ -330,9 +331,15 @@ class EmgMainWindow(QMainWindow):
 
         self.session_badge = StatusPill("待采集")
         self.source_badge = StatusPill()
+        self.source_badge.set_clickable(True, "点击打开 EMG 设备设置")
+        self.source_badge.clicked.connect(lambda: self.open_drawer_section("ble"))
         self.set_source_badge()
         self.emg_badge = MetricBadge("EMG")
+        self.emg_badge.set_clickable(True, "点击打开 EMG 预处理设置")
+        self.emg_badge.clicked.connect(lambda: self.open_drawer_section("processing"))
         self.vision_badge = MetricBadge("相机")
+        self.vision_badge.set_clickable(True, "点击打开摄像头与视觉设置")
+        self.vision_badge.clicked.connect(lambda: self.open_drawer_section("camera"))
         self.drop_badge = MetricBadge("丢包")
         self.drop_badge.hide()
 
@@ -383,7 +390,8 @@ class EmgMainWindow(QMainWindow):
         wf_layout.setSpacing(6)
         wf_header = QHBoxLayout()
         wf_header.addWidget(_label("EMG 波形", "monitorTitle"))
-        wf_header.addWidget(_label("16 通道", "muted"))
+        self.waveform_subtitle = _label("16 通道", "muted")
+        wf_header.addWidget(self.waveform_subtitle)
         wf_header.addStretch(1)
         self.emg_popout_button = QPushButton("放大窗口")
         self.emg_popout_button.setProperty("role", "ghost")
@@ -407,20 +415,12 @@ class EmgMainWindow(QMainWindow):
             self.config.emg.rectify_mode
             or ("full_wave" if self.config.emg.enable_rectify else "none")
         )
+        self.waveform_monitor.channel_focus_changed.connect(
+            lambda ch: self.waveform_subtitle.setText(
+                "16 通道" if ch is None else f"CH{ch + 1:02d} · 单通道"
+            )
+        )
         wf_layout.addWidget(self.waveform_monitor, 1)
-
-        wf_footer = QHBoxLayout()
-        wf_footer.setSpacing(6)
-        btn_proc = QPushButton("EMG 预处理")
-        btn_proc.setProperty("role", "ghost")
-        btn_proc.clicked.connect(lambda: self.open_drawer_section("processing"))
-        btn_task = QPushButton("离散试次设置")
-        btn_task.setProperty("role", "ghost")
-        btn_task.clicked.connect(lambda: self.open_drawer_section("task"))
-        wf_footer.addWidget(btn_proc)
-        wf_footer.addWidget(btn_task)
-        wf_footer.addStretch(1)
-        wf_layout.addLayout(wf_footer)
         self.monitor_splitter.addWidget(self.waveform_pane)
 
         # Right Monitor Pane: Aspect-Fitted Camera Stage + Live Action Feedback
@@ -451,12 +451,12 @@ class EmgMainWindow(QMainWindow):
             self.config.vision.width, self.config.vision.height
         )
         self.camera_monitor.frame_dimensions_changed.connect(self._update_camera_res_label)
-        self.camera_monitor.mode_changed.connect(
-            lambda m: self.live_motion_bar.setVisible(m != "discrete")
-        )
         self.camera_stage = CameraViewportStage(self.camera_monitor)
 
         self.live_feedback_card = self._build_live_feedback_card()
+        self.camera_monitor.mode_changed.connect(self._sync_live_motion_bar_visibility)
+        self.task_panel.mode.currentIndexChanged.connect(self._sync_live_motion_bar_visibility)
+        self._sync_live_motion_bar_visibility()
         self.camera_pane = _CameraMonitorPane(
             self.camera_stage, cam_header, self.live_feedback_card
         )
@@ -471,21 +471,25 @@ class EmgMainWindow(QMainWindow):
         root.addWidget(self._workbench_body, 1)
         return page
 
+    def _sync_live_motion_bar_visibility(self) -> None:
+        discrete = (
+            self.task_panel.mode.currentData() == "discrete"
+            or self.camera_monitor._mode == "discrete"
+        )
+        self.live_motion_bar.setVisible(not discrete)
+        if hasattr(self, "camera_pane"):
+            self.camera_pane._update_stage_geometry()
+
     def _build_live_feedback_card(self) -> QFrame:
         card = QFrame()
         card.setProperty("role", "subtleCard")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
 
-        top = QHBoxLayout()
-        top.setSpacing(8)
-        self.live_phase_pill = StatusPill("待采集", "neutral")
         self.live_phase_label = QLabel("预览运行中；选择模式并连接设备后即可开始采集。")
         self.live_phase_label.setWordWrap(True)
-        top.addWidget(self.live_phase_pill)
-        top.addWidget(self.live_phase_label, 1)
-        layout.addLayout(top)
+        layout.addWidget(self.live_phase_label)
 
         self.live_motion_bar = QProgressBar()
         self.live_motion_bar.setRange(0, 100)
@@ -493,31 +497,12 @@ class EmgMainWindow(QMainWindow):
         self.live_motion_bar.setFormat("运动检测 · 0.000 m/s")
         layout.addWidget(self.live_motion_bar)
 
-        self.live_hw_label = QLabel("腕带：未连接 · 相机：预加载中")
-        self.live_hw_label.setProperty("role", "caption")
-        self.live_hw_label.setWordWrap(True)
-        layout.addWidget(self.live_hw_label)
-
         self.camera_diag_label = QLabel("帧诊断：尚未接收帧")
         self.camera_diag_label.setProperty("role", "caption")
         self.camera_diag_label.setWordWrap(True)
         self.camera_diag_label.hide()
         self.camera_diag_toggle.toggled.connect(self.camera_diag_label.setVisible)
         layout.addWidget(self.camera_diag_label)
-
-        quick = QHBoxLayout()
-        quick.setSpacing(6)
-        for text, key in (
-            ("腕带设备", "ble"),
-            ("摄像头设置", "camera"),
-            ("动作调参", "motion"),
-        ):
-            btn = QPushButton(text)
-            btn.setProperty("role", "ghost")
-            btn.clicked.connect(lambda _c=False, k=key: self.open_drawer_section(k))
-            quick.addWidget(btn)
-        quick.addStretch(1)
-        layout.addLayout(quick)
         return card
 
     def _build_drawer(self) -> QFrame:
@@ -544,17 +529,14 @@ class EmgMainWindow(QMainWindow):
             tab.setCheckable(True)
             tab.clicked.connect(lambda _c=False, k=key: self.open_drawer_section(k))
             self._drawer_tabs[key] = tab
-            hdr.addWidget(tab)
-        hdr.addStretch(1)
-        close_btn = QPushButton("收起")
-        close_btn.setProperty("role", "compactGhost")
-        close_btn.clicked.connect(lambda: self.drawer_button.setChecked(False))
-        hdr.addWidget(close_btn)
+            hdr.addWidget(tab, 1)
+        self._drawer_tabs["ble"].setChecked(True)
         outer.addLayout(hdr)
 
         self._drawer_scroll = QScrollArea()
         self._drawer_scroll.setWidgetResizable(True)
         stack = QWidget()
+        stack.setObjectName("drawerStack")
         cards = QVBoxLayout(stack)
         cards.setContentsMargins(0, 0, 4, 0)
         cards.setSpacing(8)
@@ -565,15 +547,18 @@ class EmgMainWindow(QMainWindow):
             "task": self.task_panel,
             "motion": self.task_panel.motion_section,
         }
-        # Default collapsed state for secondary panels inside the drawer (keeps test_s009 contract)
+        # Only primary BLE setup starts expanded; secondary panels open cleanly on demand.
+        self.ble_panel.set_expanded(True)
         self.processing_panel.set_expanded(False)
         self.camera_panel.set_expanded(False)
+        self.task_panel.set_expanded(False)
+        self.task_panel.motion_section.set_expanded(False)
         for panel in (
             self.ble_panel,
+            self.processing_panel,
             self.camera_panel,
             self.task_panel,
             self.task_panel.motion_section,
-            self.processing_panel,
         ):
             cards.addWidget(panel)
         cards.addStretch(1)

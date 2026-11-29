@@ -56,6 +56,7 @@ class EmgProcessingPanel(CollapsibleSectionCard):
             control.value_changed.connect(self._update)
 
         form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         form.setSpacing(8)
         form.addRow("陷波策略", self.notch)
         form.addRow("工频", self.notch_freq)
