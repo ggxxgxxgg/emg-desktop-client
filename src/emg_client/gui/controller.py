@@ -116,6 +116,7 @@ class WorkbenchController(QObject):
         window.processing_panel.update_requested.connect(self._queue_filter)
         window.ble_panel.connection_requested.connect(self._configure_device)
         window.ble_panel.scan_requested.connect(self._discover_ble)
+        window.ble_panel.cancel_scan_requested.connect(self._stop_ble_scan)
         window.camera_panel.scan_requested.connect(self._discover_cameras)
         window.camera_panel.preview_requested.connect(self._prepare_camera)
         window.camera_panel.changed.connect(self._queue_camera_preview)
@@ -313,13 +314,18 @@ class WorkbenchController(QObject):
         self._device_busy = True
         self._refresh_controls()
 
+    def _stop_ble_scan(self) -> None:
+        if not self._ble_scan_request:
+            return
+        try:
+            self.supervisor.send_command(Role.P2_EMG, Command.CANCEL_DISCOVERY, timeout_sec=0)
+            self.window.ble_panel.set_scan_status("正在停止扫描…")
+        except (RuntimeError, queue.Full) as exc:
+            self.window.show_notice(f"停止扫描失败：{exc}", error=True)
+
     def _discover_ble(self) -> None:
         if self._ble_scan_request:
-            try:
-                self.supervisor.send_command(Role.P2_EMG, Command.CANCEL_DISCOVERY, timeout_sec=0)
-                self.window.ble_panel.scan_status.setText("正在停止扫描…")
-            except (RuntimeError, queue.Full) as exc:
-                self.window.show_notice(f"停止扫描失败：{exc}", error=True)
+            self._stop_ble_scan()
             return
         if not self._ready or self._closing or self._device_busy or self._state != "idle":
             return
@@ -332,7 +338,7 @@ class WorkbenchController(QObject):
             return
         self.window.ble_panel.set_devices([])
         self.window.ble_panel.set_scanning(True)
-        self.window.ble_panel.scan_status.setText("正在启动扫描；就绪后按需开启腕带广播。")
+        self.window.ble_panel.set_scan_status("正在启动扫描；就绪后按需开启腕带广播。")
         self._refresh_controls()
 
     def _configure_device(self, payload: dict) -> None:
@@ -515,15 +521,24 @@ class WorkbenchController(QObject):
         if role == Role.P2_EMG and event == Event.SCAN_PROGRESS:
             if status.correlation_id == self._ble_scan_request:
                 self.window.ble_panel.set_devices(payload.get("devices", []))
-                self.window.ble_panel.scan_status.setText(payload.get("message", "扫描中…"))
+                self.window.ble_panel.set_scan_status(payload.get("message", "扫描中…"), payload)
             return
         if role == Role.P2_EMG and request == Command.DISCOVER_DEVICES:
             self._ble_scan_request = None
             self.window.ble_panel.set_scanning(False)
-            self.window.ble_panel.scan_status.setText(
-                payload.get("error", "扫描已停止" if payload.get("cancelled") else
-                            f"扫描完成：发现 {len(payload.get('devices', []))} 台腕带")
+            count = payload.get("observed_count", len(payload.get("devices", [])))
+            matched = payload.get("matched_count", 0)
+            message = payload.get("error") or (
+                f"扫描{'已停止' if payload.get('cancelled') else '完成'}："
+                f"收到 {count} 台 BLE 设备，匹配 {matched} 台。"
             )
+            if not count and not payload.get("error"):
+                message += ("收到广播但没有有效设备ID。" if payload.get("advertisement_count")
+                            else "本轮未收到设备广播。")
+            elif count and not matched:
+                message += "可在列表中按名称或地址选择，连接时验证服务。"
+            self.window.ble_panel.set_devices(payload.get("devices", []))
+            self.window.ble_panel.set_scan_status(message, payload)
         if role == Role.P3_VISION:
             if request == Command.PREPARE_CAMERA:
                 self._camera_request = None

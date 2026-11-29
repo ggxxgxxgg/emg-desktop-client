@@ -13,12 +13,14 @@ from emg_client.gui.components import (
     LabeledSliderSpin,
     MetricBadge,
 )
+from emg_client.gui.panels.ble_scan_dialog import BleScanDialog
 from emg_client.gui.panels.controls import combo
 
 
 class BleDevicePanel(CollapsibleSectionCard):
     changed = Signal()
     scan_requested = Signal()
+    cancel_scan_requested = Signal()
     connection_requested = Signal(object)
     sample_rate_changed = Signal(int)
 
@@ -32,6 +34,10 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.connection_ready = False
         self._maintaining = False
         self._ble_devices: list[tuple[str, str]] = []
+        self.scan_dialog = BleScanDialog(self)
+        self.scan_dialog.scan_requested.connect(self.scan_requested)
+        self.scan_dialog.stop_requested.connect(self.cancel_scan_requested)
+        self.scan_dialog.connect_requested.connect(self._connect_scanned_device)
         self.source = combo(
             "数据源", (("Mock 模拟设备", "mock"), ("蓝牙腕带", "ble")), config.source_kind
         )
@@ -121,6 +127,7 @@ class BleDevicePanel(CollapsibleSectionCard):
         box.setToolTip(text)
 
     def set_devices(self, devices: list[dict]) -> None:
+        self.scan_dialog.set_devices(devices)
         self._ble_devices = [
             (f"{item.get('name') or '腕带'} · {item['device_id']} · "
              + (f"{item['rssi']} dBm" if item.get('rssi') is not None else "RSSI未知"),
@@ -144,6 +151,17 @@ class BleDevicePanel(CollapsibleSectionCard):
         elif self.config.source_kind == "ble":
             self.device_row.status.set_status(f"{len(self._ble_devices)} 台")
 
+    def _connect_scanned_device(self, identity: str) -> None:
+        index = self.device_row.device.findData(identity)
+        if index < 0:
+            return
+        self.device_row.device.setCurrentIndex(index)
+        self._connect_clicked()
+
+    def set_scan_status(self, text: str, payload: dict | None = None) -> None:
+        self.scan_status.setText(text)
+        self.scan_dialog.update_status(text, payload)
+
     def _connect_clicked(self) -> None:
         self.connection_requested.emit({
             "connect": not (self._connected or self._maintaining),
@@ -152,6 +170,7 @@ class BleDevicePanel(CollapsibleSectionCard):
 
     def set_scanning(self, scanning: bool) -> None:
         self._scanning = scanning
+        self.scan_dialog.set_scanning(scanning)
         self.device_row.refresh.setText("停止扫描" if scanning else "扫描设备")
         if scanning:
             self.device_row.status.set_status("扫描中", "warning")
@@ -159,10 +178,12 @@ class BleDevicePanel(CollapsibleSectionCard):
 
     def set_locked(self, locked: bool) -> None:
         self._locked = locked
+        self.scan_dialog.set_busy(locked or self._busy or self._connected or self._maintaining)
         self._refresh_enabled()
 
     def set_busy(self, busy: bool) -> None:
         self._busy = busy
+        self.scan_dialog.set_busy(busy or self._locked or self._connected or self._maintaining)
         if busy and not self._connected:
             self.summary.set_status("正在连接／处理", "warning")
         self._refresh_enabled()

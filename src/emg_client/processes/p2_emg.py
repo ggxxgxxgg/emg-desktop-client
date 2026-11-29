@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import threading
 import time
 import traceback
 from dataclasses import asdict
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from emg_client.config.models import AppConfig, ConfigValidationError, EmgConfig
@@ -118,6 +121,7 @@ class P2EmgRuntime:
         self._scan_updates: queue.Queue = queue.Queue(maxsize=32)
         self._scan_result: tuple | None = None
         self._scan_command_id: str | None = None
+        self._scan_summary: dict[str, Any] = {}
 
         self._source: EmgDeviceSource = (
             source
@@ -410,6 +414,24 @@ class P2EmgRuntime:
             )
         return self._ble_transport
 
+    def _scan_rows(self, devices) -> list[dict[str, Any]]:
+        rows = []
+        target = self._config.emg.target_device_id
+        for device in devices:
+            reasons = []
+            if device.matched_by_service:
+                reasons.append("腕带服务")
+            elif filter_and_rank_discovered_devices([device]):
+                reasons.append("名称匹配")
+            if target and device.device_id.casefold() == target.casefold():
+                reasons.append("已选设备")
+            rows.append({**device.scan_record(), "match_reasons": reasons,
+                         "is_candidate": bool(reasons),
+                         "recognition": " / ".join(reasons) or "服务待验证"})
+        return sorted(rows, key=lambda r: (not r["is_candidate"],
+                                          -(r["rssi"] if r["rssi"] is not None else -999),
+                                          r["device_id"]))
+
     def _start_device_scan(self, cmd: ControlCommand) -> None:
         if self._session_active or self._source.is_connected or self._scan_thread is not None:
             raise RuntimeError("Stop collection and disconnect before scanning; one scan at a time")
@@ -421,28 +443,64 @@ class P2EmgRuntime:
         self._scan_updates = queue.Queue(maxsize=32)
         self._scan_result = None
         self._ble_devices.clear()
+        self._scan_summary = {}
+        scan_dir = (Path(self._config.data_root_dir) / "diagnostics" / "ble-scans" /
+                    (datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ") + f"-{self._pid}"))
 
         def scan() -> None:
             observed: dict[str, BleDiscoveredDevice] = {}
             last_emit = 0.0
+            stats = {"advertisement_count": 0, "invalid_id_count": 0,
+                     "scanner_ready": False, "controller": self._bluez_adapter or "system_default",
+                     "observed_controllers": [], "report_path": None, "evidence_error": None}
+            stream = None
+            try:
+                scan_dir.mkdir(parents=True)
+                stream = (scan_dir / "events.jsonl").open("w", encoding="utf-8")
+                stats["report_path"] = str(scan_dir / "report.json")
+            except OSError as exc:
+                stats["evidence_error"] = str(exc)
 
             def progress(name, details):
-                nonlocal last_emit
+                nonlocal last_emit, stream
+                if stream is not None:
+                    try:
+                        stream.write(json.dumps({"event": name, "host_mono_ns": time.monotonic_ns(),
+                                                 **details}, ensure_ascii=False) + "\n")
+                    except OSError as exc:
+                        stats["evidence_error"] = str(exc)
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                        stream = None
+                if name == "scan_ready":
+                    stats["scanner_ready"] = True
+                    stats["controller"] = details.get("controller", stats["controller"])
                 row = details.get("merged_device", details)
                 identity_changed = False
-                if name == "scan_advertisement" and row.get("device_id"):
+                if name == "scan_advertisement":
+                    stats["advertisement_count"] += 1
+                    if not details.get("valid_id", True):
+                        stats["invalid_id_count"] += 1
+                        return
                     try:
                         item = BleDiscoveredDevice(
                             device_id=row["device_id"], name=row.get("name", ""),
                             rssi=row.get("rssi"), service_uuids=tuple(row.get("service_uuids", [])),
                             matched_by_service=row.get("matched_by_service", False),
                         )
-                        selected = filter_and_rank_discovered_devices([item])
-                        if selected:
-                            old = observed.get(item.device_id)
-                            identity_changed = old is None or old.name != item.name
-                            observed[item.device_id] = selected[0]
-                    except ValueError:
+                        old = observed.get(item.device_id)
+                        identity_changed = (old is None or old.name != item.name
+                                            or old.service_uuids != item.service_uuids)
+                        observed[item.device_id] = item
+                        path = details.get("platform_path", "")
+                        if path.startswith("/org/bluez/"):
+                            controller = path.split("/")[3]
+                            if controller not in stats["observed_controllers"]:
+                                stats["observed_controllers"].append(controller)
+                    except (ValueError, KeyError):
+                        stats["invalid_id_count"] += 1
                         return
                 elif name != "scan_ready":
                     return
@@ -450,22 +508,50 @@ class P2EmgRuntime:
                 if name != "scan_ready" and not identity_changed and now - last_emit < .1:
                     return
                 last_emit = now
+                rows = self._scan_rows(observed.values())
+                matched = sum(row["is_candidate"] for row in rows)
                 message = ("扫描已就绪：请按需开启腕带广播。" if name == "scan_ready"
-                           else f"扫描中：已发现 {len(observed)} 台腕带，可选择后连接。")
+                           else f"扫描中：收到 {len(rows)} 台BLE设备，匹配 {matched} 台；"
+                           "可选择连接。")
                 try:
                     self._scan_updates.put_nowait({
-                        "devices": [d.scan_record() for d in observed.values()], "message": message,
+                        **stats, "devices": rows, "message": message,
+                        "observed_count": len(rows), "matched_count": matched,
                     })
                 except queue.Full:
-                    pass  # final result always contains the complete list
+                    pass  # terminal report is complete; never create an unbounded GUI queue
 
+            devices, error = [], None
             try:
                 devices = transport.scan_devices(
                     20.0, on_event=progress, stop_event=self._scan_stop,
                 )
-                self._scan_result = (filter_and_rank_discovered_devices(devices), None)
             except Exception as exc:
-                self._scan_result = ([], str(exc))
+                error = str(exc)
+            finally:
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError as exc:
+                        stats["evidence_error"] = str(exc)
+            rows = self._scan_rows(devices if devices else observed.values())
+            matched = sum(row["is_candidate"] for row in rows)
+            outcome = ("error" if error else "cancelled" if self._scan_stop.is_set() else
+                       "no_advertisements" if not stats["advertisement_count"] and not rows else
+                       "no_valid_device_ids" if not rows else
+                       "no_recognized_wristband" if not matched else "devices_found")
+            summary = {**stats, "outcome": outcome, "devices": rows,
+                       "observed_count": len(rows), "matched_count": matched,
+                       "cancelled": self._scan_stop.is_set(), "error": error}
+            if stats["report_path"]:
+                try:
+                    Path(stats["report_path"]).write_text(
+                        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+                    )
+                except OSError as exc:
+                    summary.update(report_path=None, evidence_error=str(exc))
+            self._scan_summary = summary
+            self._scan_result = (devices, error)
 
         self._scan_thread = threading.Thread(target=scan, name="ble-device-scan", daemon=True)
         self._scan_thread.start()
@@ -490,7 +576,7 @@ class P2EmgRuntime:
             StatusEventType.ERROR if error else StatusEventType.DEVICES_DISCOVERED,
             correlation_id=self._scan_command_id,
             payload=self.build_telemetry_payload(
-                devices=[d.scan_record() for d in devices], cancelled=self._scan_stop.is_set(),
+                **{k: v for k, v in self._scan_summary.items() if k != "error"},
                 **({"error": f"BLE scan failed: {error}"} if error else {}),
             ),
         )

@@ -94,6 +94,7 @@ def test_s011_workbench_mode_matrix_hot_reload_and_clean_shutdown(tmp_path: Path
         # Video is session-local.  Disable it before the discrete runs so the
         # mode matrix also proves the recorder does not leak into later ZIPs.
         window.camera_panel.record.setChecked(False)
+        _wait(task.start_button.isEnabled)
 
         # Run both discrete sub-modes through the same controller entry point.
         for sub_mode in ("fast_transition", "fixed_window"):
