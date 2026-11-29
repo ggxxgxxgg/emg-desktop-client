@@ -456,3 +456,34 @@ def test_emg_gain_zoom_channel_step_double_click_and_popout(
     dlg.close()
     qapp.processEvents()
     assert workbench._emg_zoom_dialog is None
+
+
+def test_drawer_spinbox_text_and_arrows_do_not_overlap(
+    workbench: EmgMainWindow, qapp: QApplication
+) -> None:
+    from PySide6.QtWidgets import QLineEdit, QStyle, QStyleOptionSpinBox
+
+    workbench.open_drawer_section("processing")
+    workbench.processing_panel.advanced_section.set_expanded(True)
+    qapp.processEvents()
+
+    spinboxes = [
+        workbench.processing_panel.lowcut.spinbox,
+        workbench.processing_panel.highcut.spinbox,
+        workbench.processing_panel.order.spinbox,
+        workbench.camera_panel.fps.spinbox,
+    ]
+    workbench.open_drawer_section("camera")
+    qapp.processEvents()
+
+    for sb in spinboxes:
+        assert sb.width() >= 96
+        line_edit = sb.findChild(QLineEdit)
+        assert line_edit is not None
+        opt = QStyleOptionSpinBox()
+        sb.initStyleOption(opt)
+        up_rect = sb.style().subControlRect(
+            QStyle.ComplexControl.CC_SpinBox, opt, QStyle.SubControl.SC_SpinBoxUp, sb
+        )
+        assert line_edit.geometry().right() <= up_rect.left()
+        assert sb.width() - line_edit.geometry().right() >= up_rect.width()

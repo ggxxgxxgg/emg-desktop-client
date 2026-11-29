@@ -125,6 +125,7 @@ class LabeledSliderSpin(QWidget):
         self.spinbox.setKeyboardTracking(False)
         self.spinbox.setAccessibleName(label)
         self.spinbox.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.spinbox.setMinimumWidth(96)
         caption = QLabel(label, self)
         caption.setBuddy(self.spinbox)
         controls = QHBoxLayout()

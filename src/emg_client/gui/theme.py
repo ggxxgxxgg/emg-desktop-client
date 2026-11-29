@@ -310,11 +310,21 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         selection-color: {tokens['text']};
     }}
     QSpinBox, QDoubleSpinBox {{
-        padding: 2px 4px 2px 9px;
+        padding: 2px 29px 2px 9px;
     }}
-    QSpinBox::up-button, QDoubleSpinBox::up-button,
+    QSpinBox::up-button, QDoubleSpinBox::up-button {{
+        subcontrol-origin: border;
+        subcontrol-position: top right;
+        width: 18px;
+        right: 4px;
+        top: 2px;
+    }}
     QSpinBox::down-button, QDoubleSpinBox::down-button {{
-        right: 5px;
+        subcontrol-origin: border;
+        subcontrol-position: bottom right;
+        width: 18px;
+        right: 4px;
+        bottom: 2px;
     }}
     QComboBox::drop-down {{
         border: 0;
