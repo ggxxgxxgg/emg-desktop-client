@@ -95,7 +95,9 @@ class CollectionTaskPanel(CollapsibleSectionCard):
             lambda: self.readiness_action_requested.emit(self._readiness_action_key)
         )
 
-        self.task_bar = QFrame()
+        # Own detached surfaces until the workbench layouts reparent them.
+        # A standalone panel must not leave them to unordered PySide exit cleanup.
+        self.task_bar = QFrame(self)
         self.task_bar.setObjectName("workbenchTaskBar")
         bar_layout = QHBoxLayout(self.task_bar)
         bar_layout.setContentsMargins(16, 8, 16, 8)
@@ -113,6 +115,7 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.discrete_section = CollapsibleSectionCard("离散试次编排", expanded=True, subtle=True)
         self.timing_section = self._build_timing_section()
         self.motion_section = MotionTuningPanel(config)
+        self.motion_section.setParent(self)
         self.motion_mode = self.motion_section.mode
         self.catalog_section = self._build_catalog_section()
 
