@@ -161,27 +161,26 @@ def test_single_channel_unipolar_and_dc_offset_are_vertically_centered() -> None
     app.processEvents()
 
     y_low, y_high = monitor.display_y_bounds(9)
-    assert y_low >= 0.0
-    assert y_low >= 1.5, f"expected centered lower bound above zero, got ({y_low}, {y_high})"
+    assert y_low < 0.0 < y_high, f"expected explicit 0 axis inside ({y_low}, {y_high})"
+    assert abs(y_low) <= 0.25 * y_high
     assert y_high <= 15.0
-    mid = 0.5 * (y_low + y_high)
-    assert abs(mid - 7.5) <= 0.8
 
-    # Verify painted waveform actually spans both upper and lower halves of plot canvas.
+    # Verify painted waveform spans both upper & lower regions cleanly and includes top Y-unit.
     img = QImage(monitor.canvas.size(), QImage.Format.Format_ARGB32)
     monitor.canvas.render(img)
-    plot_top = 8
+    plot_top = 20
     plot_bot = img.height() - 24
     mid_y = (plot_top + plot_bot) // 2
     from emg_client.gui.theme import get_theme_tokens
 
-    target_hex = get_theme_tokens("light")["signal"].lstrip("#")
+    tokens = get_theme_tokens("light")
+    target_hex = tokens["signal"].lstrip("#")
     tr, tg, tb = int(target_hex[0:2], 16), int(target_hex[2:4], 16), int(target_hex[4:6], 16)
     upper_hits = 0
     lower_hits = 0
     for y in range(plot_top + 6, plot_bot - 6):
         row_hit = False
-        for x in range(90, img.width() - 20, 4):
+        for x in range(96, img.width() - 20, 4):
             c = img.pixelColor(x, y)
             if abs(c.red() - tr) <= 22 and abs(c.green() - tg) <= 22 and abs(c.blue() - tb) <= 22:
                 row_hit = True
@@ -192,6 +191,16 @@ def test_single_channel_unipolar_and_dc_offset_are_vertically_centered() -> None
             elif y > mid_y:
                 lower_hits += 1
     assert upper_hits >= 10 and lower_hits >= 10, (upper_hits, lower_hits)
+
+    # Top-left vertical Y-axis header must contain rendered ink (for "单位: 归一化").
+    bg_color = img.pixelColor(2, 2)
+    header_ink = sum(
+        1
+        for x in range(10, 82)
+        for y in range(3, 18)
+        if img.pixelColor(x, y) != bg_color
+    )
+    assert header_ink >= 15
 
     # Verify DC-offset raw EMG (+1000 +- 40 uV) centers cleanly, while zero-centered stays sym.
     monitor.set_display_mode("raw")
@@ -529,13 +538,22 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
     panel.show()
     app.processEvents()
 
-    # Edit via panel UI controls
-    panel.edit_meta_button.click()
-    panel.meta_subject_edit.setText("S099")
-    panel.meta_hand_combo.setCurrentIndex(panel.meta_hand_combo.findData("left"))
-    panel.meta_task_edit.setText("Fist Flex")
-    panel.meta_notes_edit.setText("clean signal")
-    panel.save_meta_button.click()
+    # Verify no separate metadata edit form/drawer and metadata summary values are left-aligned.
+    assert not hasattr(panel, "edit_meta_button")
+    assert not hasattr(panel, "meta_editor_panel")
+    for _name_lbl, val_lbl in panel.summary_grid._rows:
+        assert bool(val_lbl.alignment() & Qt.AlignmentFlag.AlignLeft)
+
+    # Immutable columns remain read-only while subject/hand/task/notes support inline editing.
+    assert not bool(panel.table.item(0, 1).flags() & Qt.ItemFlag.ItemIsEditable)
+    for editable_col in (3, 4, 5, 6):
+        assert bool(panel.table.item(0, editable_col).flags() & Qt.ItemFlag.ItemIsEditable)
+
+    # Inline edit table cells directly and verify auto-save persistence without save button.
+    panel.table.item(0, 3).setText("S099")
+    panel.table.item(0, 4).setText("左手")
+    panel.table.item(0, 5).setText("Fist Flex")
+    panel.table.item(0, 6).setText("clean signal")
     app.processEvents()
 
     saved = ledger.get_session("sess-meta-001")
@@ -545,6 +563,8 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
     assert saved.task == "Fist Flex"
     assert saved.notes == "clean signal"
     assert panel.table.item(0, 3).text() == "S099"
+    assert panel.summary_grid._rows[2][1].text().startswith("S099")
+    assert panel.summary_grid._rows[4][1].text() == "clean signal"
 
     # Add & remove tag
     panel.tag_name.setText("cohort")

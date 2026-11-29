@@ -22,9 +22,9 @@ from PySide6.QtWidgets import (
 from emg_client.emg.contracts import BleConstants, EmgBatch
 from emg_client.gui.theme import get_theme_tokens
 
-_LEFT_GUTTER_PX = 68
+_LEFT_GUTTER_PX = 86
 _RIGHT_PAD_PX = 12
-_TOP_PAD_PX = 8
+_TOP_PAD_PX = 20
 _BOTTOM_AXIS_PX = 24
 _UV_SCALE_STEPS = (10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0)
 _NORM_SCALE_STEPS = (0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0)
@@ -91,7 +91,7 @@ def _nice_scale(raw_max: float) -> float:
     exponent = math.floor(math.log10(raw_max))
     base = 10.0**exponent
     fraction = raw_max / base
-    for step in (1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 5.0, 7.5, 10.0):
+    for step in (1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.5, 8.0, 9.0, 10.0):
         if fraction <= step + 1e-9:
             return step * base
     return 10.0 * base
@@ -396,6 +396,7 @@ class EmgWaveformMonitor(QWidget):
         normalized = bool(normalized)
         if normalized != self._signal_normalized:
             self._signal_normalized = normalized
+            self._last_y_bounds.clear()
             self._dirty = True
             self._refresh_meta_labels()
             self._refresh_processing_label()
@@ -405,7 +406,9 @@ class EmgWaveformMonitor(QWidget):
         if mode == self._rectify_mode:
             return
         self._rectify_mode = mode
+        self._last_y_bounds.clear()
         self._refresh_processing_label()
+        self._refresh_meta_labels()
         self.processing_changed.emit(self._rectify_mode, self._signal_normalized)
 
     def _refresh_processing_label(self) -> None:
@@ -636,8 +639,12 @@ class EmgWaveformMonitor(QWidget):
         if index >= 0 and self.mode_combo.currentIndex() != index:
             with QSignalBlocker(self.mode_combo):
                 self.mode_combo.setCurrentIndex(index)
+        self._last_y_bounds.clear()
+        if self._count > 0:
+            self.display_y_bounds()
         self._refresh_meta_labels()
         self._dirty = True
+        self.canvas.update()
 
     def set_view_seconds(self, seconds: float | None) -> None:
         if seconds is None or float(seconds) >= self.history_seconds - 1e-6:
@@ -786,9 +793,13 @@ class EmgWaveformMonitor(QWidget):
 
     def _mode_changed(self, index: int) -> None:
         self._display_mode = str(self.mode_combo.itemData(index))
+        self._last_y_bounds.clear()
+        if self._count > 0:
+            self.display_y_bounds()
         self._refresh_processing_label()
         self._refresh_meta_labels()
         self._dirty = True
+        self.canvas.update()
 
     def _window_changed(self, index: int) -> None:
         self.set_view_seconds(self.window_combo.itemData(index))
@@ -917,7 +928,7 @@ class EmgWaveformMonitor(QWidget):
             y_low, y_high = self._last_y_bounds[channels[0]]
             lo_txt = _format_axis_value(y_low, self.current_unit)
             hi_txt = _format_axis_value(y_high, self.current_unit)
-            self.scale_label.setText(f"{view_tag}自动居中 {lo_txt}~{hi_txt} {self.current_unit}")
+            self.scale_label.setText(f"{view_tag}自动 {lo_txt}~{hi_txt} {self.current_unit}")
         elif self._last_scale_value > 0:
             self.scale_label.setText(
                 f"{view_tag}自动 {_format_scale(self._last_scale_value, self.current_unit)}"
@@ -948,7 +959,7 @@ class EmgWaveformMonitor(QWidget):
         return ordered[start:end]
 
     def _plot_geometry(self, width: int, height: int) -> tuple[float, float, float, float]:
-        plot_x0 = float(min(_LEFT_GUTTER_PX, max(44, width // 6)))
+        plot_x0 = float(min(_LEFT_GUTTER_PX, max(54, width // 5)))
         plot_w = float(max(20, width - plot_x0 - _RIGHT_PAD_PX))
         plot_y0 = float(_TOP_PAD_PX)
         plot_h = float(max(32, height - _TOP_PAD_PX - _BOTTOM_AXIS_PX))
@@ -969,7 +980,8 @@ class EmgWaveformMonitor(QWidget):
         v_min = float(np.min(finite_min))
         v_max = float(np.max(finite_max))
         v_mid = 0.5 * (v_min + v_max)
-        v_half = max(0.0, 0.5 * (v_max - v_min))
+        v_span = max(0.0, v_max - v_min)
+        v_half = 0.5 * v_span
         abs_peak = max(abs(v_min), abs(v_max))
         is_zero_centered = abs_peak <= 1e-9 or (
             (v_min < 0.0 < v_max) and abs(v_mid) <= 0.25 * max(abs_peak, 1e-9)
@@ -982,6 +994,19 @@ class EmgWaveformMonitor(QWidget):
             )
             return (-max_abs, max_abs, 0.0, True)
 
+        # For unipolar / low-offset signals (e.g. RMS & full_wave), keep an explicit zero axis
+        # near the bottom (~12% headroom below 0) while letting peaks span upward cleanly.
+        if v_min >= -1e-9 and v_min <= 1.5 * max(v_span, 1e-6):
+            if self._fixed_scale is not None:
+                scale = float(self._fixed_scale)
+                y_high = max(1e-6, round(scale * 1.85, 6))
+                y_low = -max(1e-6, round(scale * 0.15, 6))
+            else:
+                y_high = max(1e-6, _nice_scale(max(v_max * 1.12, 1e-6)))
+                y_low = -max(1e-6, _nice_scale(y_high * 0.14))
+            return (y_low, y_high, 0.5 * (y_low + y_high), False)
+
+        # Pure high DC-offset signals center vertically around their midpoint.
         if self._fixed_scale is not None:
             half_span = float(self._fixed_scale)
         else:
@@ -993,15 +1018,6 @@ class EmgWaveformMonitor(QWidget):
             half_span = _nice_scale(effective_half)
         y_low = v_mid - half_span
         y_high = v_mid + half_span
-        if (
-            self._fixed_scale is None
-            and v_min >= -1e-9
-            and y_low < 0.0
-            and self._display_mode == "filtered"
-            and self._rectify_mode in {"full_wave", "rms"}
-        ):
-            y_low = 0.0
-            y_high = max(1e-6, _nice_scale(max(v_max * 1.12, half_span)))
         return (y_low, y_high, 0.5 * (y_low + y_high), False)
 
     def _compute_layout_bounds(
@@ -1044,9 +1060,10 @@ class EmgWaveformMonitor(QWidget):
         if not minima.size:
             scale = self._fixed_scale if self._fixed_scale is not None else 1.0
             return (-scale, scale)
-        bounds_map, _rep = self._compute_layout_bounds(minima, maxima, channels_to_draw)
+        bounds_map, rep_scale = self._compute_layout_bounds(minima, maxima, channels_to_draw)
         self._last_y_bounds = {k: (v[0], v[1]) for k, v in bounds_map.items()}
         self._last_bounds_symmetric = all(v[3] for v in bounds_map.values())
+        self._last_scale_value = rep_scale
         if ch in bounds_map:
             lo, hi, _mid, _sym = bounds_map[ch]
             return (lo, hi)
@@ -1186,6 +1203,7 @@ class EmgWaveformMonitor(QWidget):
         font = QFont(self.font())
         font.setPointSize(9)
         painter.setFont(font)
+        self._draw_y_axis_header(painter, plot_x0, plot_y0, text_color, muted_color)
 
         if is_compare_multi and self._compare_layout == "overlay":
             self._draw_overlay_compare(
@@ -1243,8 +1261,10 @@ class EmgWaveformMonitor(QWidget):
                     is_sym,
                     show_quarters=(row_count == 1 or (is_compare_multi and row_height >= 54)),
                     show_mid_badge=(row_count == 1),
+                    strong_zero=(row_count == 1 or is_compare_multi),
                     grid_color=grid_color,
                     surface_color=surface,
+                    text_color=text_color,
                     muted_color=muted_color,
                 )
 
@@ -1322,6 +1342,22 @@ class EmgWaveformMonitor(QWidget):
         palette = _COMPARE_COLORS_DARK if self._theme == "dark" else _COMPARE_COLORS_LIGHT
         return QColor(palette[channel % len(palette)])
 
+    def _draw_y_axis_header(
+        self,
+        painter: QPainter,
+        plot_x0: float,
+        plot_y0: float,
+        text_color: QColor,
+        muted_color: QColor,
+    ) -> None:
+        unit_text = f"单位: {self.current_unit}" if plot_x0 >= 74 else self.current_unit
+        painter.setPen(text_color if self.current_unit == "µV" else muted_color)
+        painter.drawText(
+            QRectF(2, 2, max(20.0, plot_x0 - 6), max(14.0, plot_y0 - 3)),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            unit_text,
+        )
+
     def _draw_guides(
         self,
         painter: QPainter,
@@ -1336,8 +1372,10 @@ class EmgWaveformMonitor(QWidget):
         *,
         show_quarters: bool,
         show_mid_badge: bool,
+        strong_zero: bool,
         grid_color: QColor,
         surface_color: QColor,
+        text_color: QColor,
         muted_color: QColor,
     ) -> None:
         painter.setPen(QPen(grid_color, 1, Qt.PenStyle.DotLine))
@@ -1348,29 +1386,31 @@ class EmgWaveformMonitor(QWidget):
                 painter.drawLine(
                     QPointF(plot_x0 + 2, y_ref), QPointF(plot_x0 + plot_w - 2, y_ref)
                 )
-            if not is_sym:
-                if y_low < 0.0 < y_high:
-                    y_half_val = max(1e-9, 0.5 * (y_high - y_low))
-                    zero_norm = (0.0 - y_mid_val) / y_half_val
-                    y_zero = center - zero_norm * half_height
-                    zero_pen = QPen(muted_color, 1, Qt.PenStyle.DashLine)
-                    painter.setPen(zero_pen)
-                    painter.drawLine(
-                        QPointF(plot_x0 + 2, y_zero), QPointF(plot_x0 + plot_w - 2, y_zero)
-                    )
-                if show_mid_badge and plot_w >= 200:
-                    mid_label = f"中值 {_format_axis_value(y_mid_val, self.current_unit)}"
-                    badge_rect = QRectF(plot_x0 + plot_w - 88, center - 19, 80, 16)
-                    badge_bg = QColor(surface_color)
-                    badge_bg.setAlpha(224)
-                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                    painter.setPen(QPen(grid_color, 1))
-                    painter.setBrush(badge_bg)
-                    painter.drawRoundedRect(badge_rect, 4, 4)
-                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-                    painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.setPen(muted_color)
-                    painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, mid_label)
+
+        # Draw explicit 0 baseline whenever 0 lies within the displayed amplitude range.
+        if y_low <= 0.0 <= y_high:
+            y_half_val = max(1e-9, 0.5 * (y_high - y_low))
+            zero_norm = (0.0 - y_mid_val) / y_half_val
+            y_zero = center - zero_norm * half_height
+            zero_color = QColor(text_color if strong_zero else muted_color)
+            zero_color.setAlpha(140 if strong_zero else 105)
+            painter.setPen(QPen(zero_color, 1.15 if strong_zero else 1.0, Qt.PenStyle.DashLine))
+            painter.drawLine(
+                QPointF(plot_x0 + 2, y_zero), QPointF(plot_x0 + plot_w - 2, y_zero)
+            )
+        elif not is_sym and show_quarters and show_mid_badge and plot_w >= 200:
+            mid_label = f"偏置 {_format_axis_value(y_mid_val, self.current_unit)}"
+            badge_rect = QRectF(plot_x0 + plot_w - 88, center - 19, 80, 16)
+            badge_bg = QColor(surface_color)
+            badge_bg.setAlpha(224)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(QPen(grid_color, 1))
+            painter.setBrush(badge_bg)
+            painter.drawRoundedRect(badge_rect, 4, 4)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(muted_color)
+            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, mid_label)
 
     def _draw_markers(
         self,
@@ -1482,6 +1522,56 @@ class EmgWaveformMonitor(QWidget):
                     ]
                 )
 
+    def _draw_y_ticks(
+        self,
+        painter: QPainter,
+        plot_x0: float,
+        top: float,
+        bottom: float,
+        center: float,
+        half_height: float,
+        y_low: float,
+        y_high: float,
+        text_color: QColor,
+        muted_color: QColor,
+    ) -> None:
+        unit = self.current_unit
+        tick_x0 = 42.0 if plot_x0 >= 76.0 else 3.0
+        tick_w = max(20.0, plot_x0 - tick_x0 - 6.0)
+        y_top_tick = center - half_height
+        y_bot_tick = center + half_height
+        y_zero: float | None = None
+        if y_low <= 0.0 <= y_high:
+            y_mid_val = 0.5 * (y_low + y_high)
+            y_half_val = max(1e-9, 0.5 * (y_high - y_low))
+            y_zero = center - ((0.0 - y_mid_val) / y_half_val) * half_height
+
+        painter.setPen(QPen(muted_color, 1))
+        painter.drawLine(QPointF(plot_x0 - 4, y_top_tick), QPointF(plot_x0, y_top_tick))
+        painter.setPen(muted_color)
+        painter.drawText(
+            QRectF(tick_x0, max(top, y_top_tick - 8), tick_w, 16),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            _format_axis_value(y_high, unit),
+        )
+        show_bot_label = y_zero is None or abs(y_zero - y_bot_tick) >= 13.0
+        if show_bot_label:
+            painter.setPen(QPen(muted_color, 1))
+            painter.drawLine(QPointF(plot_x0 - 4, y_bot_tick), QPointF(plot_x0, y_bot_tick))
+            painter.drawText(
+                QRectF(tick_x0, min(bottom - 16, y_bot_tick - 8), tick_w, 16),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                _format_axis_value(y_low, unit),
+            )
+        if y_zero is not None and abs(y_zero - y_top_tick) >= 13.0:
+            painter.setPen(QPen(text_color, 1))
+            painter.drawLine(QPointF(plot_x0 - 4, y_zero), QPointF(plot_x0, y_zero))
+            painter.drawText(
+                QRectF(tick_x0, min(bottom - 16, y_zero - 8), tick_w, 16),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                "0",
+            )
+
     def _draw_gutter_labels(
         self,
         painter: QPainter,
@@ -1504,12 +1594,15 @@ class EmgWaveformMonitor(QWidget):
         text_color: QColor,
         muted_color: QColor,
     ) -> None:
-        chip_w = max(24.0, plot_x0 - 8.0)
-        chip_h = 22.0 if row_count == 1 else min(max(13.0, row_height - 3.0), 20.0)
         show_bounds = row_count == 1 or (is_compare_multi and row_height >= 56)
+        half_height = max(2.0, row_height * (0.42 if row_count == 1 else 0.39))
+        chip_w = min(38.0, max(26.0, plot_x0 - 46.0)) if (show_bounds and plot_x0 >= 76.0) else (
+            max(24.0, plot_x0 - 8.0)
+        )
+        chip_h = 22.0 if row_count == 1 else min(max(13.0, row_height - 3.0), 20.0)
         chip_y = (
             center - chip_h / 2.0
-            if not show_bounds
+            if (not show_bounds or plot_x0 >= 76.0)
             else max(top + 20.0, min(bottom - 20.0 - chip_h, center - chip_h / 2.0))
         )
         chip_rect = QRectF(3.0, chip_y, chip_w, chip_h)
@@ -1534,17 +1627,17 @@ class EmgWaveformMonitor(QWidget):
         painter.setPen(chip_pen)
         painter.drawText(chip_rect, Qt.AlignmentFlag.AlignCenter, f"CH{channel + 1:02d}")
         if show_bounds:
-            painter.setPen(muted_color)
-            unit = self.current_unit
-            painter.drawText(
-                QRectF(3, top + 2, plot_x0 - 8, 16),
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
-                _format_axis_value(y_high, unit),
-            )
-            painter.drawText(
-                QRectF(3, bottom - 18, plot_x0 - 8, 16),
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
-                _format_axis_value(y_low, unit),
+            self._draw_y_ticks(
+                painter,
+                plot_x0,
+                top,
+                bottom,
+                center,
+                half_height,
+                y_low,
+                y_high,
+                text_color,
+                muted_color,
             )
 
     def _draw_overlay_compare(
@@ -1586,8 +1679,10 @@ class EmgWaveformMonitor(QWidget):
             is_sym,
             show_quarters=True,
             show_mid_badge=False,
+            strong_zero=True,
             grid_color=grid_color,
             surface_color=surface,
+            text_color=text_color,
             muted_color=muted_color,
         )
         self._draw_markers(
@@ -1621,8 +1716,10 @@ class EmgWaveformMonitor(QWidget):
                 fill_alpha=24,
             )
 
-        # Gutter summary pill + shared numeric bounds
-        chip_w = max(28.0, plot_x0 - 8.0)
+        # Gutter summary pill + shared numeric bounds & zero tick
+        chip_w = min(40.0, max(28.0, plot_x0 - 46.0)) if plot_x0 >= 76.0 else (
+            max(28.0, plot_x0 - 8.0)
+        )
         chip_rect = QRectF(3.0, center - 12.0, chip_w, 24.0)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(QPen(accent_color, 1))
@@ -1631,18 +1728,18 @@ class EmgWaveformMonitor(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(accent_color)
-        painter.drawText(chip_rect, Qt.AlignmentFlag.AlignCenter, f"同轴 {len(channels_to_draw)}")
-        painter.setPen(muted_color)
-        unit = self.current_unit
-        painter.drawText(
-            QRectF(3, top + 2, plot_x0 - 8, 16),
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
-            _format_axis_value(y_high, unit),
-        )
-        painter.drawText(
-            QRectF(3, bottom - 18, plot_x0 - 8, 16),
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
-            _format_axis_value(y_low, unit),
+        painter.drawText(chip_rect, Qt.AlignmentFlag.AlignCenter, f"同轴{len(channels_to_draw)}")
+        self._draw_y_ticks(
+            painter,
+            plot_x0,
+            top,
+            bottom,
+            center,
+            half_height,
+            y_low,
+            y_high,
+            text_color,
+            muted_color,
         )
 
         # Compact legend pills at top-left inside plot
@@ -1768,13 +1865,6 @@ class EmgWaveformMonitor(QWidget):
             )
             painter.setPen(text_color if (i == ticks and offset_samples == 0) else muted_color)
             painter.drawText(rect, align | Qt.AlignmentFlag.AlignVCenter, lbl)
-
-        painter.setPen(muted_color)
-        painter.drawText(
-            QRectF(2, axis_y + 4, x0 - 8, 18),
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            self.current_unit,
-        )
 
     def _draw_message(
         self,

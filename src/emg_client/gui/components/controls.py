@@ -287,8 +287,9 @@ class KeyValueGrid(QWidget):
         super().__init__(parent)
         self._grid = QGridLayout(self)
         self._grid.setContentsMargins(0, 0, 0, 0)
-        self._grid.setHorizontalSpacing(12)
-        self._grid.setVerticalSpacing(5)
+        self._grid.setHorizontalSpacing(14)
+        self._grid.setVerticalSpacing(6)
+        self._grid.setColumnMinimumWidth(0, 96)
         self._grid.setColumnStretch(1, 1)
         self._rows: list[tuple[QLabel, QLabel]] = []
 
@@ -308,9 +309,10 @@ class KeyValueGrid(QWidget):
             else:
                 name_lbl = QLabel(key, self)
                 name_lbl.setProperty("role", "caption")
+                name_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
                 val_lbl = QLabel(value, self)
                 val_lbl.setWordWrap(True)
-                val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                val_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
                 self._grid.addWidget(name_lbl, index, 0)
                 self._grid.addWidget(val_lbl, index, 1)
                 self._rows.append((name_lbl, val_lbl))
