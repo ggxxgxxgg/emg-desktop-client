@@ -7,6 +7,7 @@ from PySide6.QtGui import QCloseEvent, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -101,6 +102,100 @@ class _CameraMonitorPane(QFrame):
             self.stage.setFixedHeight(target_h)
 
 
+class EmgZoomDialog(QDialog):
+    """Standalone resizable/maximizable EMG waveform inspector synced with live stream."""
+
+    closed = Signal()
+
+    def __init__(self, source: EmgWaveformMonitor, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("EMG 波形放大视图")
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
+        self.resize(1180, 740)
+        self.setMinimumSize(860, 520)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        card = QFrame(self)
+        card.setProperty("role", "monitorPane")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(12, 10, 12, 12)
+        card_layout.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        hdr.addWidget(_label("EMG 波形放大视图", "monitorTitle"))
+        self.view_pill = StatusPill("16 通道总览")
+        hdr.addWidget(self.view_pill)
+        hdr.addStretch(1)
+
+        self.all_btn = QPushButton("全 16 通道")
+        self.all_btn.setProperty("role", "ghost")
+        self.focus_ch_btn = QPushButton("放大当前通道")
+        self.focus_ch_btn.setProperty("role", "ghost")
+        close_btn = QPushButton("关闭")
+        close_btn.setProperty("role", "ghost")
+        close_btn.clicked.connect(self.close)
+        hdr.addWidget(self.all_btn)
+        hdr.addWidget(self.focus_ch_btn)
+        hdr.addWidget(close_btn)
+        card_layout.addLayout(hdr)
+
+        self.monitor = EmgWaveformMonitor(
+            self,
+            channels=source.channels,
+            sample_rate_hz=source.sample_rate_hz,
+            history_seconds=source.history_seconds,
+            refresh_hz=source.refresh_hz,
+        )
+        self.monitor.sync_from(source)
+        card_layout.addWidget(self.monitor, 1)
+        root.addWidget(card, 1)
+
+        self.all_btn.clicked.connect(lambda: self.monitor.set_focused_channel(None))
+        self.focus_ch_btn.clicked.connect(
+            lambda: self.monitor.set_focused_channel(
+                0 if self.monitor.focused_channel is None else self.monitor.focused_channel
+            )
+        )
+        self.monitor.channel_focus_changed.connect(self._sync_view_pill)
+        self._sync_view_pill(self.monitor.focused_channel)
+
+        self._source = source
+        source.batch_appended.connect(self._on_batch)
+        source.cleared.connect(self.monitor.clear)
+        source.sample_rate_changed.connect(self.monitor.set_sample_rate)
+
+    def _on_batch(self, batch, warmup: int) -> None:
+        self.monitor.append_batch(batch, warmup_samples=warmup)
+
+    def _sync_view_pill(self, ch: int | None) -> None:
+        if ch is None:
+            self.view_pill.set_status("16 通道总览", "neutral")
+            self.all_btn.setEnabled(False)
+            self.focus_ch_btn.setText("放大 CH01")
+        else:
+            self.view_pill.set_status(f"单通道放大 · CH{ch + 1:02d}", "accent")
+            self.all_btn.setEnabled(True)
+            self.focus_ch_btn.setText(f"CH{ch + 1:02d}")
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        for sig, slot in (
+            (self._source.batch_appended, self._on_batch),
+            (self._source.cleared, self.monitor.clear),
+            (self._source.sample_rate_changed, self.monitor.set_sample_rate),
+        ):
+            try:
+                sig.disconnect(slot)
+            except RuntimeError:
+                pass
+        self.monitor.stop()
+        self.closed.emit()
+        super().closeEvent(event)
+
+
 class EmgMainWindow(QMainWindow):
     """Native workbench with aspect-fitted video, scaled EMG, and on-demand drawer."""
 
@@ -113,6 +208,7 @@ class EmgMainWindow(QMainWindow):
         self.close_deferred = False
         self._focus_target = "none"
         self._drawer_overlay = False
+        self._emg_zoom_dialog: EmgZoomDialog | None = None
         self.setWindowTitle(f"EMG Desktop Acquisition Client v{__version__}")
         self.setMinimumSize(960, 600)
         self.resize(1380, 840)
@@ -282,6 +378,11 @@ class EmgMainWindow(QMainWindow):
         wf_header.addWidget(_label("EMG 波形", "monitorTitle"))
         wf_header.addWidget(_label("16 通道", "muted"))
         wf_header.addStretch(1)
+        self.emg_popout_button = QPushButton("放大窗口")
+        self.emg_popout_button.setProperty("role", "ghost")
+        self.emg_popout_button.setToolTip("打开独立可最大化 EMG 放大窗口（不遮挡右侧摄像头画面）")
+        self.emg_popout_button.clicked.connect(self.open_emg_zoom_dialog)
+        wf_header.addWidget(self.emg_popout_button)
         self.emg_focus_button = QPushButton("聚焦波形")
         self.emg_focus_button.setProperty("role", "ghost")
         self.emg_focus_button.setCheckable(True)
@@ -573,6 +674,26 @@ class EmgMainWindow(QMainWindow):
         state_lbl = "采集中" if self.camera_monitor.camera_state == "streaming" else "预览"
         self.camera_res_label.setText(f"{width}×{height} · {state_lbl}")
 
+    def open_emg_zoom_dialog(self, channel: int | None = None) -> EmgZoomDialog:
+        """Open or focus the standalone maximizable EMG monitor window."""
+        if self._emg_zoom_dialog is None:
+            dlg = EmgZoomDialog(self.waveform_monitor, self)
+            apply_widget_theme(dlg, self.config.gui.theme)
+            dlg.closed.connect(self._on_emg_zoom_closed)
+            self._emg_zoom_dialog = dlg
+        if channel is not None:
+            self._emg_zoom_dialog.monitor.set_focused_channel(channel)
+        self._emg_zoom_dialog.show()
+        self._emg_zoom_dialog.raise_()
+        self._emg_zoom_dialog.activateWindow()
+        return self._emg_zoom_dialog
+
+    def _on_emg_zoom_closed(self) -> None:
+        dlg = self._emg_zoom_dialog
+        self._emg_zoom_dialog = None
+        if dlg is not None:
+            dlg.deleteLater()
+
     def apply_theme(self, theme: str) -> None:
         if theme not in ("light", "dark"):
             raise ConfigValidationError(f"Unknown GUI theme {theme!r}")
@@ -580,6 +701,9 @@ class EmgMainWindow(QMainWindow):
         apply_widget_theme(self, theme)
         self.camera_monitor.set_theme(theme)
         self.waveform_monitor.set_theme(theme)
+        if self._emg_zoom_dialog is not None:
+            apply_widget_theme(self._emg_zoom_dialog, theme)
+            self._emg_zoom_dialog.monitor.set_theme(theme)
         self.theme_button.setText("深色主题" if theme == "light" else "浅色主题")
 
     def closeEvent(self, event: QCloseEvent) -> None:
@@ -587,6 +711,8 @@ class EmgMainWindow(QMainWindow):
         if self.close_deferred:
             event.ignore()
         else:
+            if self._emg_zoom_dialog is not None:
+                self._emg_zoom_dialog.close()
             self.session_panel.shutdown()
             super().closeEvent(event)
 

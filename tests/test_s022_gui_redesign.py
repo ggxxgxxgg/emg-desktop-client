@@ -11,7 +11,7 @@ from zipfile import ZipFile
 import httpx
 import numpy as np
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -394,3 +394,65 @@ def test_ble_scan_dialog_unnamed_filter_and_diagnostics(
     dialog.copy_path_button.click()
     assert QApplication.clipboard().text() == "/tmp/scan/report.json"
     dialog.hide()
+
+
+def test_emg_gain_zoom_channel_step_double_click_and_popout(
+    workbench: EmgMainWindow, qapp: QApplication
+) -> None:
+    wf = workbench.waveform_monitor
+    for i in range(3):
+        wf.append_batch(_emg_batch(i * 2000, 2000, amp=120.0))
+    wf._paint_if_needed()
+    qapp.processEvents()
+
+    # Amplitude gain zoom tightens/expands both all-channel and single-channel view
+    assert not wf.auto_scale_button.isEnabled()
+    wf.zoom_in_button.click()
+    assert wf._fixed_scale is not None
+    zoomed_in = wf._fixed_scale
+    assert wf.auto_scale_button.isEnabled()
+    wf.zoom_in_button.click()
+    assert wf._fixed_scale < zoomed_in
+    wf.zoom_out_button.click()
+    assert wf._fixed_scale == zoomed_in
+    wf.auto_scale_button.click()
+    assert wf._fixed_scale is None
+
+    # Finer time window (0.5s) stretches waveform horizontally without shrinking history
+    assert wf.window_combo.findData(0.5) >= 0
+    wf.window_combo.setCurrentIndex(wf.window_combo.findData(0.5))
+    assert wf._visible_count() == 1000
+    assert wf.sample_count == 6000
+
+    # Double-clicking any channel row zooms into that channel; prev/next steps cleanly
+    canvas = wf.canvas
+    target_pos = QPoint(canvas.width() // 2, max(20, canvas.height() // 4))
+    QTest.mouseDClick(canvas, Qt.MouseButton.LeftButton, pos=target_pos)
+    qapp.processEvents()
+    assert wf.focused_channel is not None
+    ch0 = wf.focused_channel
+    assert wf.next_channel_button.isVisible()
+    wf.next_channel_button.click()
+    assert wf.focused_channel == (ch0 + 1) % wf.channels
+    wf.prev_channel_button.click()
+    assert wf.focused_channel == ch0
+
+    # Left gutter single click restores all 16 channels
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=QPoint(18, canvas.height() // 2))
+    qapp.processEvents()
+    assert wf.focused_channel is None
+
+    # Standalone zoom window mirrors existing + live batches and syncs theme cleanly
+    dlg = workbench.open_emg_zoom_dialog()
+    qapp.processEvents()
+    assert dlg.monitor.sample_count == wf.sample_count
+    wf.append_batch(_emg_batch(6000, 2000, amp=140.0))
+    qapp.processEvents()
+    assert dlg.monitor.sample_count == wf.sample_count
+    workbench.apply_theme("dark")
+    assert dlg.monitor._theme == "dark"
+    dlg.monitor.set_focused_channel(4)
+    assert "CH05" in dlg.view_pill.text()
+    dlg.close()
+    qapp.processEvents()
+    assert workbench._emg_zoom_dialog is None

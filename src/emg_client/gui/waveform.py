@@ -6,13 +6,14 @@ import math
 import time
 
 import numpy as np
-from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen, QPolygonF
+from PySide6.QtCore import QLineF, QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen, QPolygonF, QWheelEvent
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -20,10 +21,12 @@ from PySide6.QtWidgets import (
 from emg_client.emg.contracts import BleConstants, EmgBatch
 from emg_client.gui.theme import get_theme_tokens
 
-_LEFT_GUTTER_PX = 54
+_LEFT_GUTTER_PX = 56
 _RIGHT_PAD_PX = 10
 _TOP_PAD_PX = 8
 _BOTTOM_AXIS_PX = 24
+_UV_SCALE_STEPS = (10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0)
+_NORM_SCALE_STEPS = (0.1, 0.25, 0.5, 1.0, 2.0, 4.0)
 
 
 def _nice_scale(raw_max: float) -> float:
@@ -50,6 +53,9 @@ class EmgWaveformMonitor(QWidget):
     """Display a rolling raw or filtered waveform without dropping narrow peaks."""
 
     channel_focus_changed = Signal(object)
+    batch_appended = Signal(object, int)
+    cleared = Signal()
+    sample_rate_changed = Signal(int)
 
     def __init__(
         self,
@@ -84,6 +90,7 @@ class EmgWaveformMonitor(QWidget):
         self._view_seconds: float | None = None
         self._fixed_scale: float | None = None
         self._focused_channel: int | None = None
+        self._hovered_channel: int | None = None
         self._signal_normalized = False
         self._acquisition_active = False
         self._has_received_data = False
@@ -101,7 +108,7 @@ class EmgWaveformMonitor(QWidget):
 
         self.window_combo = QComboBox(self)
         self.window_combo.setAccessibleName("波形时间窗")
-        for seconds in (6.0, 4.0, 2.0):
+        for seconds in (6.0, 4.0, 2.0, 1.0, 0.5):
             if seconds <= self.history_seconds + 1e-6 or seconds == 6.0:
                 label = f"{seconds:g} 秒"
                 data = None if seconds >= self.history_seconds else seconds
@@ -112,14 +119,41 @@ class EmgWaveformMonitor(QWidget):
         self.scale_combo.setAccessibleName("波形幅度刻度")
         for label, value in (
             ("自动幅度", None),
+            ("±10 µV", 10.0),
+            ("±25 µV", 25.0),
+            ("±50 µV", 50.0),
             ("±100 µV", 100.0),
             ("±250 µV", 250.0),
             ("±500 µV", 500.0),
             ("±1000 µV", 1000.0),
+            ("±2000 µV", 2000.0),
+            ("±0.25 (归一化)", 0.25),
+            ("±0.5 (归一化)", 0.5),
+            ("±1.0 (归一化)", 1.0),
             ("±2.0 (归一化)", 2.0),
         ):
             self.scale_combo.addItem(label, userData=value)
         self.scale_combo.currentIndexChanged.connect(self._scale_changed)
+
+        self.zoom_out_button = QPushButton("－", self)
+        self.zoom_out_button.setProperty("role", "compactGhost")
+        self.zoom_out_button.setFixedWidth(28)
+        self.zoom_out_button.setAccessibleName("缩小波形幅度")
+        self.zoom_out_button.setToolTip("缩小波幅（增大显示量程，支持全通道与单通道；Ctrl+滚轮下）")
+        self.zoom_out_button.clicked.connect(self.zoom_scale_out)
+
+        self.zoom_in_button = QPushButton("＋", self)
+        self.zoom_in_button.setProperty("role", "compactGhost")
+        self.zoom_in_button.setFixedWidth(28)
+        self.zoom_in_button.setAccessibleName("放大波形幅度")
+        self.zoom_in_button.setToolTip("放大波幅（提高显示灵敏度，支持全通道与单通道；Ctrl+滚轮上）")
+        self.zoom_in_button.clicked.connect(self.zoom_scale_in)
+
+        self.auto_scale_button = QPushButton("自动", self)
+        self.auto_scale_button.setProperty("role", "compactGhost")
+        self.auto_scale_button.setEnabled(False)
+        self.auto_scale_button.setToolTip("恢复自适应幅度刻度")
+        self.auto_scale_button.clicked.connect(lambda: self.set_fixed_scale(None))
 
         self.channel_combo = QComboBox(self)
         self.channel_combo.setAccessibleName("波形通道聚焦")
@@ -128,10 +162,30 @@ class EmgWaveformMonitor(QWidget):
             self.channel_combo.addItem(f"CH{ch + 1:02d}", userData=ch)
         self.channel_combo.currentIndexChanged.connect(self._channel_changed)
 
+        self.prev_channel_button = QPushButton("◀", self)
+        self.prev_channel_button.setProperty("role", "compactGhost")
+        self.prev_channel_button.setFixedWidth(28)
+        self.prev_channel_button.setAccessibleName("上一通道")
+        self.prev_channel_button.setToolTip("查看上一通道")
+        self.prev_channel_button.hide()
+        self.prev_channel_button.clicked.connect(lambda: self.step_focused_channel(-1))
+
+        self.next_channel_button = QPushButton("▶", self)
+        self.next_channel_button.setProperty("role", "compactGhost")
+        self.next_channel_button.setFixedWidth(28)
+        self.next_channel_button.setAccessibleName("下一通道")
+        self.next_channel_button.setToolTip("查看下一通道")
+        self.next_channel_button.hide()
+        self.next_channel_button.clicked.connect(lambda: self.step_focused_channel(1))
+
         self.all_channels_button = QPushButton("返回 16 通道", self)
         self.all_channels_button.setProperty("role", "ghost")
         self.all_channels_button.hide()
         self.all_channels_button.clicked.connect(lambda: self.set_focused_channel(None))
+
+        self.hint_label = QLabel("点左侧 CHxx 或双击波形放大单通道 · ＋/－缩放波幅", self)
+        self.hint_label.setProperty("role", "caption")
+        self.hint_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
         self.scale_label = QLabel("单位 µV", self)
         self.scale_label.setProperty("role", "muted")
@@ -146,10 +200,27 @@ class EmgWaveformMonitor(QWidget):
         controls.addWidget(display_lbl)
         controls.addWidget(self.mode_combo)
         controls.addWidget(self.window_combo)
+        scale_lbl = QLabel("幅度", self)
+        scale_lbl.setProperty("role", "caption")
+        controls.addWidget(scale_lbl)
         controls.addWidget(self.scale_combo)
-        controls.addWidget(self.channel_combo)
-        controls.addWidget(self.all_channels_button)
+        controls.addWidget(self.zoom_out_button)
+        controls.addWidget(self.zoom_in_button)
+        controls.addWidget(self.auto_scale_button)
         controls.addStretch(1)
+
+        channel_row = QHBoxLayout()
+        channel_row.setContentsMargins(0, 0, 0, 4)
+        channel_row.setSpacing(6)
+        ch_lbl = QLabel("通道", self)
+        ch_lbl.setProperty("role", "caption")
+        channel_row.addWidget(ch_lbl)
+        channel_row.addWidget(self.channel_combo)
+        channel_row.addWidget(self.prev_channel_button)
+        channel_row.addWidget(self.next_channel_button)
+        channel_row.addWidget(self.all_channels_button)
+        channel_row.addWidget(self.hint_label)
+        channel_row.addStretch(1)
 
         meta_row = QHBoxLayout()
         meta_row.setContentsMargins(0, 0, 0, 4)
@@ -163,6 +234,7 @@ class EmgWaveformMonitor(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addLayout(controls)
+        layout.addLayout(channel_row)
         layout.addLayout(meta_row)
         layout.addWidget(self.canvas, 1)
 
@@ -213,6 +285,48 @@ class EmgWaveformMonitor(QWidget):
         """Stop the GUI timer without affecting sample acquisition."""
         self._timer.stop()
 
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._refresh_hint_visibility()
+
+    def _refresh_hint_visibility(self) -> None:
+        self.hint_label.setVisible(self._focused_channel is None and self.width() >= 520)
+
+    def _scale_steps(self) -> tuple[float, ...]:
+        return _NORM_SCALE_STEPS if self.current_unit == "归一化" else _UV_SCALE_STEPS
+
+    def _effective_scale(self) -> float:
+        if self._fixed_scale is not None:
+            return self._fixed_scale
+        if self._last_scale_value > 0:
+            return self._last_scale_value
+        return 1.0 if self.current_unit == "归一化" else 250.0
+
+    def zoom_scale_in(self) -> float:
+        """Halve/tighten amplitude range (magnify signal peaks)."""
+        current = self._effective_scale()
+        steps = self._scale_steps()
+        smaller = [s for s in steps if s < current * 0.99]
+        target = smaller[-1] if smaller else steps[0]
+        self.set_fixed_scale(target)
+        return target
+
+    def zoom_scale_out(self) -> float:
+        """Expand amplitude range (shrink tall peaks to fit)."""
+        current = self._effective_scale()
+        steps = self._scale_steps()
+        larger = [s for s in steps if s > current * 1.01]
+        target = larger[0] if larger else steps[-1]
+        self.set_fixed_scale(target)
+        return target
+
+    def step_focused_channel(self, delta: int) -> None:
+        """Cycle through channels in single-channel magnified view."""
+        if self._focused_channel is None:
+            self.set_focused_channel(0 if delta >= 0 else self.channels - 1)
+            return
+        self.set_focused_channel((self._focused_channel + delta) % self.channels)
+
     def set_sample_rate(self, sample_rate_hz: int) -> None:
         if sample_rate_hz <= 0:
             raise ValueError("sample rate must be positive")
@@ -242,6 +356,7 @@ class EmgWaveformMonitor(QWidget):
                 self._warmup[:keep] = warmup[-keep:]
         self._refresh_meta_labels()
         self._dirty = True
+        self.sample_rate_changed.emit(self.sample_rate_hz)
 
     def set_display_mode(self, mode: str) -> None:
         if mode not in {"raw", "filtered"}:
@@ -249,17 +364,35 @@ class EmgWaveformMonitor(QWidget):
         self._display_mode = mode
         index = self.mode_combo.findData(mode)
         if index >= 0 and self.mode_combo.currentIndex() != index:
-            self.mode_combo.setCurrentIndex(index)
+            with QSignalBlocker(self.mode_combo):
+                self.mode_combo.setCurrentIndex(index)
         self._refresh_meta_labels()
         self._dirty = True
 
     def set_view_seconds(self, seconds: float | None) -> None:
         self._view_seconds = None if seconds is None else max(0.1, float(seconds))
+        target = (
+            None
+            if self._view_seconds is None or self._view_seconds >= self.history_seconds
+            else self._view_seconds
+        )
+        idx = self.window_combo.findData(target)
+        if idx >= 0 and self.window_combo.currentIndex() != idx:
+            with QSignalBlocker(self.window_combo):
+                self.window_combo.setCurrentIndex(idx)
         self._refresh_meta_labels()
         self._dirty = True
 
     def set_fixed_scale(self, scale: float | None) -> None:
         self._fixed_scale = None if scale is None else max(1e-6, float(scale))
+        self.auto_scale_button.setEnabled(self._fixed_scale is not None)
+        with QSignalBlocker(self.scale_combo):
+            if self._fixed_scale is None:
+                self.scale_combo.setCurrentIndex(0)
+            else:
+                idx = self.scale_combo.findData(self._fixed_scale)
+                if idx >= 0:
+                    self.scale_combo.setCurrentIndex(idx)
         self._refresh_meta_labels()
         self._dirty = True
 
@@ -269,10 +402,46 @@ class EmgWaveformMonitor(QWidget):
         self._focused_channel = channel
         idx = self.channel_combo.findData(channel)
         if idx >= 0 and self.channel_combo.currentIndex() != idx:
-            self.channel_combo.setCurrentIndex(idx)
-        self.all_channels_button.setVisible(channel is not None)
+            with QSignalBlocker(self.channel_combo):
+                self.channel_combo.setCurrentIndex(idx)
+        focused = channel is not None
+        self.prev_channel_button.setVisible(focused)
+        self.next_channel_button.setVisible(focused)
+        self.all_channels_button.setVisible(focused)
+        self._refresh_hint_visibility()
+        self._refresh_meta_labels()
         self.channel_focus_changed.emit(channel)
         self._dirty = True
+
+    def sync_from(self, source: EmgWaveformMonitor) -> None:
+        """Copy buffer history and current display settings from another monitor."""
+        if source is self:
+            return
+        self.set_sample_rate(source.sample_rate_hz)
+        ordered = source._ordered_indices()
+        keep = min(ordered.size, self.capacity)
+        self.clear()
+        if keep:
+            tail = ordered[-keep:]
+            self._raw[:keep] = source._raw[tail]
+            self._filtered[:keep] = source._filtered[tail]
+            self._seq[:keep] = source._seq[tail]
+            self._break_before[:keep] = source._break_before[tail]
+            self._warmup[:keep] = source._warmup[tail]
+            self._count = keep
+            self._head = keep % self.capacity
+            self._next_seq = source._next_seq
+            self._has_received_data = source._has_received_data
+        self.set_theme(source._theme)
+        self.set_signal_normalized(source._signal_normalized)
+        self.set_acquisition_active(source._acquisition_active)
+        self.set_display_mode(source._display_mode)
+        self.set_view_seconds(source._view_seconds)
+        self.set_fixed_scale(source._fixed_scale)
+        self.set_focused_channel(source._focused_channel)
+        self._refresh_meta_labels()
+        self._dirty = True
+        self.canvas.update()
 
     def _mode_changed(self, index: int) -> None:
         self._display_mode = str(self.mode_combo.itemData(index))
@@ -330,6 +499,7 @@ class EmgWaveformMonitor(QWidget):
         self._count = min(self.capacity, self._count + size)
         self._refresh_meta_labels()
         self._dirty = True
+        self.batch_appended.emit(batch, int(warmup_samples))
 
     def clear(self) -> None:
         self._head = 0
@@ -340,6 +510,7 @@ class EmgWaveformMonitor(QWidget):
         self._dirty = True
         self._refresh_meta_labels()
         self.canvas.update()
+        self.cleared.emit()
 
     def _refresh_meta_labels(self) -> None:
         if not self._count:
@@ -351,14 +522,21 @@ class EmgWaveformMonitor(QWidget):
         self.sample_label.setText(
             f"{state} · {self.sample_rate_hz} Hz · {duration_s:.1f} s ({self._count:,} 样本)"
         )
+        view_tag = (
+            f"CH{self._focused_channel + 1:02d} · "
+            if self._focused_channel is not None
+            else f"{self.channels} 通道 · "
+        )
         if self._fixed_scale is not None:
-            self.scale_label.setText(f"固定 {_format_scale(self._fixed_scale, self.current_unit)}")
+            self.scale_label.setText(
+                f"{view_tag}固定 {_format_scale(self._fixed_scale, self.current_unit)}"
+            )
         elif self._last_scale_value > 0:
             self.scale_label.setText(
-                f"自动 {_format_scale(self._last_scale_value, self.current_unit)}"
+                f"{view_tag}自动 {_format_scale(self._last_scale_value, self.current_unit)}"
             )
         else:
-            self.scale_label.setText(f"自动 · {self.current_unit}")
+            self.scale_label.setText(f"{view_tag}自动 · {self.current_unit}")
 
     def _ordered_indices(self) -> np.ndarray:
         start = (self._head - self._count) % self.capacity
@@ -432,6 +610,7 @@ class EmgWaveformMonitor(QWidget):
         wave = QColor(tokens["signal"])
         warning_color = QColor(tokens["warning"])
         accent_color = QColor(tokens["accent"])
+        accent_soft = QColor(tokens["accent_soft"])
 
         painter.fillRect(0, 0, width, height, surface)
 
@@ -524,8 +703,15 @@ class EmgWaveformMonitor(QWidget):
             bottom = top + row_height
             center = (top + bottom) / 2.0
             half_height = max(2.0, row_height * (0.42 if row_count == 1 else 0.39))
+            hovered = row_count > 1 and self._hovered_channel == channel
 
-            if idx % 2 == 1 and row_count > 1:
+            if hovered:
+                hover_bg = QColor(accent_soft)
+                hover_bg.setAlpha(145)
+                painter.fillRect(
+                    QRectF(plot_x0 + 2, top, max(1.0, plot_w - 4), row_height), hover_bg
+                )
+            elif idx % 2 == 1 and row_count > 1:
                 painter.fillRect(
                     QRectF(plot_x0 + 2, top, max(1.0, plot_w - 4), row_height), surface
                 )
@@ -617,13 +803,26 @@ class EmgWaveformMonitor(QWidget):
                             ]
                         )
 
-            # Channel label in dedicated left gutter
+            # Clickable channel pill in dedicated left gutter
+            chip_w = max(24.0, plot_x0 - 8.0)
+            chip_h = 22.0 if row_count == 1 else min(max(13.0, row_height - 3.0), 20.0)
+            chip_y = (
+                center - chip_h / 2.0
+                if row_count > 1
+                else max(top + 22.0, min(bottom - 24.0 - chip_h, center - chip_h / 2.0))
+            )
+            chip_rect = QRectF(3.0, chip_y, chip_w, chip_h)
+            is_active = row_count == 1 or hovered
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(QPen(accent_color if is_active else grid_color, 1))
+            painter.setBrush(accent_soft if is_active else surface)
+            painter.drawRoundedRect(chip_rect, 5, 5)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(accent_color if row_count == 1 else text_color)
-            label_rect = QRectF(4, top, plot_x0 - 10, row_height)
+            painter.setPen(accent_color if is_active else text_color)
             painter.drawText(
-                label_rect,
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                chip_rect,
+                Qt.AlignmentFlag.AlignCenter,
                 f"CH{channel + 1:02d}",
             )
             if row_count == 1:
@@ -731,24 +930,79 @@ class _WaveformCanvas(QWidget):
         super().__init__(monitor)
         self.monitor = monitor
         self.setMinimumHeight(200)
-        self.setToolTip("点击左侧通道号 (CH01..CH16) 可单通道放大查看，再次点击恢复")
+        self.setMouseTracking(True)
+        self.setToolTip(
+            "点击左侧 CH01..CH16 或双击行放大单通道（再点恢复）；Ctrl+滚轮缩放波幅"
+        )
+
+    def _hit_test(self, x: float, y: float) -> tuple[bool, int | None]:
+        plot_x0 = min(_LEFT_GUTTER_PX, max(36, self.width() // 7))
+        inner_y0 = _TOP_PAD_PX + 3.0
+        inner_h = max(24.0, self.height() - _TOP_PAD_PX - _BOTTOM_AXIS_PX - 6.0)
+        if not (inner_y0 <= y <= inner_y0 + inner_h):
+            return False, None
+        in_gutter = x <= plot_x0
+        if self.monitor.focused_channel is not None:
+            return in_gutter, self.monitor.focused_channel
+        row = int((y - inner_y0) / max(1.0, inner_h / self.monitor.channels))
+        if 0 <= row < self.monitor.channels:
+            return in_gutter, row
+        return False, None
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self.monitor.sample_count > 0:
+            in_gutter, row = self._hit_test(event.position().x(), event.position().y())
+            new_hover = row if (row is not None and self.monitor.focused_channel is None) else None
+            if new_hover != self.monitor._hovered_channel:
+                self.monitor._hovered_channel = new_hover
+                self.update()
+            if in_gutter or (self.monitor.focused_channel is None and row is not None):
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self.unsetCursor()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self.monitor._hovered_channel is not None:
+            self.monitor._hovered_channel = None
+            self.update()
+        self.unsetCursor()
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and self.monitor.sample_count > 0:
-            x = event.position().x()
-            y = event.position().y()
-            plot_x0 = min(_LEFT_GUTTER_PX, max(36, self.width() // 7))
-            plot_h = max(32, self.height() - _TOP_PAD_PX - _BOTTOM_AXIS_PX)
-            if x <= plot_x0 and _TOP_PAD_PX <= y <= _TOP_PAD_PX + plot_h:
+            in_gutter, row = self._hit_test(event.position().x(), event.position().y())
+            if in_gutter and row is not None:
                 if self.monitor.focused_channel is not None:
                     self.monitor.set_focused_channel(None)
                 else:
-                    row = int((y - _TOP_PAD_PX) / max(1.0, plot_h / self.monitor.channels))
-                    if 0 <= row < self.monitor.channels:
-                        self.monitor.set_focused_channel(row)
+                    self.monitor.set_focused_channel(row)
                 event.accept()
                 return
         super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self.monitor.sample_count > 0:
+            _in_gutter, row = self._hit_test(event.position().x(), event.position().y())
+            if row is not None:
+                if self.monitor.focused_channel is not None:
+                    self.monitor.set_focused_channel(None)
+                else:
+                    self.monitor.set_focused_channel(row)
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta > 0:
+                self.monitor.zoom_scale_in()
+            elif delta < 0:
+                self.monitor.zoom_scale_out()
+            event.accept()
+            return
+        super().wheelEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         del event
