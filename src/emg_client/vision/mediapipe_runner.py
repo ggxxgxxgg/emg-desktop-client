@@ -21,6 +21,7 @@ from emg_client.vision.augmentation_hook import (
     NoOpAugmentationHook,
     apply_continuous_hook_if_enabled,
 )
+from emg_client.vision.capture import RgbFrameTransform
 from emg_client.vision.contracts import (
     HAND_LANDMARK_COUNT,
     HandLandmarkFrame,
@@ -244,7 +245,13 @@ class MediaPipeTasksBackend(LandmarkDetectorBackend):
             safe_ts_ms = max(int(timestamp_ms), self._last_timestamp_ms + 1)
             self._last_timestamp_ms = safe_ts_ms
 
-            rgb = frame.frame_rgb
+            rgb = frame.pixels
+            if frame.pixel_format == "BGR":
+                import cv2
+
+                rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+            elif frame.pixel_format != "RGB":
+                raise ValueError(f"Unsupported inference pixel format: {frame.pixel_format}")
             if not rgb.flags["C_CONTIGUOUS"] or rgb.dtype != np.uint8:
                 rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
 
@@ -424,6 +431,10 @@ class MediaPipeHandRunner:
 
         self._gate_lock = threading.Lock()
         self._pending_frame: VisionFramePacket | None = None
+        self._active_frame: VisionFramePacket | None = None
+        self._rgb_slots = [RgbFrameTransform(), RgbFrameTransform()]
+        self.inference_max_width = 640
+        self.inference_max_height = 640
         self._frame_ready_event = threading.Event()
         self._idle_event = threading.Event()
         self._idle_event.set()
@@ -535,7 +546,15 @@ class MediaPipeHandRunner:
         with self._gate_lock:
             if self._pending_frame is not None:
                 overwrote_pending = True
-            self._pending_frame = frame
+            # The worker exclusively holds one RGB slot; the other can replace
+            # pending frames indefinitely without touching in-flight pixels.
+            transform = next(
+                slot for slot in self._rgb_slots
+                if self._active_frame is None or slot._rgb is not self._active_frame.pixels
+            )
+            self._pending_frame = transform.convert(
+                frame, self.inference_max_width, self.inference_max_height,
+            )
             self._idle_event.clear()
             self._frame_ready_event.set()
 
@@ -625,6 +644,7 @@ class MediaPipeHandRunner:
                         self._idle_event.set()
                         break
                     self._in_flight = True
+                    self._active_frame = frame
 
                 try:
                     self.infer_frame(frame)
@@ -633,6 +653,7 @@ class MediaPipeHandRunner:
                         self._inference_errors += 1
                 finally:
                     with self._gate_lock:
+                        self._active_frame = None
                         if self._pending_frame is None:
                             self._in_flight = False
                             self._idle_event.set()

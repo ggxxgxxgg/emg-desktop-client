@@ -22,6 +22,7 @@ from emg_client.vision.mediapipe_runner import (
     MediaPipeHandRunner,
 )
 from emg_client.vision.video_recorder import (
+    RAW_BGR_MAGIC,
     RAW_FALLBACK_HEADER_STRUCT,
     RAW_FALLBACK_MAGIC,
     FrameTimestampRecord,
@@ -50,7 +51,7 @@ def iter_recorded_video_frames(
             if len(header_bytes) != RAW_FALLBACK_HEADER_STRUCT.size:
                 raise ValueError(f"Truncated rawframes header in {v_path}")
             magic, width, height, channels = RAW_FALLBACK_HEADER_STRUCT.unpack(header_bytes)
-            if magic != RAW_FALLBACK_MAGIC or channels != 3:
+            if magic not in (RAW_FALLBACK_MAGIC, RAW_BGR_MAGIC) or channels != 3:
                 raise ValueError(f"Invalid rawframes header in {v_path}: {magic!r}, ch={channels}")
             frame_nbytes = int(width) * int(height) * 3
             reusable_rgb = np.empty((int(height), int(width), 3), dtype=np.uint8)
@@ -67,7 +68,8 @@ def iter_recorded_video_frames(
                     seq_num=rec.seq_num,
                     t_host_mono_ns=rec.t_host_mono_ns,
                     timestamp_s=rec.timestamp_s,
-                    frame_rgb=reusable_rgb,
+                    pixels=reusable_rgb,
+                    pixel_format="BGR" if magic == RAW_BGR_MAGIC else "RGB",
                     width=int(width),
                     height=int(height),
                     synthetic_hand_present=rec.synthetic_hand_present,
@@ -102,7 +104,7 @@ def iter_recorded_video_frames(
                 seq_num=rec.seq_num,
                 t_host_mono_ns=rec.t_host_mono_ns,
                 timestamp_s=rec.timestamp_s,
-                frame_rgb=reusable_rgb_buf,
+                pixels=reusable_rgb_buf,
                 width=w,
                 height=h,
                 synthetic_hand_present=rec.synthetic_hand_present,

@@ -41,6 +41,20 @@ Python 字节写入的原子性；显示覆盖/竞争计数与保存丢样本分
 `P2EmgRuntime` 默认保持逐包输出，可用 `micro_batch_seconds` 显式启用合批。
 生命周期与性能证据见 [S032](../../docs/AI%20dev%20docs/1.0.0/证据/S032/README.md)。
 
+视觉捕获与录像使用原生 BGR；`VisionFramePacket` 通过 `pixels` 和 `pixel_format`
+声明颜色，源帧借用到下一次读取为止。录像复制到专有池，异步推理使用独立的
+在算/待处理 RGB 槽，避免慢推理读取被后续捕获覆盖的像素。默认录像池硬上限
+192 MiB，队满立即计入丢帧；同尺寸跨会话复用，收尾超时保留在写句柄与临时目录。
+MJPEG 使用两个有界 JPEG 编码线程并按帧序封装 AVI（后端不可用时回退平台默认 writer），
+原生分辨率保持，视频文件可能较原后端更大。旧 RAW_RGB 录制仍可回放，新原始降级格式为 RAW_BGR；原视频与时间索引仍在 ZIP 外。
+
+`vision.preview_max_width/height` 默认 `960/540`，
+`vision.inference_max_width/height` 默认 `640/640`，保持宽高比且不放大。
+`idle_preview_fps=30` 只限制待机发布，采集预览不限频；
+`recording_buffer_bytes=201326592` 控制池字节预算。高级值可通过配置 JSON 调整，
+原始录像分辨率由相机协商值决定，预览/推理缩小不改变原视频或原始时间戳。
+离线补算目前仍同步执行；真正多核异步补算与终态交接由下一步 S035 实施。
+
 使用独立环境运行 `make check` 会执行 compileall、ruff、全量 offscreen 测试和
 启动自检。全量测试在 `/dev/video0` 存在时会打开真实相机；本轮仅离线检查时使用
 [交付说明](packaging/README.md#离线验证)中的排除命令。也可以单独查看 JSON 诊断输出。

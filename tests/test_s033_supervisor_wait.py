@@ -107,3 +107,50 @@ def test_ready_and_ping_waits_ignore_unconsumed_gui_channel(tmp_path, monkeypatc
         assert supervisor._vision_gui_queue._reader in calls[-1]
     finally:
         supervisor.shutdown_all()
+
+
+def test_shutdown_retains_exit_signal_when_last_worker_exits_before_wait(tmp_path, monkeypatch):
+    """The process exits between the loop's liveness check and assembling wait handles."""
+    from types import SimpleNamespace
+
+    import emg_client.processes.supervisor as module
+
+    supervisor = ProcessSupervisor(AppConfig(data_root_dir=str(tmp_path)))
+    exit_signal = object()
+    waited = []
+
+    class ExitingProcess:
+        sentinel = exit_signal
+        exitcode = 0
+        alive = True
+
+        def is_alive(self):
+            return self.alive
+
+        def join(self, timeout=None):
+            pass
+
+    process = ExitingProcess()
+    commands = SimpleNamespace(close=lambda: None, cancel_join_thread=lambda: None)
+    supervisor._workers = {
+        Role.P4_STORAGE: SimpleNamespace(role=Role.P4_STORAGE, process=process, cmd_queue=commands),
+    }
+    monkeypatch.setattr(supervisor, "send_command", lambda *_a, **_kw: "stop")
+
+    monkeypatch.setattr(supervisor, "drain_status_events", lambda **_kw: [])
+    original_wait = supervisor._wait_for_activity
+
+    def exit_before_wait(*args, **kwargs):
+        process.alive = False
+        return original_wait(*args, **kwargs)
+
+    monkeypatch.setattr(supervisor, "_wait_for_activity", exit_before_wait)
+
+    def wait(handles, timeout):
+        assert exit_signal in handles, "Lost the last process exit; would wait until deadline"
+        waited.append(handles)
+        return [exit_signal]
+
+    monkeypatch.setattr(module, "wait", wait)
+    assert supervisor.shutdown_all(timeout_sec=60) == {Role.P4_STORAGE: 0}
+    assert len(waited) == 1

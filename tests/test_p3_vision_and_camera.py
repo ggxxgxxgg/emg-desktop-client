@@ -265,7 +265,7 @@ def test_opencv_camera_source_mjpeg_negotiation_and_cross_session_keep_alive() -
             self.grab_calls += 1
             return True
 
-        def read(self) -> tuple[bool, np.ndarray]:
+        def retrieve(self) -> tuple[bool, np.ndarray]:
             self.read_calls += 1
             bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
             bgr[:, :, 0] = 10  # B
@@ -308,8 +308,8 @@ def test_opencv_camera_source_mjpeg_negotiation_and_cross_session_keep_alive() -
         pkt = src.read_frame()
         assert pkt is not None
         assert pkt.seq_num == session_idx
-        # Verify BGR -> RGB conversion (R=30, G=20, B=10)
-        assert tuple(int(c) for c in pkt.frame_rgb[0, 0]) == (30, 20, 10)
+        # Native BGR pixels must reach the recorder without a color round trip.
+        assert tuple(int(c) for c in pkt.pixels[0, 0]) == (10, 20, 30)
 
         src.stop_session()
         assert src.is_open is True  # Keep-alive: still open!
@@ -319,8 +319,8 @@ def test_opencv_camera_source_mjpeg_negotiation_and_cross_session_keep_alive() -
 
     assert len(created_captures) == 1
     assert created_captures[0].released is False
-    # Sessions 2 and 3 flushed 1 stale driver frame via grab() without reopening
-    assert created_captures[0].grab_calls == 2
+    # Three captures plus sessions 2 and 3 flushing a stale driver frame
+    assert created_captures[0].grab_calls == 5
 
     src.close()
     assert src.is_open is False
@@ -371,7 +371,7 @@ def test_real_hand_landmarker_model_buffer_loading_and_gpu_fallback_policy() -> 
             seq_num=1,
             t_host_mono_ns=time.monotonic_ns(),
             timestamp_s=1.0,
-            frame_rgb=np.zeros((480, 640, 3), dtype=np.uint8),
+            pixels=np.zeros((480, 640, 3), dtype=np.uint8),
             width=640,
             height=480,
         )
@@ -422,8 +422,8 @@ def test_real_v4l2_2k_usb_camera_mjpeg_and_keep_alive_if_present() -> None:
 
         pkt1 = src.read_frame()
         assert pkt1 is not None
-        assert pkt1.frame_rgb.shape == (1080, 1920, 3)
-        assert pkt1.frame_rgb.dtype == np.uint8
+        assert pkt1.pixels.shape == (1080, 1920, 3)
+        assert pkt1.pixels.dtype == np.uint8
 
         src.stop_session()
         assert src.is_open is True
@@ -517,7 +517,7 @@ def test_120hz_synthetic_capture_decoupled_from_100ms_no_hand_inference_spike() 
                 assert latest_preview is not None
                 hdr, preview_img = latest_preview
                 assert hdr.seq_num == expected_seq
-                assert int(preview_img[0, 0, 0]) == (expected_seq & 0xFF)
+                assert int(preview_img[0, 0, 2]) == (expected_seq & 0xFF)
 
                 # Pace at ~2ms/frame (500Hz burst) so several frames arrive during each 100ms spike
                 time.sleep(0.002)

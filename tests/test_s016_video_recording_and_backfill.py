@@ -110,7 +110,7 @@ def test_streaming_video_recorder_partial_staging_atomic_finalize_and_conservati
         width=320,
         height=240,
         target_fps=60.0,
-        realtime_pacing=False,
+        realtime_pacing=True,
         no_hand_every_n=4,
     )
     source.start_session()
@@ -213,7 +213,7 @@ def test_streaming_video_recorder_codec_fallback_and_rawframes_backfill(
             assert recorder.submit_frame(pkt) is True
 
         rec_summary = recorder.stop_and_finalize()
-        assert rec_summary.codec_fourcc == "RAW_RGB"
+        assert rec_summary.codec_fourcc == "RAW_BGR"
         assert rec_summary.container_ext == ".rawframes"
         assert rec_summary.written_frames == 15
         assert rec_summary.dropped_frames == 0

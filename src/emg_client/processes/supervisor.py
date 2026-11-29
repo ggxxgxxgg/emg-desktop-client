@@ -193,6 +193,7 @@ class ProcessSupervisor:
 
     def _wait_for_activity(
         self, deadline: float, *, discard_data: bool = False, discard_gui: bool = False,
+        sentinels: list[Any] | None = None,
     ) -> None:
         readers = [self._status_queue._reader]
         if discard_data:
@@ -200,7 +201,8 @@ class ProcessSupervisor:
         if discard_gui:
             readers.append(self._vision_gui_queue._reader)
         # A finished sentinel is permanently ready; never wait on it again.
-        readers += [w.process.sentinel for w in self._workers.values() if w.process.is_alive()]
+        readers += (sentinels if sentinels is not None else
+                    [w.process.sentinel for w in self._workers.values() if w.process.is_alive()])
         wait(readers, timeout=max(0.0, deadline - time.monotonic()))
 
     @staticmethod
@@ -383,15 +385,21 @@ class ProcessSupervisor:
                 self._discard_queue_bytes(self._vision_data_queue)
 
         def finish_phase(workers: list[ManagedWorker]) -> None:
-            while any(w.process.is_alive() for w in workers):
+            while True:
+                active = [w for w in workers if w.process.is_alive()]
+                if not active:
+                    break
+                # Capture before draining/checking again. If the final process exits
+                # now, its latched sentinel must still wake wait (not disappear from
+                # a freshly filtered list, leaving only empty queues until timeout).
+                sentinels = [w.process.sentinel for w in active]
                 drain()
                 if time.monotonic() >= deadline:
                     break
-                if any(w.process.is_alive() for w in workers):
-                    self._wait_for_activity(
-                        deadline, discard_data=storage is None or not storage.process.is_alive(),
-                        discard_gui=True,
-                    )
+                self._wait_for_activity(
+                    deadline, discard_data=storage is None or not storage.process.is_alive(),
+                    discard_gui=True, sentinels=sentinels,
+                )
             for worker in workers:
                 if worker.process.is_alive():
                     worker.process.terminate()

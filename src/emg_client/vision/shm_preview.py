@@ -118,6 +118,11 @@ class SharedMemoryPreviewWriter:
             create=True,
             size=self._total_size,
         )
+        self._slot_views = [
+            np.ndarray((self._height, self._width, self._channels), dtype=np.uint8,
+                       buffer=self._shm.buf, offset=SHM_HEADER_SIZE + i * self._slot_bytes)
+            for i in range(2)
+        ]
         self._active_slot = 0
         self._seq_num = 0
         self._published_count = 0
@@ -219,7 +224,6 @@ class SharedMemoryPreviewWriter:
             src = np.ascontiguousarray(src, dtype=np.uint8)
 
         next_slot = 0 if self._published_count == 0 else (1 - self._active_slot)
-        slot_offset = SHM_HEADER_SIZE + next_slot * self._slot_bytes
 
         next_seq = (self._seq_num + 1) if seq_num is None else int(seq_num)
         if not 0 < next_seq <= _PREVIEW_SEQUENCE_MASK:
@@ -230,14 +234,7 @@ class SharedMemoryPreviewWriter:
         # slot after its next reuse can then reject the torn snapshot.
         struct.pack_into("<Q", self._shm.buf, 8, next_seq | _PREVIEW_WRITE_IN_PROGRESS)
 
-        slot_view = np.ndarray(
-            shape=(self._height, self._width, self._channels),
-            dtype=np.uint8,
-            buffer=self._shm.buf,
-            offset=slot_offset,
-        )
-        np.copyto(slot_view, src)
-        del slot_view
+        np.copyto(self._slot_views[next_slot], src)
 
         header = SharedMemoryPreviewHeader(
             active_slot=next_slot,
@@ -275,6 +272,7 @@ class SharedMemoryPreviewWriter:
 
     def close(self, *, unlink: bool = True) -> None:
         if not self._closed:
+            self._slot_views.clear()
             self._shm.close()
             self._closed = True
         if unlink:
@@ -318,7 +316,9 @@ class SharedMemoryPreviewReader:
             raise RuntimeError("SharedMemoryPreviewReader is closed")
         return _unpack_header_from(self._shm.buf)
 
-    def _copy_slot_frame(self, header: SharedMemoryPreviewHeader) -> np.ndarray:
+    def _copy_slot_frame(
+        self, header: SharedMemoryPreviewHeader, out: np.ndarray | None = None,
+    ) -> np.ndarray:
         slot_offset = SHM_HEADER_SIZE + header.active_slot * header.slot_stride_bytes
         slot_view = np.ndarray(
             shape=(header.height, header.width, header.channels),
@@ -326,7 +326,13 @@ class SharedMemoryPreviewReader:
             buffer=self._shm.buf,
             offset=slot_offset,
         )
-        frame_copy = slot_view.copy()
+        if out is None:
+            frame_copy = slot_view.copy()
+        else:
+            if out.shape != slot_view.shape or out.dtype != np.uint8:
+                raise ValueError("Preview output must match uint8 slot dimensions")
+            np.copyto(out, slot_view)
+            frame_copy = out
         del slot_view
         return frame_copy
 
@@ -334,8 +340,13 @@ class SharedMemoryPreviewReader:
         self,
         *,
         only_if_new: bool = False,
+        out: np.ndarray | None = None,
     ) -> tuple[SharedMemoryPreviewHeader, np.ndarray] | None:
-        """Read the latest published frame from active_slot without blocking or queuing."""
+        """Copy the latest slot; optional caller-owned output may be reused after consumption.
+
+        A failed consistency check can leave out partially overwritten; only use it
+        when a snapshot is returned. Readers never unlink the producer's segment.
+        """
         if self._closed:
             raise RuntimeError("SharedMemoryPreviewReader is closed")
 
@@ -345,13 +356,14 @@ class SharedMemoryPreviewReader:
         for _ in range(3):
             header = self.read_header()
             if header.seq_num & _PREVIEW_WRITE_IN_PROGRESS:
+                time.sleep(0.0002)
                 continue
             if header.seq_num == 0:
                 return None
             if only_if_new and header.seq_num <= self._last_seq_num:
                 return None
 
-            frame = self._copy_slot_frame(header)
+            frame = self._copy_slot_frame(header, out)
             confirmed = self.read_header()
             if (
                 confirmed.seq_num == header.seq_num
@@ -359,6 +371,7 @@ class SharedMemoryPreviewReader:
             ):
                 self._last_seq_num = header.seq_num
                 return header, frame
+            time.sleep(0.0002)
 
         # The producer kept replacing frames throughout each copy. The next
         # readiness notification will retry directly against its latest slot.

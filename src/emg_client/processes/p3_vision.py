@@ -36,6 +36,7 @@ from emg_client.vision.augmentation_hook import (
 )
 from emg_client.vision.capture import (
     CameraFrameSource,
+    RgbFrameTransform,
     build_camera_source_from_config,
 )
 from emg_client.vision.contracts import (
@@ -68,6 +69,7 @@ from emg_client.vision.shm_preview import SharedMemoryPreviewWriter
 from emg_client.vision.time_alignment import EmgTimeAnchorBuffer
 from emg_client.vision.video_recorder import (
     StreamingVideoRecorder,
+    VideoFramePool,
     VideoRecordingSummary,
 )
 
@@ -129,7 +131,7 @@ class P3VisionRuntime:
         idle_cmd_timeout_sec: float = 0.02,
         realtime_synthetic_pacing: bool = True,
         recorder_queue_capacity: int = 64,
-        recorder_block_timeout_s: float = 0.5,
+        recorder_block_timeout_s: float = 0.0,
         collect_backfill_frames_in_memory: bool = True,
         pid: int | None = None,
     ) -> None:
@@ -151,6 +153,10 @@ class P3VisionRuntime:
         self._async_inference = bool(async_inference)
         self._heartbeat_interval_sec = float(heartbeat_interval_sec)
         self._idle_cmd_timeout_sec = float(idle_cmd_timeout_sec)
+        self._preview_transform = RgbFrameTransform()
+        self._sync_inference_transform = RgbFrameTransform()
+        self._last_idle_preview_ns = 0
+        self._recorder_frame_pool: VideoFramePool | None = None
         self._recorder_queue_capacity = int(recorder_queue_capacity)
         self._recorder_block_timeout_s = float(recorder_block_timeout_s)
         self._collect_backfill_frames_in_memory = bool(collect_backfill_frames_in_memory)
@@ -446,8 +452,10 @@ class P3VisionRuntime:
     def _ensure_shm_writer(self, profile: CameraNegotiatedProfile) -> None:
         if not self._enable_shm_preview:
             return
-        w = max(1, profile.actual_width)
-        h = max(1, profile.actual_height)
+        w, h = RgbFrameTransform.dimensions(
+            max(1, profile.actual_width), max(1, profile.actual_height),
+            self._config.vision.preview_max_width, self._config.vision.preview_max_height,
+        )
         if (
             self._shm_writer is not None
             and not self._shm_writer.is_closed
@@ -486,6 +494,14 @@ class P3VisionRuntime:
 
         data_root_dir = Path(str(cmd_payload.get("data_root_dir", self._config.data_root_dir)))
         target_fps = float(profile.actual_fps or self._config.vision.target_fps)
+        pool = self._recorder_frame_pool
+        shape = (max(1, profile.actual_height), max(1, profile.actual_width), 3)
+        if pool is not None and (
+            pool.frames[0].shape != shape
+            or pool.budget_bytes != self._config.vision.recording_buffer_bytes
+        ):
+            self._recorder_frame_pool = None
+            pool = None
         self._video_recorder = StreamingVideoRecorder(
             data_root_dir=data_root_dir,
             session_id=session_id,
@@ -495,7 +511,10 @@ class P3VisionRuntime:
             target_fps=max(1.0, target_fps),
             queue_capacity=self._recorder_queue_capacity,
             block_timeout_s=self._recorder_block_timeout_s,
+            buffer_budget_bytes=self._config.vision.recording_buffer_bytes,
+            frame_pool=pool,
         )
+        self._recorder_frame_pool = self._video_recorder.frame_pool
         self._video_recorder.start()
 
     def run_offline_backfill(
@@ -878,17 +897,31 @@ class P3VisionRuntime:
         if self._video_recorder is not None and self._video_recorder.is_recording:
             self._video_recorder.submit_frame(packet)
 
+        cfg = self._config.vision
+        self._runner.inference_max_width = cfg.inference_max_width
+        self._runner.inference_max_height = cfg.inference_max_height
         if self._async_inference:
             self._runner.submit_frame(packet)
         else:
-            self._runner.infer_frame(packet)
+            self._runner.infer_frame(self._sync_inference_transform.convert(
+                packet, cfg.inference_max_width, cfg.inference_max_height,
+            ))
 
         return packet
 
     def _publish_preview(self, packet: VisionFramePacket) -> None:
         if self._shm_writer is not None and not self._shm_writer.is_closed:
+            if not self._session_active:
+                now = time.monotonic_ns()
+                period = 1_000_000_000 // self._config.vision.idle_preview_fps
+                if now - self._last_idle_preview_ns < period:
+                    return
+                self._last_idle_preview_ns = now
+            preview = self._preview_transform.convert(
+                packet, self._shm_writer.width, self._shm_writer.height,
+            )
             self._shm_writer.publish_frame(
-                packet.frame_rgb,
+                preview.pixels,
                 seq_num=packet.seq_num,
                 timestamp_mono_ns=packet.t_host_mono_ns,
             )
@@ -910,6 +943,7 @@ class P3VisionRuntime:
                    else self._source.start_session())
         self._ensure_shm_writer(profile)
         self._preview_enabled = True
+        self._last_idle_preview_ns = 0
         self._preview_read_failures = 0
         # Success means a usable frame exists, not merely that the OS handle opened.
         packet = self._source.read_frame()

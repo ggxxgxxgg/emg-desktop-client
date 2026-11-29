@@ -46,16 +46,22 @@ class CameraNegotiatedProfile:
 
 @dataclass(slots=True)
 class VisionFramePacket:
-    """Single captured RGB camera frame stamped with host monotonic clock (never UVC PTS)."""
+    """Captured pixels with explicit color order and host observation time (never exposure PTS).
+
+    Source packets borrow their pixels until the next source read. Synchronous consumers
+    finish before that read; asynchronous consumers must copy into an exclusively held
+    slot. Width/height describe these pixels, never an implied sensor resolution.
+    """
 
     camera_id: str
     seq_num: int
     t_host_mono_ns: int
     timestamp_s: float
-    frame_rgb: np.ndarray
+    pixels: np.ndarray
     width: int
     height: int
     synthetic_hand_present: bool | None = None
+    pixel_format: str = "RGB"
 
 
 @dataclass(slots=True)
@@ -182,6 +188,10 @@ class VideoRecordingSummary:
     peak_queue_depth: int
     finalized: bool
     partial_cleaned: bool
+    codec_backend: str = "unknown"
+    buffer_bytes: int = 0
+    buffer_capacity: int = 0
+    buffer_budget_bytes: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

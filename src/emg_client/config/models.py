@@ -95,6 +95,12 @@ class VisionConfig:
     target_fps: int = 60
     prefer_mjpeg: bool = True
     mediapipe_workers: int = 2
+    preview_max_width: int = 960
+    preview_max_height: int = 540
+    inference_max_width: int = 640
+    inference_max_height: int = 640
+    idle_preview_fps: int = 30
+    recording_buffer_bytes: int = 192 * 1024 * 1024
     accelerator_preference: str = "auto"
     model_asset_path: str | None = None
     shm_preview_name: str = "emg_vision_preview_v1"
@@ -122,6 +128,13 @@ class VisionConfig:
             raise ConfigValidationError(
                 f"vision.target_fps must be between 30 and 120 Hz, got {self.target_fps}"
             )
+        for name in ("preview_max_width", "preview_max_height", "inference_max_width",
+                     "inference_max_height", "recording_buffer_bytes"):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                raise ConfigValidationError(f"vision.{name} must be a positive integer")
+        if not 1 <= self.idle_preview_fps <= 120:
+            raise ConfigValidationError("vision.idle_preview_fps must be between 1 and 120")
         if self.mediapipe_workers < 1:
             raise ConfigValidationError(
                 f"vision.mediapipe_workers must be >= 1, got {self.mediapipe_workers}"

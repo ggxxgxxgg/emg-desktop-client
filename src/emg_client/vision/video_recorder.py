@@ -7,7 +7,9 @@ import queue
 import shutil
 import struct
 import threading
+from collections import deque
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
@@ -28,12 +30,13 @@ FRAME_INDEX_CSV_COLUMNS: tuple[str, ...] = (
 )
 
 RAW_FALLBACK_MAGIC = b"EMGR"
+RAW_BGR_MAGIC = b"EMGB"
 RAW_FALLBACK_HEADER_STRUCT = struct.Struct("<4sIII")
 
 DEFAULT_CODEC_CANDIDATES: tuple[tuple[str, str], ...] = (
     ("MJPG", ".avi"),
     ("mp4v", ".mp4"),
-    ("RAW_RGB", ".rawframes"),
+    ("RAW_BGR", ".rawframes"),
 )
 
 
@@ -127,6 +130,61 @@ def _fsync_path_safely(path: Path) -> None:
         pass
 
 
+class _EncodedMjpegWriter:
+    """JPEG codec + AVI packet muxer, independent of resize's OpenCV parallel region.
+
+    FFmpeg's default MJPEG encoder is serial and CV_MJPEG's parallel encoder can
+    become serial when capture is resizing concurrently. imencode uses the JPEG
+    codec directly; RAW_VIDEO writes those JPEG packets without re-encoding pixels.
+    """
+
+    def __init__(self, path: str, fps: float, size: tuple[int, int]) -> None:
+        self._writer = cv2.VideoWriter(
+            path, cv2.CAP_FFMPEG, cv2.VideoWriter_fourcc(*"MJPG"), fps, size,
+            [cv2.VIDEOWRITER_PROP_RAW_VIDEO, 1],
+        )
+
+    def isOpened(self) -> bool:
+        return self._writer.isOpened()
+
+    def getBackendName(self) -> str:
+        return "JPEG+FFMPEG_AVI"
+
+    @staticmethod
+    def encode(pixels: np.ndarray) -> np.ndarray:
+        ok, packet = cv2.imencode(".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if not ok:
+            raise OSError("JPEG frame encoding failed")
+        return packet.reshape(1, -1)
+
+    def write_encoded(self, packet: np.ndarray) -> None:
+        self._writer.write(packet)
+
+    def release(self) -> None:
+        self._writer.release()
+
+
+class VideoFramePool:
+    """Reusable recorder-owned BGR slots, including the slot currently being written.
+
+    The byte budget is a hard ceiling, never expanded to meet a minimum frame count.
+    Only a finalized recorder may hand this pool to the next session.
+    """
+
+    def __init__(self, width: int, height: int, budget_bytes: int, capacity: int = 64) -> None:
+        frame_bytes = width * height * 3
+        capacity = min(capacity, budget_bytes // frame_bytes)
+        if capacity < 2:
+            raise ValueError("Video byte budget must hold at least two native frames")
+        self.frames = [np.empty((height, width, 3), dtype=np.uint8) for _ in range(capacity)]
+        self.budget_bytes = budget_bytes
+        self.in_use = False
+
+    @property
+    def allocated_bytes(self) -> int:
+        return sum(frame.nbytes for frame in self.frames)
+
+
 class StreamingVideoRecorder:
     """Bounded-buffer, constant-memory streaming raw video recorder (30-120Hz, zero frame drops).
 
@@ -146,7 +204,9 @@ class StreamingVideoRecorder:
         height: int = 1080,
         target_fps: float = 60.0,
         queue_capacity: int = 64,
-        block_timeout_s: float = 0.5,
+        block_timeout_s: float = 0.0,
+        buffer_budget_bytes: int = 192 * 1024 * 1024,
+        frame_pool: VideoFramePool | None = None,
         codec_candidates: Sequence[tuple[str, str]] | None = None,
         video_writer_factory: Callable[[str, int, float, tuple[int, int]], Any] | None = None,
     ) -> None:
@@ -167,7 +227,16 @@ class StreamingVideoRecorder:
         self._width = int(width)
         self._height = int(height)
         self._target_fps = float(target_fps)
-        self._queue_capacity = int(queue_capacity)
+        self.frame_pool = frame_pool or VideoFramePool(
+            self._width, self._height, int(buffer_budget_bytes), int(queue_capacity),
+        )
+        if self.frame_pool.in_use:
+            raise RuntimeError("Video frame pool is still held by a recorder")
+        if self.frame_pool.frames[0].shape != (self._height, self._width, 3):
+            raise ValueError("Video frame pool dimensions do not match recording")
+        if self.frame_pool.allocated_bytes > buffer_budget_bytes:
+            raise ValueError("Video frame pool exceeds recording budget")
+        self._queue_capacity = len(self.frame_pool.frames)
         self._block_timeout_s = max(0.0, float(block_timeout_s))
         self._codec_candidates: tuple[tuple[str, str], ...] = (
             tuple(codec_candidates)
@@ -180,6 +249,7 @@ class StreamingVideoRecorder:
         self._partial_dir = self._videos_root / f"{self._session_id}.partial"
         self._final_dir = self._videos_root / self._session_id
 
+        self._codec_backend = "raw"
         self._codec_fourcc = "MJPG"
         self._container_ext = ".avi"
         self._partial_video_path: Path | None = None
@@ -191,16 +261,11 @@ class StreamingVideoRecorder:
         self._raw_fallback_fh: BinaryIO | None = None
         self._csv_fh: TextIO | None = None
 
-        # Pre-allocate fixed ring of reusable RGB frame buffers and 1 BGR conversion buffer
-        # to guarantee flat RSS and zero per-frame numpy heap allocations at 60-120Hz.
-        self._slot_frames: list[np.ndarray] = [
-            np.empty((self._height, self._width, 3), dtype=np.uint8)
-            for _ in range(self._queue_capacity)
-        ]
+        self._slot_frames = self.frame_pool.frames
         self._slot_records: list[FrameTimestampRecord | None] = [
             None for _ in range(self._queue_capacity)
         ]
-        self._writer_bgr_buf = np.empty((self._height, self._width, 3), dtype=np.uint8)
+        self._submit_lock = threading.Lock()
 
         self._free_slots: queue.Queue[int] = queue.Queue(maxsize=self._queue_capacity)
         for idx in range(self._queue_capacity):
@@ -276,20 +341,20 @@ class StreamingVideoRecorder:
             return self._write_errors
 
     def _open_negotiated_writer(self) -> None:
-        """Negotiate MJPG .avi -> mp4v .mp4 -> RAW_RGB .rawframes fallback."""
+        """Negotiate MJPG .avi -> mp4v .mp4 -> RAW_BGR .rawframes fallback."""
         for fourcc_name, ext in self._codec_candidates:
             candidate_path = self._partial_dir / f"{self._camera_id}_raw.partial{ext}"
-            if fourcc_name == "RAW_RGB":
-                raw_fh = candidate_path.open("wb")
+            if fourcc_name in ("RAW_RGB", "RAW_BGR"):
+                raw_fh = candidate_path.open("wb", buffering=1024 * 1024)
                 header = RAW_FALLBACK_HEADER_STRUCT.pack(
-                    RAW_FALLBACK_MAGIC,
+                    RAW_BGR_MAGIC if fourcc_name == "RAW_BGR" else RAW_FALLBACK_MAGIC,
                     self._width,
                     self._height,
                     3,
                 )
                 raw_fh.write(header)
                 self._raw_fallback_fh = raw_fh
-                self._codec_fourcc = "RAW_RGB"
+                self._codec_fourcc = fourcc_name
                 self._container_ext = ext
                 self._partial_video_path = candidate_path
                 return
@@ -303,15 +368,27 @@ class StreamingVideoRecorder:
                     (self._width, self._height),
                 )
             else:
-                writer = cv2.VideoWriter(
-                    str(candidate_path),
-                    fourcc_int,
-                    self._target_fps,
-                    (self._width, self._height),
-                )
+                writer = None
+                if fourcc_name == "MJPG":
+                    try:
+                        writer = _EncodedMjpegWriter(
+                            str(candidate_path), self._target_fps, (self._width, self._height),
+                        )
+                    except (cv2.error, AttributeError):
+                        writer = None
+                if writer is None or not writer.isOpened():
+                    if writer is not None:
+                        writer.release()
+                    writer = cv2.VideoWriter(
+                        str(candidate_path), fourcc_int, self._target_fps,
+                        (self._width, self._height),
+                    )
 
             if writer is not None and writer.isOpened():
                 self._video_writer = writer
+                self._codec_backend = (
+                    writer.getBackendName() if hasattr(writer, "getBackendName") else "injected"
+                )
                 self._codec_fourcc = fourcc_name
                 self._container_ext = ext
                 self._partial_video_path = candidate_path
@@ -353,6 +430,7 @@ class StreamingVideoRecorder:
 
         with self._stats_lock:
             self._is_recording = True
+            self.frame_pool.in_use = True
 
         self._worker_thread = threading.Thread(
             target=self._writer_loop,
@@ -362,100 +440,120 @@ class StreamingVideoRecorder:
         self._worker_thread.start()
 
     def submit_frame(self, packet: VisionFramePacket) -> bool:
-        """Enqueue a captured frame into the bounded ring buffer without heap allocation."""
-        with self._stats_lock:
-            if not self._is_recording:
-                return False
-            self._submitted_frames += 1
+        """Copy borrowed pixels into an exclusive slot; default never waits for space.
 
-        slot_idx: int | None = None
-        try:
-            slot_idx = self._free_slots.get_nowait()
-        except queue.Empty:
-            if self._block_timeout_s > 0.0:
-                try:
-                    slot_idx = self._free_slots.get(timeout=self._block_timeout_s)
-                except queue.Empty:
-                    slot_idx = None
-
-        if slot_idx is None:
+        submitted = written + dropped + write_errors + pending/in-flight. Invalid
+        pixels count as a write error, with the acquired slot returned immediately.
+        """
+        with self._submit_lock:
             with self._stats_lock:
-                self._dropped_frames += 1
-            return False
+                if not self._is_recording:
+                    return False
+                self._submitted_frames += 1
+            try:
+                slot_idx = self._free_slots.get(block=self._block_timeout_s > 0.0,
+                                                timeout=self._block_timeout_s or None)
+            except queue.Empty:
+                with self._stats_lock:
+                    self._dropped_frames += 1
+                return False
 
-        src_rgb = packet.frame_rgb
-        dst_slot = self._slot_frames[slot_idx]
-        if src_rgb.shape == dst_slot.shape and src_rgb.dtype == np.uint8:
-            np.copyto(dst_slot, src_rgb)
-        else:
-            resized = cv2.resize(
-                np.ascontiguousarray(src_rgb, dtype=np.uint8),
-                (self._width, self._height),
-                interpolation=cv2.INTER_NEAREST,
-            )
-            if resized.ndim == 2:
-                resized = cv2.cvtColor(resized, cv2.COLOR_GRAY2RGB)
-            np.copyto(dst_slot, resized)
+            try:
+                src = packet.pixels
+                slot = self._slot_frames[slot_idx]
+                if src.shape != slot.shape or src.dtype != np.uint8:
+                    raise ValueError("Recorder requires native uint8 HxWx3 pixels")
+                if packet.pixel_format not in ("RGB", "BGR"):
+                    raise ValueError("Recorder requires RGB or BGR pixels")
+                target_format = "RGB" if self._codec_fourcc == "RAW_RGB" else "BGR"
+                if packet.pixel_format == target_format:
+                    np.copyto(slot, src)
+                else:
+                    cv2.cvtColor(src, cv2.COLOR_BGR2RGB, dst=slot)
+                self._slot_records[slot_idx] = FrameTimestampRecord(
+                    seq_num=int(packet.seq_num), camera_id=packet.camera_id,
+                    t_host_mono_ns=int(packet.t_host_mono_ns),
+                    timestamp_s=float(packet.timestamp_s), width=self._width,
+                    height=self._height, synthetic_hand_present=packet.synthetic_hand_present,
+                )
+                self._write_queue.put_nowait(slot_idx)
+            except Exception:
+                self._slot_records[slot_idx] = None
+                self._free_slots.put_nowait(slot_idx)
+                with self._stats_lock:
+                    self._write_errors += 1
+                return False
+            with self._stats_lock:
+                self._peak_queue_depth = max(self._peak_queue_depth, self._write_queue.qsize())
+            return True
 
-        self._slot_records[slot_idx] = FrameTimestampRecord(
-            seq_num=int(packet.seq_num),
-            camera_id=packet.camera_id,
-            t_host_mono_ns=int(packet.t_host_mono_ns),
-            timestamp_s=float(packet.timestamp_s),
-            width=self._width,
-            height=self._height,
-            synthetic_hand_present=packet.synthetic_hand_present,
-        )
-
-        self._write_queue.put_nowait(slot_idx)
-        q_depth = self._write_queue.qsize()
-        with self._stats_lock:
-            if q_depth > self._peak_queue_depth:
-                self._peak_queue_depth = q_depth
-        return True
+    def _write_slot(self, slot_idx: int, encoded: Any | None = None) -> None:
+        record = self._slot_records[slot_idx]
+        self._slot_records[slot_idx] = None
+        try:
+            if isinstance(self._video_writer, _EncodedMjpegWriter):
+                self._video_writer.write_encoded(encoded.result())
+            elif self._video_writer is not None:
+                self._video_writer.write(self._slot_frames[slot_idx])
+            elif self._raw_fallback_fh is not None:
+                self._raw_fallback_fh.write(memoryview(self._slot_frames[slot_idx]))
+            else:
+                raise RuntimeError("No active video writer handle")
+            if self._csv_fh is not None and record is not None:
+                self._csv_fh.write(record.to_csv_row() + "\n")
+            with self._stats_lock:
+                self._written_frames += 1
+        except Exception:
+            with self._stats_lock:
+                self._write_errors += 1
+        finally:
+            self._free_slots.put_nowait(slot_idx)
 
     def _writer_loop(self) -> None:
+        if isinstance(self._video_writer, _EncodedMjpegWriter):
+            # At most two native slots and two compressed results are in flight.
+            # Frames remain exclusively held until ordered mux + timestamp write.
+            # JPEG encoding releases the GIL and avoids OpenCV parallel_for nesting.
+            pending: deque[tuple[int, Any]] = deque()
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="P3-Jpeg") as encoders:
+                while True:
+                    try:
+                        slot_idx = self._write_queue.get(timeout=.001 if pending else None)
+                    except queue.Empty:
+                        self._write_slot(*pending.popleft())
+                        continue
+                    if slot_idx is None:
+                        break
+                    pending.append((slot_idx, encoders.submit(
+                        self._video_writer.encode, self._slot_frames[slot_idx],
+                    )))
+                    if len(pending) >= 2:
+                        self._write_slot(*pending.popleft())
+                while pending:
+                    self._write_slot(*pending.popleft())
+            return
         while True:
             slot_idx = self._write_queue.get()
             if slot_idx is None:
                 break
-
-            rgb_frame = self._slot_frames[slot_idx]
-            record = self._slot_records[slot_idx]
-            self._slot_records[slot_idx] = None
-
-            try:
-                if self._video_writer is not None:
-                    cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR, dst=self._writer_bgr_buf)
-                    self._video_writer.write(self._writer_bgr_buf)
-                elif self._raw_fallback_fh is not None:
-                    self._raw_fallback_fh.write(memoryview(rgb_frame))
-                else:
-                    raise RuntimeError("No active video writer handle")
-
-                if self._csv_fh is not None and record is not None:
-                    self._csv_fh.write(record.to_csv_row() + "\n")
-
-                with self._stats_lock:
-                    self._written_frames += 1
-            except Exception:
-                with self._stats_lock:
-                    self._write_errors += 1
-            finally:
-                self._free_slots.put_nowait(slot_idx)
+            self._write_slot(slot_idx)
 
     def stop_and_finalize(self, timeout_s: float = 10.0) -> VideoRecordingSummary:
         """Drain bounded write queue, fsync files, and atomically move `.partial` to final path."""
-        with self._stats_lock:
-            if self._finalized:
-                return self.snapshot_summary()
-            was_recording = self._is_recording
-            self._is_recording = False
-
-        if was_recording:
-            self._write_queue.put(None)
-            if self._worker_thread is not None and self._worker_thread.is_alive():
-                self._worker_thread.join(timeout=timeout_s)
+        with self._submit_lock:
+            with self._stats_lock:
+                if self._finalized:
+                    return self.snapshot_summary()
+                was_recording = self._is_recording
+                self._is_recording = False
+            if was_recording:
+                self._write_queue.put_nowait(None)
+        if self._worker_thread is not None:
+            self._worker_thread.join(timeout=timeout_s)
+            if self._worker_thread.is_alive():
+                # Keep handles and pool owned by this recorder. A later close can
+                # finish draining; never close files beneath a still-running writer.
+                raise TimeoutError("Video writer is still draining; recording remains partial")
             self._worker_thread = None
 
         if self._video_writer is not None:
@@ -520,6 +618,7 @@ class StreamingVideoRecorder:
         with self._stats_lock:
             self._bytes_written = total_bytes
             self._finalized = True
+            self.frame_pool.in_use = False
             self._partial_cleaned = partial_cleaned
 
         return self.snapshot_summary()
@@ -549,6 +648,10 @@ class StreamingVideoRecorder:
                 peak_queue_depth=self._peak_queue_depth,
                 finalized=finalized,
                 partial_cleaned=self._partial_cleaned,
+                codec_backend=self._codec_backend,
+                buffer_bytes=self.frame_pool.allocated_bytes,
+                buffer_capacity=self._queue_capacity,
+                buffer_budget_bytes=self.frame_pool.budget_bytes,
             )
 
     def close(self) -> VideoRecordingSummary:

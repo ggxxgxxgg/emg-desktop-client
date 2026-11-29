@@ -275,15 +275,18 @@ class OpenCvCameraSource(CameraFrameSource):
         if not self._is_open or not self._is_streaming or self._cap is None:
             return None
 
-        ok, frame_bgr = self._cap.read()
+        # Host observation after grab, before decode/retrieve. This is not sensor
+        # exposure time; individual V4L2/MSMF/AVFoundation drivers may buffer internally.
+        if not self._cap.grab():
+            return None
         t_mono_ns = time.monotonic_ns()
+        ok, frame_bgr = self._cap.retrieve()
         if not ok or frame_bgr is None:
             return None
-
-        if frame_bgr.ndim == 3 and frame_bgr.shape[2] == 3:
-            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        else:
-            frame_rgb = np.ascontiguousarray(frame_bgr, dtype=np.uint8)
+        if frame_bgr.ndim == 2:
+            frame_bgr = cv2.cvtColor(frame_bgr, cv2.COLOR_GRAY2BGR)
+        elif frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
+            raise ValueError(f"Unsupported camera pixel shape: {frame_bgr.shape}")
 
         self._seq_num += 1
         return VisionFramePacket(
@@ -291,9 +294,10 @@ class OpenCvCameraSource(CameraFrameSource):
             seq_num=self._seq_num,
             t_host_mono_ns=t_mono_ns,
             timestamp_s=t_mono_ns / 1_000_000_000.0,
-            frame_rgb=frame_rgb,
-            width=int(frame_rgb.shape[1]),
-            height=int(frame_rgb.shape[0]),
+            pixels=frame_bgr,
+            pixel_format="BGR",
+            width=int(frame_bgr.shape[1]),
+            height=int(frame_bgr.shape[0]),
             synthetic_hand_present=None,
         )
 
@@ -339,7 +343,7 @@ class SyntheticCameraSource(CameraFrameSource):
         self._profile: CameraNegotiatedProfile | None = None
         self._next_frame_mono_ns: int = 0
 
-        # Pre-allocate two reusable RGB frame buffers to guarantee zero memory growth
+        # Pre-allocate two reusable BGR frame buffers to guarantee zero memory growth
         self._frame_buffers: tuple[np.ndarray, np.ndarray] | None = None
 
     @property
@@ -444,7 +448,8 @@ class SyntheticCameraSource(CameraFrameSource):
             seq_num=self._seq_num,
             t_host_mono_ns=t_mono_ns,
             timestamp_s=t_mono_ns / 1_000_000_000.0,
-            frame_rgb=buf,
+            pixels=buf,
+            pixel_format="BGR",
             width=self._width,
             height=self._height,
             synthetic_hand_present=hand_present,
@@ -454,6 +459,50 @@ class SyntheticCameraSource(CameraFrameSource):
         self._is_streaming = False
         self._is_open = False
         self._frame_buffers = None
+
+
+class RgbFrameTransform:
+    """Reusable synchronous conversion; output is borrowed until this instance's next call.
+
+    Keep one transform per inference slot so capture never modifies an in-flight image.
+    Resize native pixels before color conversion; native recorder pixels stay untouched.
+    """
+
+    def __init__(self, interpolation: int = cv2.INTER_AREA) -> None:
+        self._interpolation = interpolation
+        self._scaled: np.ndarray | None = None
+        self._rgb: np.ndarray | None = None
+
+    @staticmethod
+    def dimensions(width: int, height: int, max_width: int, max_height: int) -> tuple[int, int]:
+        scale = min(1.0, max_width / width, max_height / height)
+        return max(1, round(width * scale)), max(1, round(height * scale))
+
+    def convert(
+        self, packet: VisionFramePacket, max_width: int, max_height: int,
+    ) -> VisionFramePacket:
+        w, h = self.dimensions(packet.width, packet.height, max_width, max_height)
+        shape = (h, w, 3)
+        if self._rgb is None or self._rgb.shape != shape:
+            self._rgb = np.empty(shape, dtype=np.uint8)
+            self._scaled = np.empty(shape, dtype=np.uint8)
+        src = packet.pixels
+        if src.dtype != np.uint8 or src.shape != (packet.height, packet.width, 3):
+            raise ValueError("Expected uint8 HxWx3 camera pixels matching packet dimensions")
+        if src.shape != shape:
+            src = cv2.resize(src, (w, h), dst=self._scaled, interpolation=self._interpolation)
+        if packet.pixel_format == "BGR":
+            cv2.cvtColor(src, cv2.COLOR_BGR2RGB, dst=self._rgb)
+        elif packet.pixel_format == "RGB":
+            np.copyto(self._rgb, src)
+        else:
+            raise ValueError(f"Unsupported camera pixel format: {packet.pixel_format}")
+        return VisionFramePacket(
+            camera_id=packet.camera_id, seq_num=packet.seq_num,
+            t_host_mono_ns=packet.t_host_mono_ns, timestamp_s=packet.timestamp_s,
+            pixels=self._rgb, width=w, height=h,
+            synthetic_hand_present=packet.synthetic_hand_present, pixel_format="RGB",
+        )
 
 
 def build_camera_source_from_config(
