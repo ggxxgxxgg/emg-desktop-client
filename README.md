@@ -2,6 +2,14 @@
 
 跨平台原生桌面端 EMG 数据采集客户端（Ubuntu 优先开发验证，兼顾 Windows 兼容）。
 
+## 当前交付范围（2026-11-29）
+
+当前 Ubuntu 主机 + 绿联 B 适配器的正常产品五包、四组动作/静止场景已通过真实验收；
+既有平台实验 8/9 已完成上传、转换和回放。日常启动、源码包使用及覆盖范围见
+[交付说明](packaging/README.md)；可机读的证据摘要见
+[发布清单](packaging/release-manifest.json)。当前没有额外目标环境，S015 保留未覆盖项，
+不重复已通过的本机 B 五包和平台上传。
+
 ## 目录与协作入口
 
 - **开发接力入口（AI 会话必读）**：[`../../docs/AI dev docs/1.0.0/开发接力提示词.md`](../../docs/AI%20dev%20docs/1.0.0/开发接力提示词.md)
@@ -17,7 +25,8 @@
 ## 离线检查与发布边界
 
 使用独立环境运行 `make check` 会执行 compileall、ruff、全量 offscreen 测试和
-启动自检。也可以单独查看 JSON 诊断输出。
+启动自检。全量测试在 `/dev/video0` 存在时会打开真实相机；本轮仅离线检查时使用
+[交付说明](packaging/README.md#离线验证)中的排除命令。也可以单独查看 JSON 诊断输出。
 
 ```bash
 QT_QPA_PLATFORM=offscreen make check
@@ -26,13 +35,13 @@ QT_QPA_PLATFORM=offscreen PYTHONPATH=src python -m emg_client --self-check --pla
 ```
 
 `config/example.json` 是默认 Mock/合成视觉配置，`packaging/release-manifest.json`
-记录 Ubuntu、Windows、macOS 的适配器、运行时资产和离线门禁。真实腕带 BLE 采样率、
-目标机器摄像头权限与非开发机 GPU 仍在 S015 硬件验收中确认。
+记录 Ubuntu、Windows、macOS 的适配器、运行时资产、已验证场景和未覆盖项目。
+配置 2000Hz 与实测到达率分列，按 P007 接受当前设备约 826Hz，不反复优化速率。
 
 ## 手动蓝牙验收工具（S018）
 
-2026-11-29 用户确认设备问题已解决，当前继续 S015 动作与正常产品验收。
-恢复后的单次入口见
+2026-11-29 设备恢复后的正常产品五包和本轮八个动作/静止试次已验收通过，无需重跑。
+原单次入口与操作依据见
 [设备恢复后验收说明](../../docs/AI%20dev%20docs/1.0.0/手动测试/S015设备恢复后验收.md)。
 `ble_acceptance.py --suite product --motion-modes both --hand-side left` 使用正常连接路径，
 生成连续和两种动作检测 × 两种流转方式的五份包；`--hand-side` 默认 `right`，
@@ -60,7 +69,7 @@ BlueZ 对象补查被 FADE/FADD 服务过滤隐藏的 Battery 特征；不改变
 这项诊断没有改变正式产品握手；短期保持通过也不等于根因已修复或产品三包验收完成。
 下面的既有 scan/connect/link/product 入口留作分阶段使用，当前不重复旧测试。
 
-第二十一轮普通产品再次在服务发现前失联。当前下一轮使用验收专用
+历史第二十一轮普通产品曾在服务发现前失联，当时交付的验收专用入口是
 `scripts/ble_acceptance.py --suite product --probe-before-product --close-after-product`：
 正常四进程启动到P诊断边界，应用保持/非缓存读取成功后，在同一原生连接继续
 FAD2/cmd7以及正常连续/两种离散三包；不再先关闭诊断连接再另建产品连接。

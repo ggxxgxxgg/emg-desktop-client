@@ -1,16 +1,22 @@
 {
   "application": "emg-desktop-client",
   "version": "1.0.0",
+  "delivery_kind": "source_bundle",
+  "acceptance_as_of": "2026-11-29",
+  "acceptance_status": "partially_verified",
   "python": "3.12",
   "entrypoint": "emg_client.__main__:main",
   "config_template": "config/example.json",
   "required_runtime_assets": [
     "src/emg_client",
+    "pyproject.toml",
     "requirements.lock",
     "config/example.json",
-    "hand_landmarker.task"
+    "assets/hand_landmarker.task"
   ],
-  "model_asset_source": "Provide the verified hand_landmarker.task file at deployment time or set EMG_HAND_LANDMARKER_MODEL_PATH",
+  "model_asset_source": "Source bundles include assets/hand_landmarker.task; a Git checkout must provide the same verified asset or set EMG_HAND_LANDMARKER_MODEL_PATH",
+  "model_asset_sha256": "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1",
+  "dependency_lock_scope": "Verified Ubuntu development environment only; Windows/macOS installation and platform-specific dependency resolution remain unverified",
   "platforms": {
     "ubuntu": {
       "adapter": "v4l2/bluez",
@@ -18,7 +24,7 @@
       "ble_backend": "bluez",
       "credential_store": "Secret Service",
       "gpu_policy": "auto with CPU fallback",
-      "hardware_validation": "S015 real wristband and target camera"
+      "hardware_validation": "S015 local Ubuntu with adapter B (33fa:0012), real wristband and 1920x1080@30 camera verified for the recorded scenarios; adapter A on its original host remains open"
     },
     "windows": {
       "adapter": "msmf/winrt",
@@ -27,7 +33,7 @@
       "credential_store": "Windows Credential Manager",
       "timer_policy": "timeBeginPeriod(1) during high-rate workers",
       "gpu_policy": "CPU fallback for MediaPipe Python wheel",
-      "hardware_validation": "S015 real wristband and target camera"
+      "hardware_validation": "Offline adapter simulation only; target installation, BLE, camera and credential store require target-machine validation"
     },
     "macos": {
       "adapter": "avfoundation/corebluetooth",
@@ -35,23 +41,51 @@
       "ble_backend": "corebluetooth",
       "credential_store": "Keychain",
       "gpu_policy": "auto with CPU fallback",
-      "hardware_validation": "S015 real wristband and target camera"
+      "hardware_validation": "Offline adapter simulation only; target installation, BLE, camera and credential store require target-machine validation"
     }
   },
   "offline_gate": [
     "python -m compileall -q src tests",
     "python -m ruff check src tests",
-    "QT_QPA_PLATFORM=offscreen python -m pytest -q",
-    "QT_QPA_PLATFORM=offscreen python -m emg_client --self-check"
+    "QT_QPA_PLATFORM=offscreen PYTHONPATH=src python -m pytest -q -k 'not test_real_v4l2_2k_usb_camera_mjpeg_and_keep_alive_if_present'",
+    "QT_QPA_PLATFORM=offscreen PYTHONPATH=src python -m emg_client --self-check"
   ],
+  "verified_hardware_scenarios": {
+    "local_adapter_b_product": {
+      "run_id": "20261129T055035Z-babbbc10",
+      "code_commit": "e5a4ab207f9fe4c9153a6ed0a51d27a4c4ae205e",
+      "adapter_usb_id": "33fa:0012",
+      "camera": "1920x1080@30",
+      "hand_side": "left",
+      "bundles": 5,
+      "emg_samples": 62760,
+      "decoded_video_frames": 2298,
+      "motion_trials_detected": 4,
+      "stationary_trials_without_events": 4,
+      "scope": "Recorded host, device, saved parameters and eight trials; application-to-file accounting, no HCI capture or cross-scenario accuracy claim"
+    },
+    "controlled_active_disconnect_recovery": {
+      "run_id": "20261128T044216Z-16a07232",
+      "scope": "Historical remote Ubuntu adapter B link run; stop/keepalive/restart and one operator-controlled active power-cycle recovery, not an idle recovery or all-platform claim"
+    },
+    "desktop_platform_roundtrip": {
+      "experiment_ids": [8, 9],
+      "scope": "Previously verified real BLE discrete/continuous bundles: upload, ingest, conversion, download hash and replay; not a new upload of the latest five bundles"
+    }
+  },
+  "sampling_policy": "Keep the configured 2000 Hz and report measured arrival rates separately. P007/D-23 accepts the current device's approximately 826 Hz; the latest five windows measured approximately 738-986 Hz. Near-2000 Hz arrival is not a release gate for this accepted scenario.",
+  "stop_policy": "P008/D-24: cmd5 acknowledgement is observational; missing ACK does not block local stop/save or force disconnect. Write failures remain recorded.",
   "known_unverified_hardware": [
-    "Real BLE wristband protocol and sustained near-2000 Hz delivery",
-    "Camera enumeration and permissions on Windows and macOS",
-    "GPU delegate availability on non-development machines"
+    "Adapter A (10d7:b012) on its original Ubuntu host: normal product acceptance after device recovery",
+    "Windows/macOS target installation, BLE, camera permissions, credential store and full product flow",
+    "Real 60-120 Hz target camera capture and recording; existing high-rate evidence uses synthetic frames",
+    "GPU delegate initialization and benefit on target machines; CPU fallback has offline coverage",
+    "Motion detection across other subjects, lighting and viewpoints; no independently annotated physical onset/offset accuracy"
   ],
   "release_blockers": [
-    "S015 real BLE wristband acceptance is required before claiming hardware-grade sampling",
-    "Each target machine must complete its camera permission and device smoke check",
+    "S015 remains open for uncovered environments; the verified local Ubuntu scenario can be delivered without claiming full target coverage",
+    "Each new target must verify installation, permissions and its devices before a supported-target claim",
+    "Real-camera deployment requires the verified model asset; startup-self-check warnings alone do not prove device readiness",
     "A deployment without a GPU must retain the verified CPU fallback path"
   ]
 }
