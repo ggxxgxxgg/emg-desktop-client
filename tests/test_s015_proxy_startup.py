@@ -182,6 +182,14 @@ def test_gui_starts_and_shows_cloud_configuration_error_without_blocking_local_c
         panel.username_edit.setText("operator")
         panel.password_edit.setText("password")
         panel.login_platform()
+        import time
+
+        from PySide6.QtTest import QTest
+
+        deadline = time.monotonic() + 3.0
+        while panel.is_cloud_busy() and time.monotonic() < deadline:
+            QTest.qWait(20)
+        assert not panel.is_cloud_busy()
         assert "登录失败" in panel.account_status.text()
         assert "代理" in panel.account_status.text()
         assert window.isVisible()

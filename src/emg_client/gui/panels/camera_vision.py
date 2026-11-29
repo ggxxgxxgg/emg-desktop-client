@@ -19,8 +19,10 @@ class CameraVisionPanel(CollapsibleSectionCard):
         self.config = config
         self._devices: list[CameraDeviceInfo] = []
         self.device_row = DeviceSelectorRow("摄像头")
-        sizes = [(f"{w} × {h}", (w, h)) for w, h in
-                 ((640, 480), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160))]
+        sizes = [
+            (f"{w} × {h}", (w, h))
+            for w, h in ((640, 480), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160))
+        ]
         dimensions = (config.width, config.height)
         if dimensions not in [value for _, value in sizes]:
             sizes.append((f"{config.width} × {config.height}", dimensions))
@@ -29,7 +31,8 @@ class CameraVisionPanel(CollapsibleSectionCard):
         self.mjpeg = QCheckBox("优先使用 MJPEG")
         self.mjpeg.setChecked(config.prefer_mjpeg)
         self.accelerator = combo(
-            "加速策略", (("自动", "auto"), ("仅 CPU", "cpu"), ("优先 GPU", "gpu")),
+            "加速策略",
+            (("自动", "auto"), ("仅 CPU", "cpu"), ("优先 GPU", "gpu")),
             config.accelerator_preference,
         )
         self.workers = LabeledSliderSpin(
@@ -41,16 +44,30 @@ class CameraVisionPanel(CollapsibleSectionCard):
         self.backfill.setChecked(config.offline_full_frame_backfill)
         self._select_devices()
         self.backfill.setEnabled(self.record.isChecked())
-        form = QFormLayout()
-        form.addRow("分辨率", self.resolution)
-        form.addRow("加速策略", self.accelerator)
+
         self.body_layout.addWidget(self.device_row)
         self.preview_button = QPushButton("重新加载预览")
         self.preview_button.clicked.connect(self.preview_requested)
         self.body_layout.addWidget(self.preview_button)
-        self.body_layout.addLayout(form)
-        for control in (self.fps, self.mjpeg, self.workers, self.record, self.backfill):
-            self.body_layout.addWidget(control)
+
+        common_form = QFormLayout()
+        common_form.setSpacing(8)
+        common_form.addRow("分辨率", self.resolution)
+        self.body_layout.addLayout(common_form)
+        self.body_layout.addWidget(self.fps)
+        self.body_layout.addWidget(self.record)
+
+        self.advanced_section = CollapsibleSectionCard(
+            "高级视觉与补算设置", expanded=False, subtle=True
+        )
+        adv_form = QFormLayout()
+        adv_form.setSpacing(8)
+        adv_form.addRow("加速策略", self.accelerator)
+        self.advanced_section.body_layout.addLayout(adv_form)
+        for control in (self.mjpeg, self.workers, self.backfill):
+            self.advanced_section.body_layout.addWidget(control)
+        self.body_layout.addWidget(self.advanced_section)
+
         self.device_row.refresh.clicked.connect(self.scan_requested)
         self.device_row.device.currentIndexChanged.connect(self._device_changed)
         for control in (self.resolution, self.accelerator):
@@ -64,7 +81,8 @@ class CameraVisionPanel(CollapsibleSectionCard):
         self._devices = devices
         self._select_devices()
         self.device_row.status.set_status(
-            f"{len(devices)} 台" if devices else "无实体设备", "neutral" if devices else "warning"
+            f"{len(devices)} 台" if devices else "无实体设备",
+            "neutral" if devices else "warning",
         )
 
     def _select_devices(self) -> None:
@@ -78,7 +96,8 @@ class CameraVisionPanel(CollapsibleSectionCard):
             )
             if active_camera is None:
                 active_camera = CameraDeviceInfo(
-                    self.config.camera_id, self.config.device_index,
+                    self.config.camera_id,
+                    self.config.device_index,
                     self.config.device_path or f"摄像头 {self.config.device_index}",
                     self.config.device_path,
                 )
@@ -94,7 +113,10 @@ class CameraVisionPanel(CollapsibleSectionCard):
         cfg = self.config
         if device is None:
             cfg.source_kind, cfg.camera_id, cfg.device_index, cfg.device_path = (
-                "synthetic", "cam0", 0, None,
+                "synthetic",
+                "cam0",
+                0,
+                None,
             )
         else:
             cfg.source_kind = "opencv"
@@ -102,7 +124,8 @@ class CameraVisionPanel(CollapsibleSectionCard):
             cfg.device_index = device.device_index
             cfg.device_path = device.device_path
         self.device_row.status.set_status(
-            "模拟" if device is None else "摄像头", "mock" if device is None else "neutral"
+            "模拟" if device is None else "摄像头",
+            "mock" if device is None else "neutral",
         )
         self.changed.emit()
 
@@ -125,7 +148,9 @@ class CameraVisionPanel(CollapsibleSectionCard):
         active = bool(payload.get("is_streaming"))
         fps = payload.get("diagnostics", {}).get("capture_fps", 0.0)
         preview = bool(payload.get("preview_enabled"))
-        text = f"{fps:.1f} FPS" if payload.get("session_active") else (
-            "预览就绪" if preview and active else "待机"
+        text = (
+            f"{fps:.1f} FPS"
+            if payload.get("session_active")
+            else ("预览就绪" if preview and active else "待机")
         )
         self.summary.set_status(text, "positive" if active else "neutral")

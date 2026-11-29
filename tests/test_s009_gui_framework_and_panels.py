@@ -33,8 +33,11 @@ def window(monkeypatch: pytest.MonkeyPatch) -> Iterator[EmgMainWindow]:
 
 def test_workbench_theme_drawer_and_collapsible_panel(window: EmgMainWindow) -> None:
     assert window.config.gui.theme == "light"
-    assert "#F6F8FA" in window.styleSheet()
+    assert "#F2F5F7" in window.styleSheet()
     assert window.monitor_splitter.count() == 2
+    assert window.drawer.isHidden()
+
+    window.drawer_button.click()
     assert window.drawer.isVisible()
     assert window.ble_panel.expanded
     assert not window.processing_panel.expanded
@@ -46,14 +49,12 @@ def test_workbench_theme_drawer_and_collapsible_panel(window: EmgMainWindow) -> 
 
     window.theme_button.click()
     assert window.config.gui.theme == "dark"
-    assert "#F6F8FA" not in window.styleSheet()
+    assert "#F2F5F7" not in window.styleSheet()
     window.theme_button.click()
     assert window.config.gui.theme == "light"
 
     window.drawer_button.click()
     assert window.drawer.isHidden()
-    window.drawer_button.click()
-    assert window.drawer.isVisible()
 
 
 def test_live_emg_controls_round_trip_config(window: EmgMainWindow) -> None:

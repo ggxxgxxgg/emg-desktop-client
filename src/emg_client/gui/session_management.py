@@ -1,27 +1,30 @@
-"""Local experiment ledger and storage management page (S012)."""
+"""Local experiment ledger, async platform sync, and storage management page (S012/S013/S022)."""
 
 from __future__ import annotations
 
 import json
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QFileDialog,
-    QFormLayout,
-    QGridLayout,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
@@ -33,6 +36,7 @@ from emg_client.cloud.auth_client import ApiError
 from emg_client.cloud.mirror_sync import MirrorSyncClient
 from emg_client.cloud.upload_worker import CloudUploadManager, UploadFrozen
 from emg_client.config.models import AppConfig
+from emg_client.gui.components import CollapsibleSectionCard, KeyValueGrid, StatusPill
 from emg_client.storage.garbage_collector import StorageGarbageCollector
 from emg_client.storage.sqlite_repo import LocalSessionRecord, SessionLedger
 
@@ -48,7 +52,7 @@ def _format_bytes(value: int) -> str:
 
 
 class SessionManagementPanel(QWidget):
-    """Manage finalized local bundles without touching acquisition workers."""
+    """Manage finalized local bundles, async cloud login/upload, and storage GC."""
 
     session_deleted = Signal(str)
 
@@ -65,6 +69,10 @@ class SessionManagementPanel(QWidget):
         self.upload_manager = upload_manager
         self._cloud_future: Future | None = None
         self._cloud_action = ""
+        self._net_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="emg-cloud-ui")
+        self._net_future: Future | None = None
+        self._net_op = ""
+        self._closed = False
         self._records: dict[str, LocalSessionRecord] = {}
         self._build_ui()
 
@@ -72,18 +80,18 @@ class SessionManagementPanel(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
-        self.upload_help = QLabel(
-            "上传顺序：① 在右侧登录平台  →  ② 点击表格中的一行  →  "
-            "③ 点击“上传到平台”，等待完成  →  ④ 点击“打开平台回放”。\n"
-            "多份数据请逐行上传。受试者和标签可暂不填写；上传不需要启动采集。"
-        )
-        self.upload_help.setWordWrap(True)
-        root.addWidget(self.upload_help)
 
-        filters = QGroupBox("筛选实验")
-        filter_layout = QGridLayout(filters)
+        # Top Toolbar: Filters + Account Drawer Toggle + Cloud Sync
+        toolbar = QFrame()
+        toolbar.setProperty("role", "surface")
+        tb_layout = QVBoxLayout(toolbar)
+        tb_layout.setContentsMargins(12, 10, 12, 10)
+        tb_layout.setSpacing(8)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索会话 ID、受试者或任务")
+        self.search.setPlaceholderText("搜索会话 ID、受试者或任务…")
         self.search.setAccessibleName("实验搜索")
         self.mode_filter = QComboBox()
         self.mode_filter.addItem("全部模式", None)
@@ -102,53 +110,210 @@ class SessionManagementPanel(QWidget):
         self.quality_filter.setAccessibleName("质量筛选")
         self.refresh_button = QPushButton("刷新台账")
         self.refresh_button.clicked.connect(self.refresh)
-        filter_layout.addWidget(QLabel("关键词"), 0, 0)
-        filter_layout.addWidget(self.search, 0, 1, 1, 3)
-        filter_layout.addWidget(QLabel("模式"), 1, 0)
-        filter_layout.addWidget(self.mode_filter, 1, 1)
-        filter_layout.addWidget(QLabel("上传"), 1, 2)
-        filter_layout.addWidget(self.upload_filter, 1, 3)
-        filter_layout.addWidget(QLabel("质量"), 2, 0)
-        filter_layout.addWidget(self.quality_filter, 2, 1)
-        filter_layout.addWidget(self.refresh_button, 2, 3)
-        root.addWidget(filters)
+
+        self.account_pill = StatusPill("未登录", "neutral")
+        self.account_toggle = QPushButton("平台账号")
+        self.account_toggle.setCheckable(True)
+        self.sync_button = QPushButton("同步云端实验")
+        self.sync_button.clicked.connect(self.sync_cloud)
+
+        filter_row.addWidget(self.search, 1)
+        filter_row.addWidget(self.mode_filter)
+        filter_row.addWidget(self.upload_filter)
+        filter_row.addWidget(self.quality_filter)
+        filter_row.addWidget(self.refresh_button)
+        filter_row.addWidget(self.account_pill)
+        filter_row.addWidget(self.account_toggle)
+        filter_row.addWidget(self.sync_button)
+        tb_layout.addLayout(filter_row)
+
+        # Collapsible Account Panel (keeps login separate from selected session details)
+        self.account_panel = QFrame()
+        self.account_panel.setProperty("role", "subtleCard")
+        acc_layout = QHBoxLayout(self.account_panel)
+        acc_layout.setContentsMargins(10, 8, 10, 8)
+        acc_layout.setSpacing(8)
+        self.username_edit = QLineEdit()
+        self.username_edit.setPlaceholderText("平台用户名")
+        self.username_edit.setMaximumWidth(180)
+        self.password_edit = QLineEdit()
+        self.password_edit.setPlaceholderText("密码")
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_edit.setMaximumWidth(180)
+        self.login_button = QPushButton("登录")
+        self.login_button.setProperty("role", "accent")
+        self.login_button.clicked.connect(self.login_platform)
+        self.logout_button = QPushButton("登出")
+        self.logout_button.clicked.connect(self.logout_platform)
+        self.devices_button = QPushButton("刷新设备")
+        self.devices_button.clicked.connect(self.refresh_devices)
+        self.account_status = QLabel("未登录平台；登录后可上传实验与同步云端记录。")
+        self.account_status.setProperty("role", "caption")
+        self.account_status.setWordWrap(True)
+        for widget in (
+            self.username_edit,
+            self.password_edit,
+            self.login_button,
+            self.logout_button,
+            self.devices_button,
+        ):
+            acc_layout.addWidget(widget)
+        acc_layout.addWidget(self.account_status, 1)
+        self.account_panel.hide()
+        self.account_toggle.toggled.connect(self.account_panel.setVisible)
+        tb_layout.addWidget(self.account_panel)
+        root.addWidget(toolbar)
+
+        # Master-Detail Split Area
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(5)
+
+        # Left: Experiment List
+        list_card = QFrame()
+        list_card.setProperty("role", "surface")
+        list_layout = QVBoxLayout(list_card)
+        list_layout.setContentsMargins(10, 10, 10, 10)
+        list_layout.setSpacing(6)
+        list_header = QHBoxLayout()
+        list_title = QLabel("本地实验列表")
+        list_title.setProperty("role", "monitorTitle")
+        self.list_count_label = QLabel("0 条记录")
+        self.list_count_label.setProperty("role", "muted")
+        list_header.addWidget(list_title)
+        list_header.addStretch(1)
+        list_header.addWidget(self.list_count_label)
+        list_layout.addLayout(list_header)
 
         self.table = QTableWidget(0, 7)
-        self.table.setMinimumHeight(120)
+        self.table.setMinimumHeight(140)
         self.table.setHorizontalHeaderLabels(
             ("时间", "会话", "模式", "受试者", "质量", "大小", "上传")
         )
-        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        tbl_header = self.table.horizontalHeader()
+        tbl_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        tbl_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for col in (2, 3, 4, 5, 6):
+            tbl_header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self.table.itemSelectionChanged.connect(self._show_selected)
-        root.addWidget(self.table, 1)
+        list_layout.addWidget(self.table, 1)
 
-        lower = QHBoxLayout()
-        details_box = QGroupBox("实验详情与质量诊断")
-        details_layout = QVBoxLayout(details_box)
-        self.details = QTextEdit()
-        self.details.setReadOnly(True)
-        self.details.setMinimumHeight(150)
-        details_layout.addWidget(self.details)
-        tag_form = QFormLayout()
+        self.empty_label = QLabel("暂无本地实验记录；完成采集或调整上方筛选条件后显示。")
+        self.empty_label.setProperty("role", "muted")
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setWordWrap(True)
+        self.empty_label.hide()
+        list_layout.addWidget(self.empty_label)
+        self.splitter.addWidget(list_card)
+
+        # Right: Scrollable inspector (prevents overlap at 960x600 / 1380x840)
+        inspector_scroll = QScrollArea()
+        inspector_scroll.setWidgetResizable(True)
+        inspector_scroll.setMinimumWidth(310)
+        inspector_host = QWidget()
+        inspector_layout = QVBoxLayout(inspector_host)
+        inspector_layout.setContentsMargins(0, 0, 4, 0)
+        inspector_layout.setSpacing(10)
+
+        # Summary card
+        summary_card = QFrame()
+        summary_card.setProperty("role", "surface")
+        summary_box = QVBoxLayout(summary_card)
+        summary_box.setContentsMargins(12, 10, 12, 10)
+        summary_box.setSpacing(8)
+        summary_hdr = QHBoxLayout()
+        summary_title = QLabel("选中实验摘要")
+        summary_title.setProperty("role", "monitorTitle")
+        self.selected_quality_pill = StatusPill("未选择")
+        summary_hdr.addWidget(summary_title)
+        summary_hdr.addStretch(1)
+        summary_hdr.addWidget(self.selected_quality_pill)
+        summary_box.addLayout(summary_hdr)
+        self.summary_grid = KeyValueGrid()
+        self.summary_grid.set_items(
+            [
+                ("会话 ID", "未选择实验"),
+                ("模式与手侧", "—"),
+                ("采集来源", "—"),
+                ("采样参数", "—"),
+                ("文件大小", "—"),
+            ]
+        )
+        summary_box.addWidget(self.summary_grid)
+        inspector_layout.addWidget(summary_card)
+
+        # Upload & Cloud Playback Card
+        upload_card = QFrame()
+        upload_card.setProperty("role", "surface")
+        up_box = QVBoxLayout(upload_card)
+        up_box.setContentsMargins(12, 10, 12, 10)
+        up_box.setSpacing(8)
+        up_hdr = QHBoxLayout()
+        up_title = QLabel("平台上传与回放")
+        up_title.setProperty("role", "sectionTitle")
+        self.upload_progress_label = QLabel("")
+        self.upload_progress_label.setProperty("role", "muted")
+        self.upload_state_pill = StatusPill("未上传")
+        up_hdr.addWidget(up_title)
+        up_hdr.addStretch(1)
+        up_hdr.addWidget(self.upload_progress_label)
+        up_hdr.addWidget(self.upload_state_pill)
+        up_box.addLayout(up_hdr)
+
+        self.upload_progress_bar = QProgressBar()
+        self.upload_progress_bar.setRange(0, 100)
+        self.upload_progress_bar.setFixedHeight(8)
+        self.upload_progress_bar.setTextVisible(False)
+        self.upload_progress_bar.hide()
+        up_box.addWidget(self.upload_progress_bar)
+
+        self.upload_status = QLabel("选择实验后可上传至 EMG 数据管理平台。")
+        self.upload_status.setProperty("role", "caption")
+        self.upload_status.setWordWrap(True)
+        up_box.addWidget(self.upload_status)
+
+        up_buttons = QHBoxLayout()
+        up_buttons.setSpacing(8)
+        self.upload_button = QPushButton("上传到平台")
+        self.upload_button.setProperty("role", "accent")
+        self.upload_button.clicked.connect(self.upload_selected)
+        self.replay_button = QPushButton("打开平台回放")
+        self.replay_button.clicked.connect(self.open_replay)
+        up_buttons.addWidget(self.upload_button, 1)
+        up_buttons.addWidget(self.replay_button, 1)
+        up_box.addLayout(up_buttons)
+        inspector_layout.addWidget(upload_card)
+
+        # Tags & Local File Actions Card
+        local_card = QFrame()
+        local_card.setProperty("role", "surface")
+        loc_box = QVBoxLayout(local_card)
+        loc_box.setContentsMargins(12, 10, 12, 10)
+        loc_box.setSpacing(8)
+        loc_title = QLabel("标签与本地文件")
+        loc_title.setProperty("role", "sectionTitle")
+        loc_box.addWidget(loc_title)
+
+        tag_row = QHBoxLayout()
+        tag_row.setSpacing(6)
         self.tag_name = QLineEdit()
-        self.tag_name.setPlaceholderText("例如 task_group")
+        self.tag_name.setPlaceholderText("标签名 (如 task_group)")
         self.tag_value = QLineEdit()
-        self.tag_value.setPlaceholderText("例如 baseline")
+        self.tag_value.setPlaceholderText("标签值 (如 baseline)")
         self.save_tag_button = QPushButton("保存标签")
         self.save_tag_button.clicked.connect(self._save_tag)
-        tag_form.addRow("标签名", self.tag_name)
-        tag_form.addRow("标签值", self.tag_value)
-        tag_form.addRow("", self.save_tag_button)
-        details_layout.addLayout(tag_form)
-        lower.addWidget(details_box, 3)
+        tag_row.addWidget(self.tag_name, 1)
+        tag_row.addWidget(self.tag_value, 1)
+        tag_row.addWidget(self.save_tag_button)
+        loc_box.addLayout(tag_row)
 
-        actions_box = QGroupBox("本地文件")
-        actions = QVBoxLayout(actions_box)
+        file_buttons = QHBoxLayout()
+        file_buttons.setSpacing(6)
         self.open_button = QPushButton("打开所在目录")
         self.open_button.clicked.connect(self.open_selected)
         self.export_button = QPushButton("导出 ZIP")
@@ -156,96 +321,161 @@ class SessionManagementPanel(QWidget):
         self.delete_button = QPushButton("删除本地实验")
         self.delete_button.setProperty("role", "danger")
         self.delete_button.clicked.connect(self.delete_selected)
-        self.upload_button = QPushButton("上传到平台")
-        self.upload_button.clicked.connect(self.upload_selected)
-        self.replay_button = QPushButton("打开平台回放")
-        self.replay_button.clicked.connect(self.open_replay)
-        self.sync_button = QPushButton("同步云端实验")
-        self.sync_button.clicked.connect(self.sync_cloud)
-        for button in (self.open_button, self.export_button, self.delete_button):
-            actions.addWidget(button)
-        actions.addWidget(self.upload_button)
-        actions.addWidget(self.replay_button)
-        actions.addWidget(self.sync_button)
-        account = QGroupBox("平台账号")
-        account_layout = QFormLayout(account)
-        self.username_edit = QLineEdit()
-        self.username_edit.setPlaceholderText("用户名")
-        self.password_edit = QLineEdit()
-        self.password_edit.setPlaceholderText("密码")
-        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.login_button = QPushButton("登录")
-        self.login_button.clicked.connect(self.login_platform)
-        self.logout_button = QPushButton("登出")
-        self.logout_button.clicked.connect(self.logout_platform)
-        self.devices_button = QPushButton("刷新设备")
-        self.devices_button.clicked.connect(self.refresh_devices)
-        self.account_status = QLabel("未登录")
-        self.account_status.setWordWrap(True)
-        account_layout.addRow("用户名", self.username_edit)
-        account_layout.addRow("密码", self.password_edit)
-        account_layout.addRow(self.login_button, self.logout_button)
-        account_layout.addRow(self.devices_button)
-        account_layout.addRow(self.account_status)
-        actions.addWidget(account)
-        self.cloud_poll = QTimer(self)
-        self.cloud_poll.setInterval(100)
-        self.cloud_poll.timeout.connect(self._poll_cloud_action)
-        self._update_cloud_buttons()
-        actions.addStretch(1)
-        lower.addWidget(actions_box, 1)
-        root.addLayout(lower)
+        file_buttons.addWidget(self.open_button, 1)
+        file_buttons.addWidget(self.export_button, 1)
+        file_buttons.addWidget(self.delete_button, 1)
+        loc_box.addLayout(file_buttons)
+        inspector_layout.addWidget(local_card)
 
-        storage_box = QGroupBox("存储配额与垃圾回收")
-        storage_layout = QGridLayout(storage_box)
+        # Collapsible Diagnostic Details (keeps raw quality JSON & SHA-256 tucked away)
+        self.diagnostic_section = CollapsibleSectionCard(
+            "质量诊断与原始信息", expanded=False, subtle=True
+        )
+        self.details = QTextEdit()
+        self.details.setReadOnly(True)
+        self.details.setMinimumHeight(130)
+        self.diagnostic_section.body_layout.addWidget(self.details)
+        inspector_layout.addWidget(self.diagnostic_section)
+        inspector_layout.addStretch(1)
+
+        inspector_scroll.setWidget(inspector_host)
+        self.splitter.addWidget(inspector_scroll)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 2)
+        root.addWidget(self.splitter, 1)
+
+        # Bottom Collapsible Storage & GC Bar
+        storage_card = QFrame()
+        storage_card.setProperty("role", "surface")
+        storage_layout = QVBoxLayout(storage_card)
+        storage_layout.setContentsMargins(12, 8, 12, 8)
+        storage_layout.setSpacing(6)
+
+        storage_top = QHBoxLayout()
+        storage_top.setSpacing(10)
         self.storage_summary = QLabel("尚未扫描存储")
+        self.storage_summary.setProperty("role", "caption")
         self.storage_summary.setWordWrap(True)
         self.quota_bar = QProgressBar()
         self.quota_bar.setRange(0, 100)
-        self.quota_bar.setTextVisible(True)
+        self.quota_bar.setFixedHeight(10)
+        self.quota_bar.setMinimumWidth(140)
+        self.quota_bar.setMaximumWidth(200)
+        self.quota_bar.setTextVisible(False)
+        self.quota_text = QLabel("0% · 0 B / 50.0 GiB")
+        self.quota_text.setProperty("role", "muted")
+        self.gc_toggle = QPushButton("存储清理")
+        self.gc_toggle.setProperty("role", "ghost")
+        self.gc_toggle.setCheckable(True)
+        storage_top.addWidget(self.storage_summary, 1)
+        storage_top.addWidget(self.quota_bar)
+        storage_top.addWidget(self.quota_text)
+        storage_top.addWidget(self.gc_toggle)
+        storage_layout.addLayout(storage_top)
+
+        self.gc_drawer = QFrame()
+        self.gc_drawer.setProperty("role", "subtleCard")
+        gc_row = QHBoxLayout(self.gc_drawer)
+        gc_row.setContentsMargins(10, 6, 10, 6)
+        gc_row.setSpacing(10)
         self.cleanup_uploaded = QCheckBox("清理已上传 ZIP 缓存")
         self.cleanup_videos = QCheckBox("清理原始视频")
-        self.auto_uploaded = QCheckBox("启动时自动清理已上传 ZIP")
+        self.auto_uploaded = QCheckBox("启动自动清已上传缓存")
         self.auto_uploaded.setChecked(self.config.gc.auto_clean_uploaded_cache)
-        self.auto_video = QCheckBox("按保留天数自动清理原始视频")
+        self.auto_video = QCheckBox("按天自动清原始视频")
         self.auto_video.setChecked(self.config.gc.auto_clean_raw_video_days is not None)
         self.video_days = QSpinBox()
         self.video_days.setRange(1, 3650)
+        self.video_days.setSuffix(" 天")
         self.video_days.setValue(self.config.gc.auto_clean_raw_video_days or 30)
         self.cleanup_button = QPushButton("立即执行清理")
+        self.cleanup_button.setProperty("role", "danger")
         self.cleanup_button.clicked.connect(self.run_cleanup)
         self.auto_uploaded.toggled.connect(self._update_gc_config)
         self.auto_video.toggled.connect(self._update_gc_config)
         self.video_days.valueChanged.connect(self._update_gc_config)
-        storage_layout.addWidget(self.storage_summary, 0, 0, 1, 4)
-        storage_layout.addWidget(self.quota_bar, 1, 0, 1, 4)
-        storage_layout.addWidget(self.cleanup_uploaded, 2, 0)
-        storage_layout.addWidget(self.cleanup_videos, 2, 1)
-        storage_layout.addWidget(self.auto_uploaded, 3, 0, 1, 2)
-        storage_layout.addWidget(self.auto_video, 3, 2)
-        storage_layout.addWidget(self.video_days, 3, 3)
-        storage_layout.addWidget(self.cleanup_button, 4, 3)
-        root.addWidget(storage_box)
+        for widget in (
+            self.cleanup_uploaded,
+            self.cleanup_videos,
+            self.auto_uploaded,
+            self.auto_video,
+            self.video_days,
+        ):
+            gc_row.addWidget(widget)
+        gc_row.addStretch(1)
+        gc_row.addWidget(self.cleanup_button)
+        self.gc_drawer.hide()
+        self.gc_toggle.toggled.connect(self.gc_drawer.setVisible)
+        storage_layout.addWidget(self.gc_drawer)
+        root.addWidget(storage_card)
+
+        self.cloud_poll = QTimer(self)
+        self.cloud_poll.setInterval(120)
+        self.cloud_poll.timeout.connect(self._poll_cloud_action)
+        self._net_poll = QTimer(self)
+        self._net_poll.setInterval(60)
+        self._net_poll.timeout.connect(self._poll_net_action)
+
         self._set_action_state(False)
+        self._sync_account_badge()
         for control in (self.mode_filter, self.upload_filter, self.quality_filter):
             control.currentIndexChanged.connect(self.refresh)
         self.search.textChanged.connect(self.refresh)
 
-    def _set_action_state(self, enabled: bool) -> None:
-        buttons = (
-            self.open_button, self.export_button, self.delete_button, self.save_tag_button,
-            self.upload_button, self.replay_button, self.sync_button,
+    def is_cloud_busy(self) -> bool:
+        return self._net_future is not None
+
+    def shutdown(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.cloud_poll.stop()
+        self._net_poll.stop()
+        self._net_executor.shutdown(wait=False, cancel_futures=True)
+
+    def _sync_account_badge(self) -> None:
+        logged_in = (
+            self.upload_manager is not None and self.upload_manager.client.access_token is not None
         )
-        for button in buttons:
+        if logged_in:
+            self.account_pill.set_status("已登录平台", "positive")
+        else:
+            self.account_pill.set_status("未登录", "neutral")
+
+    def _set_action_state(self, enabled: bool) -> None:
+        for button in (
+            self.open_button,
+            self.export_button,
+            self.delete_button,
+            self.save_tag_button,
+        ):
             button.setEnabled(enabled)
         self._update_cloud_buttons()
 
     def _update_cloud_buttons(self) -> None:
         available = self.upload_manager is not None
+        record = self._selected_record()
+        mirror = self.ledger.get_cloud_mirror(record.session_id) if record else None
+        exp_id = mirror.get("experiment_id") if mirror else None
+        job = self.ledger.get_upload_job_for_session(record.session_id) if record else None
+        already_completed = bool(record and record.uploaded and exp_id is not None)
+        uploading_this = bool(
+            self._cloud_future is not None
+            and job
+            and job.get("status") in {"queued", "uploading", "ingesting"}
+        )
         if hasattr(self, "upload_button"):
-            self.upload_button.setEnabled(available and bool(self._selected_record()))
-            self.replay_button.setEnabled(available and bool(self._selected_record()))
-            self.sync_button.setEnabled(available)
+            self.upload_button.setEnabled(
+                available and record is not None and not already_completed and not uploading_this
+            )
+            self.upload_button.setText("已上传" if already_completed else "上传到平台")
+            self.replay_button.setEnabled(available and record is not None and exp_id is not None)
+        if hasattr(self, "sync_button"):
+            busy = self.is_cloud_busy()
+            self.sync_button.setEnabled(available and not busy)
+            self.login_button.setEnabled(available and not busy)
+            self.logout_button.setEnabled(available and not busy)
+            self.devices_button.setEnabled(available and not busy)
 
     def _selected_id(self) -> str | None:
         selected = self.table.selectedItems()
@@ -258,6 +488,7 @@ class SessionManagementPanel(QWidget):
         return self._records.get(session_id) if session_id else None
 
     def refresh(self) -> None:
+        previous_id = self._selected_id()
         self.ledger.discover_bundles()
         records = self.ledger.list_sessions(
             search=self.search.text(),
@@ -267,9 +498,12 @@ class SessionManagementPanel(QWidget):
         )
         self._records = {record.session_id: record for record in records}
         self.table.setRowCount(0)
+        reselect_row = -1
         for record in records:
             row = self.table.rowCount()
             self.table.insertRow(row)
+            if previous_id and record.session_id == previous_id:
+                reselect_row = row
             values = (
                 record.created_utc or record.finalized_utc or "未知",
                 record.session_id,
@@ -282,9 +516,16 @@ class SessionManagementPanel(QWidget):
             for column, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
                 item.setData(Qt.ItemDataRole.UserRole, record.session_id)
+                item.setToolTip(str(value))
+                if column == 5:
+                    item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
                 self.table.setItem(row, column, item)
+        self.list_count_label.setText(f"{len(records)} 条记录")
+        self.empty_label.setVisible(not records)
         if records:
-            self.table.selectRow(0)
+            self.table.selectRow(reselect_row if reselect_row >= 0 else 0)
         self._show_selected()
         self._refresh_usage()
 
@@ -292,29 +533,65 @@ class SessionManagementPanel(QWidget):
         usage = self.gc.inspect_usage()
         percent = min(100, int(round(usage.usage_ratio * 100)))
         self.quota_bar.setValue(percent)
-        self.quota_bar.setFormat(
+        self.quota_text.setText(
             f"{percent}% · {_format_bytes(usage.total_used_bytes)} / "
             f"{_format_bytes(usage.quota_bytes)}"
         )
         self.storage_summary.setText(
-            f"未上传正式包 {usage.unuploaded_zip_count} 个，"
-            f"已上传缓存 {usage.uploaded_cache_zip_count} 个，"
-            f"原始视频 {_format_bytes(usage.raw_video_bytes)}，"
+            f"未上传正式包 {usage.unuploaded_zip_count} 个 · "
+            f"已上传缓存 {usage.uploaded_cache_zip_count} 个 · "
+            f"原始视频 {_format_bytes(usage.raw_video_bytes)} · "
             f"可用磁盘 {_format_bytes(usage.disk_free_bytes)}"
-            + ("。已超过配额。" if usage.quota_exceeded else "")
+            + ("（已超配额）" if usage.quota_exceeded else "")
         )
 
     def _show_selected(self) -> None:
         record = self._selected_record()
         self._set_action_state(record is not None)
         if record is None:
+            self.selected_quality_pill.set_status("未选择", "neutral")
+            self.summary_grid.set_items(
+                [
+                    ("会话 ID", "未选择实验"),
+                    ("模式与手侧", "—"),
+                    ("采集来源", "—"),
+                    ("采样参数", "—"),
+                    ("文件大小", "—"),
+                ]
+            )
+            self.upload_state_pill.set_status("未选择", "neutral")
+            self.upload_progress_bar.hide()
+            self.upload_status.setText("请在左侧列表选择一条实验记录。")
             self.details.clear()
             self.tag_name.clear()
             self.tag_value.clear()
             return
+
+        q_tone = {
+            "TRACKED": "positive",
+            "WEAK": "warning",
+            "NO_HAND": "danger",
+        }.get(record.quality_state, "neutral")
+        self.selected_quality_pill.set_status(record.quality_state, q_tone)
+        mode_text = "离散手势" if record.mode == "discrete" else "连续采集"
+        hand_text = {"left": "左手", "right": "右手"}.get(record.hand_side, record.hand_side or "—")
+        source_text = "Mock 模拟" if record.source_kind == "mock" else record.source_kind
+        self.summary_grid.set_items(
+            [
+                ("会话 ID", record.session_id),
+                ("模式与手侧", f"{mode_text} · {hand_text}"),
+                ("受试者 / 来源", f"{record.subject_id or '未填'} · {source_text}"),
+                ("采样参数", f"EMG {record.sample_rate_hz} Hz · 视觉 {record.rate_hint_fps} FPS"),
+                ("文件大小", _format_bytes(record.size_bytes)),
+            ]
+        )
+
+        self._render_upload_state(record)
+
         quality = json.dumps(record.quality, ensure_ascii=False, indent=2, sort_keys=True)
         self.details.setPlainText(
             f"会话 {record.session_id}\n"
+            f"路径 {record.bundle_path}\n"
             f"模式 {record.mode} · 任务 {record.task} · 手 {record.hand_side}\n"
             f"EMG {record.sample_rate_hz} Hz · 视觉 {record.rate_hint_fps} FPS · "
             f"来源 {record.source_kind}\n"
@@ -328,54 +605,191 @@ class SessionManagementPanel(QWidget):
             self.tag_name.clear()
             self.tag_value.clear()
 
+    def _render_upload_state(self, record: LocalSessionRecord) -> None:
+        job = self.ledger.get_upload_job_for_session(record.session_id)
+        mirror = self.ledger.get_cloud_mirror(record.session_id)
+        exp_id = mirror.get("experiment_id") if mirror else None
+        frozen = bool(self.upload_manager and self.upload_manager.gate.frozen)
+        status = str(job.get("status")) if job else ""
+
+        if frozen and status in {"queued", "uploading", "ingesting", "paused"}:
+            self.upload_state_pill.set_status("因采集暂停", "warning")
+            self.upload_progress_bar.setRange(0, 100)
+            total = max(1, int(job.get("total_bytes") or record.size_bytes or 1))
+            sent = min(total, int(job.get("bytes_sent") or 0))
+            pct = int(round(sent * 100 / total))
+            self.upload_progress_bar.setValue(pct)
+            self.upload_progress_bar.show()
+            self.upload_progress_label.setText(
+                f"{pct}% · {_format_bytes(sent)} / {_format_bytes(total)}"
+            )
+            self.upload_status.setText("采集进行中已自动冻结上传；停止采集后可恢复续传。")
+            return
+
+        if status == "queued":
+            self.upload_state_pill.set_status("排队中", "warning")
+            self.upload_progress_bar.setRange(0, 0)
+            self.upload_progress_bar.show()
+            self.upload_progress_label.setText("排队等待")
+            self.upload_status.setText("上传任务已排队等待后台执行…")
+        elif status == "uploading":
+            total = max(1, int(job.get("total_bytes") or record.size_bytes or 1))
+            sent = min(total, int(job.get("bytes_sent") or 0))
+            pct = min(99, int(round(sent * 100 / total)))
+            self.upload_state_pill.set_status("分片上传中", "accent")
+            self.upload_progress_bar.setRange(0, 100)
+            self.upload_progress_bar.setValue(pct)
+            self.upload_progress_bar.show()
+            self.upload_progress_label.setText(
+                f"{pct}% · {_format_bytes(sent)} / {_format_bytes(total)}"
+            )
+            self.upload_status.setText("正在按 5 MiB 分片断点上传…")
+        elif status == "ingesting":
+            self.upload_state_pill.set_status("平台处理中", "warning")
+            self.upload_progress_bar.setRange(0, 0)
+            self.upload_progress_bar.show()
+            self.upload_progress_label.setText("服务端转换中")
+            self.upload_status.setText("文件已传完，正在等待平台完成入库与实验生成…")
+        elif status == "paused":
+            total = max(1, int(job.get("total_bytes") or record.size_bytes or 1))
+            sent = min(total, int(job.get("bytes_sent") or 0))
+            pct = int(round(sent * 100 / total))
+            self.upload_state_pill.set_status("已暂停(可续传)", "warning")
+            self.upload_progress_bar.setRange(0, 100)
+            self.upload_progress_bar.setValue(pct)
+            self.upload_progress_bar.show()
+            self.upload_progress_label.setText(f"{pct}% · {_format_bytes(sent)}")
+            self.upload_status.setText(
+                f"已传输 {_format_bytes(sent)}，点击“上传到平台”可断点续传。"
+            )
+        elif status == "failed":
+            self.upload_state_pill.set_status("上传失败", "danger")
+            self.upload_progress_bar.hide()
+            self.upload_progress_label.setText("")
+            err = str((job or {}).get("error") or "未知错误")
+            self.upload_status.setText(f"上传失败：{err}（可点击“上传到平台”重试或续传）")
+        elif record.uploaded or exp_id is not None:
+            self.upload_state_pill.set_status("已上传", "positive")
+            self.upload_progress_bar.hide()
+            self.upload_progress_label.setText("")
+            if exp_id is not None:
+                self.upload_status.setText(
+                    f"已完成上传与入库 · 平台实验 #{exp_id}，可打开 Web 回放。"
+                )
+            else:
+                self.upload_status.setText(
+                    "已上传至平台；等待平台返回实验 ID 或点击“同步云端实验”。"
+                )
+        else:
+            self.upload_state_pill.set_status("未上传", "neutral")
+            self.upload_progress_bar.hide()
+            self.upload_progress_label.setText("")
+            self.upload_status.setText("尚未上传；点击“上传到平台”开始分片上传。")
+
+    def _run_net_task(self, op: str, busy_text: str, fn: Any) -> None:
+        if self._closed or self.upload_manager is None or self.is_cloud_busy():
+            return
+        self._net_op = op
+        self.account_status.setText(busy_text)
+        self._net_future = self._net_executor.submit(fn)
+        self._update_cloud_buttons()
+        self._net_poll.start()
+
+    def _poll_net_action(self) -> None:
+        if self._net_future is None or not self._net_future.done():
+            return
+        self._net_poll.stop()
+        future, self._net_future = self._net_future, None
+        op = self._net_op
+        self._net_op = ""
+        try:
+            result = future.result()
+        except Exception as exc:
+            if op == "login":
+                self.account_status.setText(f"登录失败：{exc}")
+            elif op == "logout":
+                self.account_status.setText(f"登出失败：{exc}")
+            elif op == "devices":
+                self.account_status.setText(f"设备列表失败：{exc}")
+            elif op == "sync":
+                self.account_status.setText(f"同步失败：{exc}")
+            self._sync_account_badge()
+            self._update_cloud_buttons()
+            return
+
+        if op == "login":
+            self.password_edit.clear()
+            self.account_status.setText("已登录平台，可手动上传选中实验或同步云端记录。")
+        elif op == "logout":
+            self.account_status.setText("已登出平台账号。")
+        elif op == "devices":
+            devices = result or []
+            current = next((item for item in devices if item.get("isCurrent")), None)
+            self.account_status.setText(
+                f"已登记设备 {len(devices)} 台"
+                + (f"，当前设备 {current.get('deviceLabel')}" if current else "")
+            )
+        elif op == "sync":
+            results = result or []
+            applied = sum(item.applied for item in results)
+            purged = sum(item.purged for item in results)
+            self.account_status.setText(f"云端同步完成：更新 {applied} 条，清理 {purged} 条。")
+            self.refresh()
+
+        self._sync_account_badge()
+        self._update_cloud_buttons()
+
     def login_platform(self) -> None:
         if self.upload_manager is None:
             return
         username = self.username_edit.text().strip()
         password = self.password_edit.text()
         if not username or not password:
+            self.account_toggle.setChecked(True)
             self.account_status.setText("请输入用户名和密码")
             return
-        try:
-            tokens = self.upload_manager.client.login(username, password)
-        except (ApiError, OSError, ValueError) as exc:
-            self.account_status.setText(f"登录失败：{exc}")
-            return
-        self.account_status.setText(f"已登录，令牌有效期 {tokens.expires_in}s")
+        client = self.upload_manager.client
+        self._run_net_task(
+            "login",
+            "正在登录平台…",
+            lambda: client.login(username, password),
+        )
 
     def logout_platform(self) -> None:
         if self.upload_manager is None:
             return
-        self.upload_manager.client.logout()
-        self.account_status.setText("已登出")
+        client = self.upload_manager.client
+        self._run_net_task("logout", "正在登出平台…", client.logout)
 
     def refresh_devices(self) -> None:
         if self.upload_manager is None:
             return
-        try:
-            devices = self.upload_manager.client.list_devices()
-        except ApiError as exc:
-            self.account_status.setText(f"设备列表失败：{exc}")
-            return
-        current = next((item for item in devices if item.get("isCurrent")), None)
-        self.account_status.setText(
-            f"设备 {len(devices)} 个" + (f"，当前 {current.get('deviceLabel')}" if current else "")
-        )
+        client = self.upload_manager.client
+        self._run_net_task("devices", "正在查询已登记设备…", client.list_devices)
 
     def upload_selected(self) -> None:
         record = self._selected_record()
         if record is None or self.upload_manager is None:
             return
         if self.upload_manager.client.access_token is None:
-            self.account_status.setText("请先登录平台")
+            self.account_toggle.setChecked(True)
+            self.account_status.setText("请先登录平台；登录成功后请再次点击“上传到平台”。")
+            self.upload_status.setText("尚未登录平台，请先在上方登录（当前选中实验已保留）。")
+            self.username_edit.setFocus()
             return
         try:
             self._cloud_future = self.upload_manager.submit_bundle(record)
         except (UploadFrozen, OSError, ValueError) as exc:
-            self.account_status.setText(f"上传暂不可用：{exc}")
+            self.upload_state_pill.set_status("暂不可上传", "warning")
+            self.upload_status.setText(f"上传暂不可用：{exc}")
             return
         self._cloud_action = "upload"
-        self.account_status.setText("上传任务已排队")
+        self.upload_state_pill.set_status("排队中", "warning")
+        self.upload_progress_label.setText("排队等待")
+        self.upload_progress_bar.setRange(0, 0)
+        self.upload_progress_bar.show()
+        self.upload_status.setText("上传任务已排队…")
+        self._update_cloud_buttons()
         self.cloud_poll.start()
 
     def open_replay(self) -> None:
@@ -385,34 +799,54 @@ class SessionManagementPanel(QWidget):
         mirror = self.ledger.get_cloud_mirror(record.session_id)
         experiment_id = mirror.get("experiment_id") if mirror else None
         if experiment_id is None:
-            self.account_status.setText("尚未获得平台实验 ID")
+            self.upload_status.setText("尚未获得平台实验 ID，请等待平台处理完成或同步云端状态。")
             return
         QDesktopServices.openUrl(QUrl(self.upload_manager.replay_url(experiment_id)))
 
     def sync_cloud(self) -> None:
         if self.upload_manager is None or self.upload_manager.client.access_token is None:
-            self.account_status.setText("请先登录平台")
+            self.account_toggle.setChecked(True)
+            self.account_status.setText("请先登录平台后再同步云端实验。")
             return
-        try:
-            results = MirrorSyncClient(self.upload_manager.client, self.ledger).sync_all()
-        except ApiError as exc:
-            self.account_status.setText(f"同步失败：{exc}")
-            return
-        applied = sum(item.applied for item in results)
-        purged = sum(item.purged for item in results)
-        self.account_status.setText(f"同步完成，更新 {applied} 个，清理 {purged} 个")
+        client = self.upload_manager.client
+        ledger = self.ledger
+        self._run_net_task(
+            "sync",
+            "正在同步云端实验镜像…",
+            lambda: MirrorSyncClient(client, ledger).sync_all(),
+        )
 
     def _poll_cloud_action(self) -> None:
-        if self._cloud_future is None or not self._cloud_future.done():
+        if self._cloud_future is None:
+            self.cloud_poll.stop()
+            return
+        if not self._cloud_future.done():
+            record = self._selected_record()
+            if record is not None:
+                self._render_upload_state(record)
             return
         self.cloud_poll.stop()
         future, self._cloud_future = self._cloud_future, None
         try:
             result = future.result()
         except Exception as exc:
-            self.account_status.setText(f"上传失败：{exc}")
+            self.upload_state_pill.set_status("上传失败", "danger")
+            self.upload_progress_label.setText("")
+            self.upload_progress_bar.hide()
+            self.upload_status.setText(f"上传失败：{exc}")
+            self._update_cloud_buttons()
             return
-        self.account_status.setText(f"上传完成，平台实验 {result.experiment_id or '处理中'}")
+        self.upload_state_pill.set_status(
+            "已上传" if result.experiment_id else "平台处理中",
+            "positive" if result.experiment_id else "warning",
+        )
+        self.upload_progress_label.setText("")
+        self.upload_progress_bar.hide()
+        self.upload_status.setText(
+            f"上传完成，平台实验 #{result.experiment_id}"
+            if result.experiment_id
+            else "上传完成，平台正在处理中，请稍后刷新。"
+        )
         self.refresh()
 
     def _save_tag(self) -> None:
@@ -439,14 +873,17 @@ class SessionManagementPanel(QWidget):
         )
         if destination:
             self.ledger.export_bundle(record.session_id, destination)
-            self.storage_summary.setText(f"已导出至 {destination}")
+            self.upload_status.setText(f"已导出本地副本至 {destination}")
 
     def delete_selected(self) -> None:
         record = self._selected_record()
         if record is None:
             return
         answer = QMessageBox.question(
-            self, "删除本地实验", f"删除 {record.session_id} 及其 ZIP？此操作不可撤销。",
+            self,
+            "删除本地实验",
+            f"确定永久删除本地实验「{record.session_id}」（{_format_bytes(record.size_bytes)}）"
+            f"及其本地 ZIP 文件？此操作不可撤销。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -464,6 +901,30 @@ class SessionManagementPanel(QWidget):
         self.gc.update_config(self.config.gc)
 
     def run_cleanup(self) -> None:
+        if (
+            self.cleanup_uploaded.isChecked()
+            or self.cleanup_videos.isChecked()
+            or self.auto_video.isChecked()
+        ):
+            usage = self.gc.inspect_usage()
+            targets = []
+            if self.cleanup_uploaded.isChecked():
+                targets.append(f"已上传缓存 ZIP（{usage.uploaded_cache_zip_count} 个）")
+            if self.cleanup_videos.isChecked():
+                targets.append(f"全部原始视频（{_format_bytes(usage.raw_video_bytes)}）")
+            elif self.auto_video.isChecked():
+                targets.append(f"超过 {self.video_days.value()} 天的原始视频")
+            answer = QMessageBox.question(
+                self,
+                "确认存储清理",
+                "即将清理："
+                + "、".join(targets)
+                + "。\n未上传正式实验 ZIP 仍受保护不会被删除，是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         result = self.gc.run_one_click_cleanup(
             clean_uploaded_cache=self.cleanup_uploaded.isChecked(),
             clean_all_raw_videos=self.cleanup_videos.isChecked(),
@@ -473,9 +934,9 @@ class SessionManagementPanel(QWidget):
         )
         self.refresh()
         self.storage_summary.setText(
-            f"已释放 {_format_bytes(result.total_freed_bytes)}。"
+            f"已释放 {_format_bytes(result.total_freed_bytes)} · "
             f"保护未上传正式包 {len(result.protected_unuploaded_zip_paths)} 个。"
         )
 
 
-__all__ = ["SessionManagementPanel"]
+__all__ = ["ApiError", "SessionManagementPanel"]

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -40,29 +41,81 @@ class CollectionTaskPanel(CollapsibleSectionCard):
     changed = Signal()
     start_requested = Signal(object)
     stop_requested = Signal()
+    readiness_action_requested = Signal(str)
 
     def __init__(self, config: DiscreteCollectionConfig) -> None:
-        super().__init__("采集任务", "待采集", expanded=True)
+        super().__init__("采集任务与试次", "待采集", expanded=True)
         self.config = config
         self.catalog = GestureLabelCatalog.from_config(config)
+        self._readiness_action_key = ""
+
+        # Core session fields & primary CTA mounted inside the pinned workbench bar.
         self.mode = combo(
             "采集模式", (("连续采集", "continuous"), ("离散手势", "discrete")), "continuous"
         )
         self.subject_id = QLineEdit()
-        self.subject_id.setPlaceholderText("输入受试者 ID")
+        self.subject_id.setPlaceholderText("受试者 ID (可选)")
+        self.subject_id.setMinimumWidth(118)
+        self.subject_id.setMaximumWidth(180)
         self.hand_side = combo("采集手", (("右手", "right"), ("左手", "left")), "right")
-        self.task_fields = QWidget()
-        form = QFormLayout(self.task_fields)
-        form.setContentsMargins(0, 0, 0, 0)
-        form.addRow("采集模式", self.mode)
-        form.addRow("受试者 ID", self.subject_id)
-        form.addRow("采集手", self.hand_side)
 
-        self.discrete_section = CollapsibleSectionCard("离散试次", expanded=True)
+        self.task_fields = QWidget()
+        fields_layout = QHBoxLayout(self.task_fields)
+        fields_layout.setContentsMargins(0, 0, 0, 0)
+        fields_layout.setSpacing(8)
+        for caption, widget in (
+            ("模式", self.mode),
+            ("受试者", self.subject_id),
+            ("采集手", self.hand_side),
+        ):
+            lbl = QLabel(caption)
+            lbl.setProperty("role", "caption")
+            fields_layout.addWidget(lbl)
+            fields_layout.addWidget(widget)
+
+        self.start_button = QPushButton("开始采集")
+        self.start_button.setProperty("role", "accent")
+        self.start_button.setMinimumHeight(34)
+        self.start_button.setMinimumWidth(96)
+        self.start_button.clicked.connect(self._start)
+
+        self.stop_button = QPushButton("停止采集")
+        self.stop_button.setProperty("role", "danger")
+        self.stop_button.setMinimumHeight(34)
+        self.stop_button.setMinimumWidth(96)
+        self.stop_button.clicked.connect(self.stop_requested)
+
+        self.readiness_label = QLabel("就绪")
+        self.readiness_label.setProperty("role", "muted")
+        self.readiness_label.setWordWrap(False)
+        self.readiness_action = QPushButton()
+        self.readiness_action.setProperty("role", "ghost")
+        self.readiness_action.hide()
+        self.readiness_action.clicked.connect(
+            lambda: self.readiness_action_requested.emit(self._readiness_action_key)
+        )
+
+        self.task_bar = QFrame()
+        self.task_bar.setObjectName("workbenchTaskBar")
+        bar_layout = QHBoxLayout(self.task_bar)
+        bar_layout.setContentsMargins(16, 8, 16, 8)
+        bar_layout.setSpacing(12)
+        bar_layout.addWidget(self.task_fields)
+        bar_layout.addWidget(self.readiness_label, 1)
+        bar_layout.addWidget(self.readiness_action)
+        cta_row = QHBoxLayout()
+        cta_row.setSpacing(8)
+        cta_row.addWidget(self.start_button)
+        cta_row.addWidget(self.stop_button)
+        bar_layout.addLayout(cta_row)
+
+        # Secondary settings hosted inside the collapsible task drawer section.
+        self.discrete_section = CollapsibleSectionCard("离散试次编排", expanded=True, subtle=True)
         self.timing_section = self._build_timing_section()
         self.motion_section = MotionTuningPanel(config)
         self.motion_mode = self.motion_section.mode
         self.catalog_section = self._build_catalog_section()
+
         self.trial_count = QSpinBox()
         self.trial_count.setAccessibleName("试次数")
         self.trial_count.setRange(1, config.max_actions_per_session)
@@ -73,46 +126,73 @@ class CollectionTaskPanel(CollapsibleSectionCard):
             "balanced_random",
         )
         self.generate_button = QPushButton("生成列表")
+        self.generate_button.setProperty("role", "accent")
         self.generate_button.clicked.connect(self.generate_trials)
         generation = QHBoxLayout()
+        generation.setSpacing(6)
         generation.addWidget(QLabel("试次数"))
         generation.addWidget(self.trial_count)
         generation.addWidget(self.strategy, 1)
         generation.addWidget(self.generate_button)
+
         self.trial_list = DraggableTrialListWidget()
-        self.trial_list.setFixedHeight(135)
-        for section in (self.timing_section, self.catalog_section):
-            self.discrete_section.body_layout.addWidget(section)
+        self.trial_list.setFixedHeight(144)
         self.discrete_section.body_layout.addLayout(generation)
         self.discrete_section.body_layout.addWidget(self.trial_list)
         self.plan_status = QLabel()
+        self.plan_status.setProperty("role", "caption")
         self.plan_status.setWordWrap(True)
         self.discrete_section.body_layout.addWidget(self.plan_status)
+        for section in (self.timing_section, self.catalog_section):
+            self.discrete_section.body_layout.addWidget(section)
 
-        self.start_button = QPushButton("开始采集")
-        self.start_button.setProperty("role", "accent")
-        self.start_button.clicked.connect(self._start)
-        self.stop_button = QPushButton("停止采集")
-        self.stop_button.clicked.connect(self.stop_requested)
-        buttons = QHBoxLayout()
-        buttons.addWidget(self.start_button, 1)
-        buttons.addWidget(self.stop_button, 1)
         self.error = QLabel()
         self.error.setWordWrap(True)
         self.error.setProperty("role", "danger")
         self.error.hide()
 
-        self.body_layout.addWidget(self.task_fields)
-        self.body_layout.addLayout(buttons)
+        self.continuous_hint = QLabel(
+            "连续采集模式会持续记录 16 通道 EMG 与 21 点手部关节点，无需预先生成试次。"
+        )
+        self.continuous_hint.setProperty("role", "caption")
+        self.continuous_hint.setWordWrap(True)
+
         self.body_layout.addWidget(self.error)
-        self.body_layout.addWidget(self.motion_section)
+        self.body_layout.addWidget(self.continuous_hint)
         self.body_layout.addWidget(self.discrete_section)
+
         self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.trial_list.order_changed.connect(self.changed)
         self._mode_changed()
         self.set_active(False)
 
+    def set_readiness_hint(
+        self,
+        text: str,
+        *,
+        tone: str = "muted",
+        action_label: str | None = None,
+        action_key: str = "",
+    ) -> None:
+        role = (
+            tone
+            if tone in {"danger", "positive", "warning"}
+            else "muted"
+        )
+        self.readiness_label.setText(text)
+        if self.readiness_label.property("role") != role:
+            self.readiness_label.setProperty("role", role)
+            self.readiness_label.style().unpolish(self.readiness_label)
+            self.readiness_label.style().polish(self.readiness_label)
+        self._readiness_action_key = action_key
+        if action_label:
+            self.readiness_action.setText(action_label)
+            self.readiness_action.show()
+        else:
+            self.readiness_action.hide()
+
     def _build_timing_section(self) -> CollapsibleSectionCard:
-        section = CollapsibleSectionCard("动作时序")
+        section = CollapsibleSectionCard("动作时序与节奏", expanded=False)
         self.sub_mode = combo(
             "完成后切换",
             (("快速流转", "fast_transition"), ("固定窗口", "fixed_window")),
@@ -148,7 +228,7 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.changed.emit()
 
     def _build_catalog_section(self) -> CollapsibleSectionCard:
-        section = CollapsibleSectionCard("手势标签")
+        section = CollapsibleSectionCard("手势标签与素材管理", expanded=False)
         self.labels = QComboBox()
         self.labels.setAccessibleName("选择手势标签")
         self.label_name = QLineEdit()
@@ -301,6 +381,7 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         )
         self.error.hide()
         self._show_plan_status()
+        self.changed.emit()
 
     def _duration_estimate(self, plan: DiscreteTrialPlan) -> float:
         per_trial = self.config.prepare_countdown_sec + self.config.action_window_sec
@@ -311,7 +392,7 @@ class CollectionTaskPanel(CollapsibleSectionCard):
     def _show_plan_status(self) -> None:
         plan = self.trial_list.plan
         if plan is None:
-            self.plan_status.setText("请生成试次列表。")
+            self.plan_status.setText("离散模式需先生成试次列表。")
             return
         duration = self._duration_estimate(plan)
         limit = self.config.max_session_duration_sec
@@ -322,9 +403,12 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.plan_status.setText(feedback)
 
     def _mode_changed(self) -> None:
-        self.discrete_section.setVisible(self.mode.currentData() == "discrete")
+        is_discrete = self.mode.currentData() == "discrete"
+        self.discrete_section.setVisible(is_discrete)
+        self.continuous_hint.setVisible(not is_discrete)
         self.error.hide()
         self._show_plan_status()
+        self.changed.emit()
 
     def _show_error(self, text: str) -> None:
         self.error.setText(text)
@@ -342,9 +426,11 @@ class CollectionTaskPanel(CollapsibleSectionCard):
             plan = self.trial_list.plan
             if plan is None:
                 self._show_error("请先生成离散试次列表。")
+                self.readiness_action_requested.emit("open_task")
                 return
             if self._duration_estimate(plan) > self.config.max_session_duration_sec + 1e-9:
                 self._show_error("请缩短动作时序或减少试次数，再开始采集。")
+                self.readiness_action_requested.emit("open_task")
                 return
             payload.update(trial_plan=plan.to_list(), trial_strategy=plan.strategy)
         self.error.hide()
@@ -363,3 +449,6 @@ class CollectionTaskPanel(CollapsibleSectionCard):
             self.summary.set_status("采集中", "positive")
         else:
             self.summary.set_status("待采集")
+
+
+__all__ = ["CollectionTaskPanel"]

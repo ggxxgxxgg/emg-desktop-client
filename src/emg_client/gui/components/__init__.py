@@ -1,8 +1,10 @@
 """Shared controls and status widgets used across the workbench."""
 
 from emg_client.gui.components.controls import (
+    ActionBanner,
     CollapsibleSectionCard,
     DeviceSelectorRow,
+    KeyValueGrid,
     LabeledSliderSpin,
     MetricBadge,
     StatusPill,
@@ -13,9 +15,11 @@ from emg_client.gui.theme import DARK_THEME_QSS, LIGHT_THEME_QSS
 __all__ = [
     "DARK_THEME_QSS",
     "LIGHT_THEME_QSS",
+    "ActionBanner",
     "CollapsibleSectionCard",
     "DeviceSelectorRow",
     "DraggableTrialListWidget",
+    "KeyValueGrid",
     "LabeledSliderSpin",
     "MetricBadge",
     "StatusPill",

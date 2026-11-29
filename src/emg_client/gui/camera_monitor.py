@@ -1,4 +1,4 @@
-"""Latest-frame camera preview with hand tracking and discrete collection cues."""
+"""Latest-frame camera preview with aspect-fitted stage, hand tracking, and discrete cues."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -17,9 +17,10 @@ from PySide6.QtGui import (
     QPaintEvent,
     QPen,
 )
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QPushButton, QWidget
 
 from emg_client.contracts.ipc import SharedMemoryPreviewHeader
+from emg_client.gui.theme import get_theme_tokens
 from emg_client.vision.contracts import HAND_LANDMARK_COUNT, HandLandmarkFrame
 from emg_client.vision.gesture_state_machine import DiscretePhase, DiscreteUiSnapshot
 from emg_client.vision.quality import CaptureQualityState
@@ -34,11 +35,11 @@ _SKELETON = (
     (0, 17),
 )
 _DIRECTIONS = {"左": (-1, 0), "右": (1, 0), "前": (0, -1), "后": (0, 1)}
-_SCRIM = QColor(16, 29, 38, 229)
+_SCRIM = QColor(16, 24, 34, 225)
 _TEXT = QColor("#F4F8FB")
 _MUTED = QColor("#C9D6DF")
-_POSITIVE = QColor("#82E2B0")
-_WARNING = QColor("#FFCD82")
+_POSITIVE = QColor("#67D8A1")
+_WARNING = QColor("#F5C15C")
 _ALIGN_CENTER = Qt.AlignmentFlag.AlignCenter
 _ALIGN_LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 
@@ -57,13 +58,19 @@ def _aspect_fit(size: QSize, bounds: QRectF) -> QRectF:
 class CameraMonitor(QWidget):
     """Display one frame at a time and drive trial countdowns from P3's monotonic clock."""
 
+    aspect_changed = Signal(float)
+    frame_dimensions_changed = Signal(int, int)
+    mode_changed = Signal(str)
+    retry_requested = Signal()
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumSize(228, 220)
+        self.setMinimumSize(228, 150)
         self.setAccessibleName("摄像头实时监视")
         self.setObjectName("cameraMonitor")
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
 
+        self._theme = "light"
         self._pixels: np.ndarray | None = None
         self._image = QImage()
         self._header: SharedMemoryPreviewHeader | None = None
@@ -74,6 +81,11 @@ class CameraMonitor(QWidget):
         self._asset_key: tuple | None = None
         self._asset = QImage()
         self._movie: QMovie | None = None
+        self._expected_aspect = 16.0 / 9.0
+        self._camera_state = "preloading"
+        self._camera_message = "正在初始化摄像头预览…"
+        self.last_image_rect = QRectF()
+
         self._clock = QTimer(self)
         self._clock.setInterval(33)
         self._clock.timeout.connect(self.update)
@@ -81,14 +93,84 @@ class CameraMonitor(QWidget):
         self._landmark_expiry.setSingleShot(True)
         self._landmark_expiry.timeout.connect(self.update)
 
+        self.retry_button = QPushButton("重试预览", self)
+        self.retry_button.setProperty("role", "accent")
+        self.retry_button.clicked.connect(self.retry_requested)
+        self.retry_button.hide()
+
         self.last_painted_seq = 0
         self.last_paint_latency_ms: float | None = None
         self.painted_frames = 0
+
+    @property
+    def frame_aspect_ratio(self) -> float:
+        if not self._image.isNull() and self._image.height() > 0:
+            return self._image.width() / self._image.height()
+        return self._expected_aspect
+
+    @property
+    def camera_state(self) -> str:
+        return self._camera_state
+
+    def set_expected_resolution(self, width: int, height: int) -> None:
+        if width > 0 and height > 0:
+            aspect = width / height
+            if abs(aspect - self._expected_aspect) > 1e-3:
+                self._expected_aspect = aspect
+                if self._image.isNull():
+                    self.aspect_changed.emit(self._expected_aspect)
+
+    def set_camera_state(self, state: str, message: str = "") -> None:
+        self._camera_state = state
+        default_messages = {
+            "preloading": "正在初始化摄像头预览…",
+            "waiting_frame": "等待摄像头首帧画面…",
+            "ready": "摄像头预览已就绪",
+            "streaming": "正在采集视觉数据",
+            "unavailable": "未检测到可用摄像头或设备被占用",
+            "error": "摄像头预览加载失败",
+        }
+        self._camera_message = message or default_messages.get(state, "")
+        show_retry = self._image.isNull() and state in {"unavailable", "error"}
+        self.retry_button.setVisible(show_retry)
+        if show_retry:
+            self._position_retry_button()
+        self.update()
+
+    def diagnostic_summary(self) -> str:
+        if self._header is None:
+            return "尚未接收帧"
+        latency = (
+            f"{self.last_paint_latency_ms:.0f} ms"
+            if self.last_paint_latency_ms is not None
+            else "—"
+        )
+        return (
+            f"帧 #{self._header.seq_num} · {self._header.width}×{self._header.height} · "
+            f"绘制延迟 {latency}"
+        )
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self.retry_button.isVisible():
+            self._position_retry_button()
+
+    def _position_retry_button(self) -> None:
+        hint = self.retry_button.sizeHint()
+        bw = max(96, hint.width())
+        bh = max(30, hint.height())
+        self.retry_button.setGeometry(
+            max(8, (self.width() - bw) // 2),
+            min(self.height() - bh - 12, self.height() // 2 + 24),
+            bw,
+            bh,
+        )
 
     def set_mode(self, mode: str) -> None:
         if mode != self._mode:
             self._mode = mode
             self._refresh_cue()
+            self.mode_changed.emit(mode)
             self.update()
 
     def set_session_started(self, timestamp_mono_ns: int) -> None:
@@ -96,10 +178,18 @@ class CameraMonitor(QWidget):
         self._landmarks = None
         self.update()
 
+    def set_theme(self, theme: str) -> None:
+        self._theme = "dark" if theme == "dark" else "light"
+        self.update()
+
     def set_preview_frame(
         self, frame_rgb: np.ndarray, header: SharedMemoryPreviewHeader
     ) -> None:
         """Retain the RGB buffer returned by the preview reader until Qt finishes with it."""
+        prev_aspect = self.frame_aspect_ratio
+        prev_dims = (
+            (self._header.width, self._header.height) if self._header is not None else None
+        )
         pixels = np.ascontiguousarray(frame_rgb)
         self._image = QImage(
             pixels.data, header.width, header.height, pixels.strides[0],
@@ -107,6 +197,15 @@ class CameraMonitor(QWidget):
         )
         self._pixels = pixels
         self._header = header
+        if header.height > 0:
+            self._expected_aspect = header.width / header.height
+        self.retry_button.hide()
+        if self._camera_state in {"preloading", "waiting_frame", "unavailable", "error"}:
+            self._camera_state = "ready"
+        if prev_dims != (header.width, header.height):
+            self.frame_dimensions_changed.emit(header.width, header.height)
+        if abs(self.frame_aspect_ratio - prev_aspect) > 1e-3:
+            self.aspect_changed.emit(self.frame_aspect_ratio)
         self.update()
 
     def set_landmarks(self, frame: HandLandmarkFrame | None) -> None:
@@ -133,6 +232,7 @@ class CameraMonitor(QWidget):
         self._header = None
         self._landmarks = None
         self._session_started_mono_ns = 0
+        self.last_image_rect = QRectF()
         self._landmark_expiry.stop()
         self.last_painted_seq = 0
         self.last_paint_latency_ms = None
@@ -200,21 +300,26 @@ class CameraMonitor(QWidget):
             return None
         return frame
 
+    def _theme_tokens(self) -> dict[str, str]:
+        return get_theme_tokens(self._theme)
+
     def paintEvent(self, event: QPaintEvent) -> None:
+        del event
         now_ns = time.monotonic_ns()
+        tokens = self._theme_tokens()
         with QPainter(self) as painter:
             bounds = QRectF(self.rect())
-            painter.fillRect(bounds, self.palette().base())
             if self._image.isNull():
-                painter.setPen(self.palette().text().color())
-                painter.drawText(bounds, _ALIGN_CENTER, "等待摄像头画面")
+                self.last_image_rect = QRectF()
+                self._draw_empty_state(painter, bounds, tokens)
             else:
+                painter.fillRect(bounds, QColor(tokens["video_stage"]))
                 image_rect = _aspect_fit(self._image.size(), bounds)
+                self.last_image_rect = image_rect
                 painter.drawImage(image_rect, self._image)
                 if self._mode == "continuous":
                     frame = self._fresh_landmarks(now_ns)
                     self._draw_tracking(painter, image_rect, frame)
-                self._draw_frame_metrics(painter, now_ns)
             if self._mode == "discrete" and self._snapshot is not None:
                 self._draw_guidance(painter, bounds, self._snapshot, now_ns)
 
@@ -225,34 +330,67 @@ class CameraMonitor(QWidget):
             )
             self.painted_frames += 1
 
-    def _draw_frame_metrics(self, painter: QPainter, now_ns: int) -> None:
-        header = self._header
-        if header is None:
-            return
-        latency = max(0, (now_ns - header.timestamp_mono_ns) / 1_000_000)
-        if self.last_painted_seq == header.seq_num and self.last_paint_latency_ms is not None:
-            latency = self.last_paint_latency_ms
-        if self._mode == "discrete" and self._snapshot is not None:
-            return
-        bounds = QRectF(self.width() - 123, 8, 115, 24)
-        self._badge(painter, bounds, f"#{header.seq_num}  {latency:.0f} ms", _MUTED)
+    def _draw_empty_state(
+        self, painter: QPainter, bounds: QRectF, tokens: dict[str, str]
+    ) -> None:
+        painter.fillRect(bounds, QColor(tokens["surface_subtle"]))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # Subtle viewfinder reticle so the aspect-fitted stage reads cleanly before frames arrive.
+        pen_color = QColor(tokens["border"])
+        painter.setPen(QPen(pen_color, 1.5))
+        inset = bounds.adjusted(14, 14, -14, -14)
+        corner = min(18.0, inset.width() * 0.08, inset.height() * 0.08)
+        for sx, sy, dx, dy in (
+            (inset.left(), inset.top(), 1, 1),
+            (inset.right(), inset.top(), -1, 1),
+            (inset.left(), inset.bottom(), 1, -1),
+            (inset.right(), inset.bottom(), -1, -1),
+        ):
+            painter.drawLine(QPointF(sx, sy), QPointF(sx + dx * corner, sy))
+            painter.drawLine(QPointF(sx, sy), QPointF(sx, sy + dy * corner))
+
+        title = {
+            "preloading": "正在预加载摄像头预览",
+            "waiting_frame": "等待摄像头首帧画面",
+            "unavailable": "摄像头暂不可用",
+            "error": "摄像头预览加载失败",
+        }.get(self._camera_state, "等待摄像头画面")
+        painter.setPen(
+            QColor(tokens["danger"])
+            if self._camera_state in {"unavailable", "error"}
+            else QColor(tokens["text"])
+        )
+        painter.setFont(self._font(11, bold=True))
+        title_rect = QRectF(24, bounds.center().y() - 32, bounds.width() - 48, 24)
+        painter.drawText(title_rect, _ALIGN_CENTER, title)
+        if self._camera_message:
+            painter.setPen(QColor(tokens["muted"]))
+            painter.setFont(self._font(9))
+            msg_rect = QRectF(24, bounds.center().y() - 4, bounds.width() - 48, 28)
+            painter.drawText(
+                msg_rect, _ALIGN_CENTER, self._elide(painter, self._camera_message, msg_rect)
+            )
 
     def _draw_tracking(
         self, painter: QPainter, image_rect: QRectF, frame: HandLandmarkFrame | None
     ) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        bounds = QRectF(8, 8, 95, 24)
+        badge_x = image_rect.left() + 10
+        badge_y = image_rect.top() + 10
         if frame is None:
             return
         if frame.quality.state == CaptureQualityState.NO_HAND or not frame.hand_detected:
-            self._badge(painter, bounds, "未检测到手部", _MUTED)
+            self._badge(painter, QRectF(badge_x, badge_y, 102, 24), "未检测到手部", _MUTED)
             return
 
         tracked = frame.quality.state == CaptureQualityState.TRACKED
         status = "已追踪" if tracked else "追踪较弱"
         color = _POSITIVE if tracked else _WARNING
         self._badge(
-            painter, bounds, f"{status} {frame.quality.visible_points}/{HAND_LANDMARK_COUNT}", color
+            painter,
+            QRectF(badge_x, badge_y, 108, 24),
+            f"{status} {frame.quality.visible_points}/{HAND_LANDMARK_COUNT}",
+            color,
         )
         coordinates = frame.norm_landmarks_xy
         if coordinates is None or coordinates.shape != (HAND_LANDMARK_COUNT, 2):
@@ -260,8 +398,10 @@ class CameraMonitor(QWidget):
         if not np.isfinite(coordinates).all():
             return
         points = [
-            QPointF(image_rect.left() + x * image_rect.width(),
-                    image_rect.top() + y * image_rect.height())
+            QPointF(
+                image_rect.left() + x * image_rect.width(),
+                image_rect.top() + y * image_rect.height(),
+            )
             for x, y in coordinates
         ]
         painter.save()
@@ -278,7 +418,7 @@ class CameraMonitor(QWidget):
     def _badge(self, painter: QPainter, bounds: QRectF, text: str, color: QColor) -> None:
         self._card(painter, bounds, _SCRIM, 4)
         painter.setPen(color)
-        painter.setFont(self._font(9))
+        painter.setFont(self._font(9, bold=True))
         painter.drawText(bounds, _ALIGN_CENTER, text)
 
     def _draw_guidance(
@@ -288,9 +428,9 @@ class CameraMonitor(QWidget):
         phase = snapshot["phase"]
         if phase in {DiscretePhase.IDLE, DiscretePhase.COMPLETED}:
             if snapshot["session_completed"]:
-                done = QRectF(0, 0, min(214, bounds.width() - 24), 30)
+                done = QRectF(0, 0, min(228, bounds.width() - 24), 32)
                 done.moveCenter(bounds.center())
-                self._badge(painter, done, snapshot["prompt_title"], _TEXT)
+                self._badge(painter, done, snapshot["prompt_title"], _POSITIVE)
             return
 
         remaining, progress = self._countdown(snapshot, now_ns)
@@ -298,8 +438,11 @@ class CameraMonitor(QWidget):
         gesture = trial.get("gesture_name", "")
         success = snapshot["action_completed_check"]
         title = snapshot["prompt_title"]
-        card = QRectF(0, 0, min(326.0, bounds.width() - 24), min(172.0, bounds.height() - 58))
+        max_card_h = max(92.0, bounds.height() - 56.0)
+        card = QRectF(0, 0, min(326.0, bounds.width() - 24), min(172.0, max_card_h))
         card.moveCenter(bounds.center() - QPointF(0, 12))
+        if card.bottom() > bounds.bottom() - 42:
+            card.moveBottom(bounds.bottom() - 42)
         self._card(painter, card, _SCRIM, 8)
 
         label = QRectF(card.left() + 14, card.top() + 7, card.width() - 62, 20)
@@ -310,7 +453,7 @@ class CameraMonitor(QWidget):
         self._draw_countdown_ring(painter, ring, remaining, progress)
 
         title_area = QRectF(card.left() + 13, card.bottom() - 45, card.width() - 26, 26)
-        painter.setFont(self._font(14, bold=True))
+        painter.setFont(self._font(14 if card.height() >= 135 else 12, bold=True))
         painter.setPen(_POSITIVE if success else _TEXT)
         painter.drawText(title_area, _ALIGN_CENTER, self._elide(painter, title, title_area))
         if trial and phase != DiscretePhase.START_PAUSE:
@@ -324,7 +467,12 @@ class CameraMonitor(QWidget):
             painter.drawText(area, _ALIGN_CENTER, self._elide(painter, detail, area))
 
         if phase != DiscretePhase.START_PAUSE and not success:
-            cue = QRectF(card.left() + 12, card.top() + 31, card.width() - 24, card.height() - 80)
+            cue = QRectF(
+                card.left() + 12,
+                card.top() + 31,
+                card.width() - 24,
+                max(24.0, card.height() - 80),
+            )
             self._draw_cue(painter, cue, gesture, now_ns)
         self._draw_motion_bar(painter, bounds, snapshot)
 
@@ -364,7 +512,6 @@ class CameraMonitor(QWidget):
         if direction is None:
             return
         dx, dy = direction
-        # Move the arrow along its indicated axis to show the gesture direction.
         animation = (now_ns % 800_000_000) / 800_000_000
         axis = QPointF(dx, dy)
         side = QPointF(-dy, dx)
@@ -386,14 +533,19 @@ class CameraMonitor(QWidget):
         painter.setPen(_TEXT)
         painter.setFont(self._font(9, bold=True))
         evidence = snapshot.get("motion_evidence_state", "idle")
-        label = {"candidate": "确认动作中", "confirmed": "已确认运动", "settling": "确认停稳中",
-                 "latched": "动作完成"}.get(evidence, "运动检测")
+        label = {
+            "candidate": "确认动作中",
+            "confirmed": "已确认运动",
+            "settling": "确认停稳中",
+            "latched": "动作完成",
+        }.get(evidence, "运动检测")
         painter.drawText(bar.adjusted(9, 0, -9, 0), _ALIGN_LEFT, label)
         unit = "图像/s" if snapshot.get("motion_metric_unit") == "image/s" else "m/s"
         text = f"{snapshot['motion_velocity_m_s']:.3f} {unit}"
         painter.drawText(
             bar.adjusted(9, 0, -9, 0),
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, text,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            text,
         )
 
     def _font(self, point_size: int, *, bold: bool = False) -> QFont:
@@ -412,3 +564,43 @@ class CameraMonitor(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(color)
         painter.drawRoundedRect(bounds, radius, radius)
+
+
+class CameraViewportStage(QWidget):
+    """Host widget that sizes CameraMonitor strictly to the live frame's aspect ratio."""
+
+    def __init__(self, monitor: CameraMonitor, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.monitor = monitor
+        self.monitor.setParent(self)
+        self._focus_mode = False
+        self.monitor.aspect_changed.connect(lambda _ratio: self._relayout_child())
+
+    def set_focus_mode(self, focused: bool) -> None:
+        self._focus_mode = focused
+        self._relayout_child()
+
+    def target_height_for_width(self, width: int, max_height: int) -> int:
+        aspect = max(0.25, self.monitor.frame_aspect_ratio)
+        ideal = round(max(1, width) / aspect)
+        return max(150, min(max_height, ideal))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._relayout_child()
+
+    def _relayout_child(self) -> None:
+        w = max(1, self.width())
+        h = max(1, self.height())
+        aspect = max(0.25, self.monitor.frame_aspect_ratio)
+        fit_w = w
+        fit_h = round(w / aspect)
+        if fit_h > h:
+            fit_h = h
+            fit_w = min(w, round(h * aspect))
+        x = (w - fit_w) // 2
+        y = (h - fit_h) // 2 if self._focus_mode else 0
+        self.monitor.setGeometry(QRect(x, y, fit_w, fit_h))
+
+
+__all__ = ["CameraMonitor", "CameraViewportStage"]

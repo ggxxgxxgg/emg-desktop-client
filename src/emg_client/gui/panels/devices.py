@@ -38,42 +38,67 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.scan_dialog.scan_requested.connect(self.scan_requested)
         self.scan_dialog.stop_requested.connect(self.cancel_scan_requested)
         self.scan_dialog.connect_requested.connect(self._connect_scanned_device)
+
         self.source = combo(
             "数据源", (("Mock 模拟设备", "mock"), ("蓝牙腕带", "ble")), config.source_kind
         )
-        self.tick_unit = combo("设备时间戳单位", (("毫秒 (ms)", "ms"), ("微秒 (µs)", "us")),
-                               config.tick_unit)
+        self.tick_unit = combo(
+            "设备时间戳单位", (("毫秒 (ms)", "ms"), ("微秒 (µs)", "us")), config.tick_unit
+        )
         self.device_row = DeviceSelectorRow("EMG 设备")
+        self.device_row.refresh.setText("扫描设备")
         self.sample_rate = LabeledSliderSpin(
             "目标采样率", 1000, 2000, config.sample_rate_hz, suffix=" Hz"
         )
         self.connect_button = QPushButton("连接")
-        self.connect_button.setToolTip("连接选中的 EMG 设备")
+        self.connect_button.setProperty("role", "accent")
+        self.connect_button.setToolTip("连接或断开选中的 EMG 设备")
         self.rate = MetricBadge("到达率")
         self.drops = MetricBadge("丢包")
         self.ticks = MetricBadge("异常 tick")
+
         form = QFormLayout()
+        form.setSpacing(8)
         form.addRow("数据源", self.source)
-        form.addRow("时间戳单位", self.tick_unit)
         self.body_layout.addLayout(form)
         self.body_layout.addWidget(self.device_row)
-        self.device_row.refresh.setText("扫描设备")
         self.device_details = QLabel()
+        self.device_details.setProperty("role", "caption")
         self.device_details.setWordWrap(True)
         self.body_layout.addWidget(self.device_details)
-        self.scan_status = QLabel("点击扫描设备，选择腕带后连接。")
+
+        self.scan_status = QLabel("点击“扫描设备”查看周围腕带，选择后连接。")
+        self.scan_status.setProperty("role", "caption")
         self.scan_status.setWordWrap(True)
-        self.link_status = QLabel("连接后自动保活，停止采集保留连接。")
-        self.link_status.setWordWrap(True)
         self.body_layout.addWidget(self.scan_status)
-        self.body_layout.addWidget(self.link_status)
         self.body_layout.addWidget(self.sample_rate)
         self.body_layout.addWidget(self.connect_button)
+
+        self.link_summary = QLabel("连接后自动保活，停止采集保持长连接。")
+        self.link_summary.setProperty("role", "caption")
+        self.link_summary.setWordWrap(True)
+        self.body_layout.addWidget(self.link_summary)
+
+        # Keep detailed protocol metrics and tick unit cleanly tucked in an expandable section.
+        self.diagnostics_section = CollapsibleSectionCard(
+            "链路诊断与时间戳单位", expanded=False, subtle=True
+        )
+        diag_form = QFormLayout()
+        diag_form.setSpacing(6)
+        diag_form.addRow("时间戳单位", self.tick_unit)
+        self.diagnostics_section.body_layout.addLayout(diag_form)
+        self.link_status = QLabel("尚未建立连接。")
+        self.link_status.setProperty("role", "caption")
+        self.link_status.setWordWrap(True)
+        self.diagnostics_section.body_layout.addWidget(self.link_status)
         stats = QHBoxLayout()
+        stats.setSpacing(6)
         for badge in (self.rate, self.drops, self.ticks):
             stats.addWidget(badge)
         stats.addStretch(1)
-        self.body_layout.addLayout(stats)
+        self.diagnostics_section.body_layout.addLayout(stats)
+        self.body_layout.addWidget(self.diagnostics_section)
+
         self._set_options()
         self._refresh_enabled()
         self.source.currentIndexChanged.connect(self._source_changed)
@@ -124,19 +149,22 @@ class BleDevicePanel(CollapsibleSectionCard):
         box = self.device_row.device
         text = box.currentText() if self.config.source_kind == "ble" and box.currentData() else ""
         self.device_details.setText(text)
+        self.device_details.setVisible(bool(text))
         box.setToolTip(text)
 
     def set_devices(self, devices: list[dict]) -> None:
         self.scan_dialog.set_devices(devices)
         self._ble_devices = [
-            (f"{item.get('name') or '腕带'} · {item['device_id']} · "
-             + (f"{item['rssi']} dBm" if item.get('rssi') is not None else "RSSI未知"),
-             item["device_id"]) for item in devices
+            (
+                f"{self._short_name(item.get('name'))} · {item['device_id']} · "
+                + (f"{item['rssi']} dBm" if item.get("rssi") is not None else "RSSI未知"),
+                item["device_id"],
+            )
+            for item in devices
         ]
         if not self._ble_devices or self.config.source_kind != "ble":
             self._set_options()
         else:
-            # Keep an open popup and its selection stable while RSSI/name updates arrive.
             box = self.device_row.device
             with QSignalBlocker(box):
                 for name, device_id in self._ble_devices:
@@ -151,6 +179,11 @@ class BleDevicePanel(CollapsibleSectionCard):
         elif self.config.source_kind == "ble":
             self.device_row.status.set_status(f"{len(self._ble_devices)} 台")
 
+    @staticmethod
+    def _short_name(raw_name: object) -> str:
+        text = str(raw_name or "").strip()
+        return "未命名腕带" if not text or text.lower() == "unknown" else text
+
     def _connect_scanned_device(self, identity: str) -> None:
         index = self.device_row.device.findData(identity)
         if index < 0:
@@ -163,10 +196,12 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.scan_dialog.update_status(text, payload)
 
     def _connect_clicked(self) -> None:
-        self.connection_requested.emit({
-            "connect": not (self._connected or self._maintaining),
-            "emg_config": asdict(self.config),
-        })
+        self.connection_requested.emit(
+            {
+                "connect": not (self._connected or self._maintaining),
+                "emg_config": asdict(self.config),
+            }
+        )
 
     def set_scanning(self, scanning: bool) -> None:
         self._scanning = scanning
@@ -198,8 +233,13 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.device_row.refresh.setEnabled(editable and is_ble)
         self.sample_rate.setEnabled(editable and not self._scanning)
         self.connect_button.setEnabled(
-            idle and (self._connected or self._maintaining or not is_ble
-                      or bool(self.config.target_device_id))
+            idle
+            and (
+                self._connected
+                or self._maintaining
+                or not is_ble
+                or bool(self.config.target_device_id)
+            )
         )
 
     def update_status(self, payload: dict) -> None:
@@ -210,30 +250,45 @@ class BleDevicePanel(CollapsibleSectionCard):
         self._maintaining = bool(payload.get("connection_requested", self._connected))
         self.connection_ready = self._connected and bool(link.get("phase1_ready", True))
         streaming = bool(payload.get("is_streaming"))
-        self.connect_button.setText("断开" if self._connected else (
-            "取消重连" if self._maintaining else "连接"
-        ))
+        self.connect_button.setText(
+            "断开" if self._connected else ("取消重连" if self._maintaining else "连接")
+        )
+        btn_role = "danger" if (self._connected or self._maintaining) else "accent"
+        if self.connect_button.property("role") != btn_role:
+            self.connect_button.setProperty("role", btn_role)
+            self.connect_button.style().unpolish(self.connect_button)
+            self.connect_button.style().polish(self.connect_button)
+
         self.summary.set_status(
-            "采集中" if streaming else ("连接就绪" if self.connection_ready else (
-                "正在连接" if self._busy else "未连接"
-            )),
+            "采集中"
+            if streaming
+            else (
+                "连接就绪"
+                if self.connection_ready
+                else ("正在连接" if self._busy else "未连接")
+            ),
             "positive" if self._connected else "neutral",
         )
         if link:
-            phase = {"idle": "未连接", "connecting": "正在连接", "reconnecting": "正在重连",
-                     "connected_phase1": "连接就绪", "streaming": "采集中",
-                     "starting_phase2": "正在开流", "disconnecting": "正在断开"}.get(
-                         link.get("phase"), link.get("phase", "")
-                     )
+            phase = {
+                "idle": "未连接",
+                "connecting": "正在连接",
+                "reconnecting": "正在重连",
+                "connected_phase1": "连接就绪",
+                "streaming": "采集中",
+                "starting_phase2": "正在开流",
+                "disconnecting": "正在断开",
+            }.get(link.get("phase"), link.get("phase", ""))
             if link.get("unexpected_disconnect_count") and not self._connected:
                 phase = "连接中断／等待恢复"
+            mtu = link.get("negotiated_mtu") or "未知"
+            self.link_summary.setText(f"状态：{phase} · MTU {mtu}")
             self.link_status.setText(
                 f"{phase} · 保活发送 {link.get('cmd4_heartbeat_sent_count', 0)} / "
                 f"应答 {link.get('heartbeat_ack_count', 0)} / "
                 f"缺应答 {link.get('heartbeat_ack_timeout_count', 0)}\n"
                 f"重连 {link.get('reconnect_success_count', 0)} / "
-                f"{link.get('reconnect_attempt_count', 0)} · "
-                f"MTU {link.get('negotiated_mtu') or '未知'}"
+                f"{link.get('reconnect_attempt_count', 0)} · MTU {mtu}"
             )
         quality = payload.get("quality_metrics", {})
         drops = payload.get("sample_accounting", {}).get("drop_overflow", 0)

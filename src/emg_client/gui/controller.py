@@ -43,8 +43,12 @@ class WorkbenchController(QObject):
     status_received = Signal(object)
 
     def __init__(
-        self, window: EmgMainWindow, supervisor: ProcessSupervisor, settings_path: Path | None,
-        *, prepare_camera_on_start: bool = True,
+        self,
+        window: EmgMainWindow,
+        supervisor: ProcessSupervisor,
+        settings_path: Path | None,
+        *,
+        prepare_camera_on_start: bool = True,
     ) -> None:
         super().__init__(window)
         self.window = window
@@ -112,6 +116,7 @@ class WorkbenchController(QObject):
         self._camera_timer.setInterval(300)
         self._camera_timer.setSingleShot(True)
         self._camera_timer.timeout.connect(self._prepare_camera)
+
         window.changed.connect(self._settings_changed)
         window.processing_panel.update_requested.connect(self._queue_filter)
         window.ble_panel.connection_requested.connect(self._configure_device)
@@ -120,9 +125,12 @@ class WorkbenchController(QObject):
         window.camera_panel.scan_requested.connect(self._discover_cameras)
         window.camera_panel.preview_requested.connect(self._prepare_camera)
         window.camera_panel.changed.connect(self._queue_camera_preview)
+        window.camera_monitor.retry_requested.connect(self._prepare_camera)
         window.ble_panel.changed.connect(self._refresh_controls)
+        window.task_panel.changed.connect(self._refresh_controls)
         window.task_panel.start_requested.connect(self.start_session)
         window.task_panel.stop_requested.connect(self.stop_session)
+        window.task_panel.readiness_action_requested.connect(self._handle_readiness_action)
         window.task_panel.motion_section.apply_requested.connect(self._apply_motion)
         window.task_panel.motion_section.save_requested.connect(self._save_motion_defaults)
         window.closing.connect(self.close)
@@ -134,12 +142,23 @@ class WorkbenchController(QObject):
         self._startup = self._background.submit(self.supervisor.start_all)
         self._poll.start()
 
+    def _handle_readiness_action(self, action_key: str) -> None:
+        if action_key == "open_ble":
+            self.window.open_drawer_section("ble")
+        elif action_key == "retry_camera":
+            self._prepare_camera()
+        elif action_key == "open_task":
+            self.window.open_drawer_section("task")
+
     def _show_preview_frame(self) -> None:
         latest = self._preview_bridge.take_latest()
         if latest is None:
             return
         header, frame = latest
         self.window.camera_monitor.set_preview_frame(frame, header)
+        self.window.camera_diag_label.setText(
+            f"帧诊断：{self.window.camera_monitor.diagnostic_summary()}"
+        )
 
     def _set_preview_session(self, payload: dict, started_mono_ns: int) -> None:
         shm_name = payload.get("shm_preview_name")
@@ -148,6 +167,7 @@ class WorkbenchController(QObject):
         self.window.camera_monitor.set_mode(
             "discrete" if self._session.get("collection_mode") == "discrete" else "continuous"
         )
+        self.window.camera_monitor.set_camera_state("streaming")
         self.window.camera_monitor.set_session_started(started_mono_ns)
         self.window.camera_monitor.set_discrete_snapshot(payload.get("discrete_snapshot"))
         self._preview_bridge.attach(
@@ -163,7 +183,8 @@ class WorkbenchController(QObject):
 
     def _warmup_samples_for(self, seq_start: int) -> int:
         applicable = [
-            epoch for epoch in self._filter_epochs
+            epoch
+            for epoch in self._filter_epochs
             if int(epoch.get("sample_seq_at_change", 0)) <= seq_start
         ]
         if not applicable:
@@ -171,6 +192,40 @@ class WorkbenchController(QObject):
         epoch = max(applicable, key=lambda item: int(item.get("sample_seq_at_change", 0)))
         elapsed = max(0, seq_start - int(epoch.get("sample_seq_at_change", 0)))
         return max(0, int(epoch.get("warmup_samples", 0)) - elapsed)
+
+    def _update_live_motion_card(
+        self,
+        *,
+        feedback: dict | None = None,
+        discrete_snapshot: dict | None = None,
+    ) -> None:
+        if discrete_snapshot:
+            phase = discrete_snapshot.get("phase")
+            title = discrete_snapshot.get("prompt_title", "")
+            trial = discrete_snapshot.get("current_trial") or {}
+            idx = trial.get("trial_no", discrete_snapshot.get("current_trial_index", 0) + 1)
+            total = discrete_snapshot.get("total_trials", 0)
+            ratio = float(discrete_snapshot.get("motion_progress_ratio", 0.0))
+            vel = float(discrete_snapshot.get("motion_velocity_m_s", 0.0))
+            unit = "图像/s" if discrete_snapshot.get("motion_metric_unit") == "image/s" else "m/s"
+            self.window.live_motion_bar.setValue(min(100, max(0, int(round(ratio * 100)))))
+            self.window.live_motion_bar.setFormat(f"运动检测 · {vel:.3f} {unit}")
+            if phase in {"prepare", "action_window", "fast_transition_hold"} and total:
+                self.window.live_phase_label.setText(f"第 {idx}/{total} 个手势 · {title}")
+            elif title:
+                self.window.live_phase_label.setText(title)
+            return
+        if feedback and feedback.get("sample"):
+            sample = feedback["sample"]
+            vel = float(sample.get("smoothed_velocity_m_s", 0.0))
+            th_on = max(1e-6, float(feedback.get("threshold_on", 0.1)))
+            ratio = min(1.0, max(0.0, vel / th_on))
+            unit = feedback.get("metric_unit", "m/s")
+            self.window.live_motion_bar.setValue(int(round(ratio * 100)))
+            cnt = feedback.get("completed_count", 0)
+            self.window.live_motion_bar.setFormat(
+                f"运动检测 · {vel:.3f} / {th_on:.3f} {unit} · 已完成 {cnt} 次"
+            )
 
     def _drain_monitor_updates(self) -> None:
         monitor = self.window.waveform_monitor
@@ -180,13 +235,14 @@ class WorkbenchController(QObject):
             if isinstance(update, HandLandmarkFrame):
                 self.window.camera_monitor.set_landmarks(update)
             elif isinstance(update, dict):
-                self.window.task_panel.motion_section.show_feedback(update.get("motion_feedback"))
+                motion_fb = update.get("motion_feedback")
+                self.window.task_panel.motion_section.show_feedback(motion_fb)
                 frame = update.get("landmark_frame")
                 if isinstance(frame, HandLandmarkFrame):
                     self.window.camera_monitor.set_landmarks(frame)
-                self.window.camera_monitor.set_discrete_snapshot(
-                    update.get("discrete_snapshot")
-                )
+                snap = update.get("discrete_snapshot")
+                self.window.camera_monitor.set_discrete_snapshot(snap)
+                self._update_live_motion_card(feedback=motion_fb, discrete_snapshot=snap)
 
     def _settings_changed(self) -> None:
         self._settings_dirty = True
@@ -219,9 +275,14 @@ class WorkbenchController(QObject):
             if self._state != "active" or self._closing or self._motion_request:
                 panel.status.setText("正在处理采集或参数更新，请稍候。")
                 return
-            request = self._request(Role.P3_VISION, Command.UPDATE_CONFIG, {
-                "session_id": self._session["session_id"], "motion_settings": values,
-            })
+            request = self._request(
+                Role.P3_VISION,
+                Command.UPDATE_CONFIG,
+                {
+                    "session_id": self._session["session_id"],
+                    "motion_settings": values,
+                },
+            )
         except (ValueError, TypeError, RuntimeError, queue.Full) as exc:
             panel.status.setText(f"参数未应用：{exc}")
             return
@@ -258,6 +319,12 @@ class WorkbenchController(QObject):
         self._save()
 
     def _queue_camera_preview(self) -> None:
+        self.window.camera_monitor.set_expected_resolution(
+            self.config.vision.width, self.config.vision.height
+        )
+        self.window.camera_res_label.setText(
+            f"{self.config.vision.width}×{self.config.vision.height} · 预览"
+        )
         self._camera_pending = True
         if self._state == "idle":
             self._camera_ready = False
@@ -270,11 +337,18 @@ class WorkbenchController(QObject):
         if self._camera_request is not None:
             self._camera_pending = True
             return
+        self.window.camera_monitor.set_expected_resolution(
+            self.config.vision.width, self.config.vision.height
+        )
+        self.window.camera_monitor.set_camera_state("preloading")
         try:
-            self._camera_request = self._request(Role.P3_VISION, Command.PREPARE_CAMERA, {
-                "vision_config": asdict(self.config.vision),
-            })
+            self._camera_request = self._request(
+                Role.P3_VISION,
+                Command.PREPARE_CAMERA,
+                {"vision_config": asdict(self.config.vision)},
+            )
         except (RuntimeError, queue.Full) as exc:
+            self.window.camera_monitor.set_camera_state("error", str(exc))
             self.window.show_notice(f"无法预加载摄像头：{exc}", error=True)
             return
         self._camera_pending = False
@@ -288,6 +362,8 @@ class WorkbenchController(QObject):
             return
         self.window.camera_monitor.set_mode("continuous")
         self.window.camera_monitor.set_discrete_snapshot(None)
+        if self.window.camera_monitor.camera_state in {"preloading", "error", "unavailable"}:
+            self.window.camera_monitor.set_camera_state("waiting_frame")
         self._preview_bridge.attach(str(name), ready_event=self.supervisor.preview_ready_event)
         self._preview_bridge.trigger()
 
@@ -330,9 +406,11 @@ class WorkbenchController(QObject):
         if not self._ready or self._closing or self._device_busy or self._state != "idle":
             return
         try:
-            self._ble_scan_request = self._request(Role.P2_EMG, Command.DISCOVER_DEVICES, {
-                "emg_config": asdict(self.config.emg),
-            })
+            self._ble_scan_request = self._request(
+                Role.P2_EMG,
+                Command.DISCOVER_DEVICES,
+                {"emg_config": asdict(self.config.emg)},
+            )
         except (RuntimeError, queue.Full) as exc:
             self.window.show_notice(f"扫描失败：{exc}", error=True)
             return
@@ -344,7 +422,7 @@ class WorkbenchController(QObject):
     def _configure_device(self, payload: dict) -> None:
         if self._ble_scan_request:
             self._connect_after_scan = payload
-            self._discover_ble()  # cancel native scan before creating its client
+            self._discover_ble()
             return
         self.window.show_notice("正在连接腕带…" if payload.get("connect") else "正在断开腕带…")
         self._request_device(Command.CONFIGURE_DEVICE, payload)
@@ -371,11 +449,11 @@ class WorkbenchController(QObject):
         idle = self._state == "idle"
         blocked = not self._ready or self._closing or self._failed_roles
         self.window.task_panel.set_active(
-            self._state == "active", pending=blocked or self._device_busy or bool(
-                self._camera_request or self._ble_scan_request
-            ) or not (
-                idle or self._state == "active"
-            ),
+            self._state == "active",
+            pending=blocked
+            or self._device_busy
+            or bool(self._camera_request or self._ble_scan_request)
+            or not (idle or self._state == "active"),
         )
         self.window.ble_panel.set_busy(blocked or self._device_busy)
         self.window.ble_panel.set_locked(not idle)
@@ -387,6 +465,7 @@ class WorkbenchController(QObject):
             )
         if idle and self._prepare_camera_on_start and not self._camera_ready:
             self.window.task_panel.start_button.setEnabled(False)
+
         text, tone = {
             "idle": ("待采集", "neutral"),
             "starting": ("正在启动", "warning"),
@@ -394,16 +473,95 @@ class WorkbenchController(QObject):
             "stopping": ("正在保存", "warning"),
         }[self._state]
         self.window.session_badge.set_status(text, tone)
+        self.window.waveform_monitor.set_acquisition_active(self._state == "active")
+        self.window.live_phase_pill.set_status(text, tone)
+
+        self._update_readiness_display()
+
+    def _update_readiness_display(self) -> None:
+        task = self.window.task_panel
+        ble_text = (
+            "Mock 就绪"
+            if self.config.emg.source_kind == "mock"
+            else ("BLE 已连接" if self.window.ble_panel.connection_ready else "BLE 未连接")
+        )
+        cam_text = (
+            "摄像头就绪"
+            if (self._camera_ready or not self._prepare_camera_on_start)
+            else ("预加载中" if self._camera_request else "预览未就绪")
+        )
+        rec_text = " · 录原始视频" if self.config.vision.record_raw_video else ""
+        self.window.live_hw_label.setText(f"EMG：{ble_text} · 视觉：{cam_text}{rec_text}")
+
+        if self._state == "active":
+            elapsed = max(0, int(time.monotonic() - self._session_clock))
+            mins, secs = divmod(elapsed, 60)
+            is_disc = self._session.get("collection_mode") == "discrete"
+            mode_lbl = "离散手势" if is_disc else "连续采集"
+            task.set_readiness_hint(
+                f"{mode_lbl}进行中 · {mins:02d}:{secs:02d} / 05:00", tone="positive"
+            )
+            if not is_disc:
+                self.window.live_phase_label.setText(
+                    f"连续采集进行中（已采 {mins:02d}:{secs:02d}）"
+                )
+            return
+        if self._state == "starting":
+            task.set_readiness_hint("正在启动采集进程…", tone="warning")
+            return
+        if self._state == "stopping":
+            task.set_readiness_hint("正在保存实验包，请稍候…", tone="warning")
+            return
+        if not self._ready:
+            task.set_readiness_hint("正在初始化后台进程…", tone="muted")
+            return
+        if self._ble_scan_request:
+            task.set_readiness_hint("正在扫描蓝牙设备…", tone="warning")
+            return
+        if self.config.emg.source_kind == "ble" and not self.window.ble_panel.connection_ready:
+            task.set_readiness_hint(
+                "需先连接蓝牙腕带",
+                tone="warning",
+                action_label="连接腕带",
+                action_key="open_ble",
+            )
+            return
+        if self._prepare_camera_on_start and not self._camera_ready:
+            if self._camera_request:
+                task.set_readiness_hint("正在预加载摄像头预览…", tone="warning")
+            else:
+                task.set_readiness_hint(
+                    "摄像头预览未就绪",
+                    tone="danger",
+                    action_label="重试预览",
+                    action_key="retry_camera",
+                )
+            return
+        if task.mode.currentData() == "discrete" and task.trial_list.plan is None:
+            task.set_readiness_hint(
+                "离散模式需先生成试次列表",
+                tone="warning",
+                action_label="生成试次",
+                action_key="open_task",
+            )
+            return
+        if task.mode.currentData() == "discrete" and task.trial_list.plan is not None:
+            task.set_readiness_hint(
+                f"就绪 · {len(task.trial_list.plan)} 个离散试次",
+                tone="positive",
+            )
+        else:
+            task.set_readiness_hint("就绪 · 可开始连续采集", tone="positive")
 
     def start_session(self, payload: dict) -> None:
         if not self._ready or self._closing or self._device_busy or self._state != "idle":
             return
         if self.config.emg.source_kind == "ble" and not self.window.ble_panel.connection_ready:
             self.window.show_notice("请先扫描、选择腕带并连接，等待显示连接就绪。", error=True)
-            self.window.ble_panel.set_expanded(True)
+            self.window.open_drawer_section("ble")
             return
         if self._camera_request or (self._prepare_camera_on_start and not self._camera_ready):
-            self.window.show_notice("请先等待摄像头预览就绪，失败时点击重新加载预览。", error=True)
+            self.window.show_notice("请先等待摄像头预览就绪，失败时点击重试预览。", error=True)
             return
         self.window.show_notice("")
         self._session = {
@@ -423,7 +581,6 @@ class WorkbenchController(QObject):
 
     def _request_start(self, role: Role) -> None:
         payload = dict(self._session)
-        # Each producer receives the current settings even if it was already idle and connected.
         if role in (Role.P2_EMG, Role.P3_VISION):
             payload["config"] = self.config.to_dict()
         try:
@@ -483,6 +640,10 @@ class WorkbenchController(QObject):
             self._motion_sent = None
         self.window.task_panel.motion_section.apply_button.setEnabled(True)
         self.window.task_panel.motion_section.feedback.setText("采集已停止。")
+        self.window.task_panel.motion_section.state_badge.set_status("未运行", "neutral")
+        self.window.live_motion_bar.setValue(0)
+        self.window.live_motion_bar.setFormat("运动检测 · 待采集")
+        self.window.live_phase_label.setText("采集已结束，可查看实验数据或继续下一次采集。")
         self._state = "idle"
         self.window.cloud_upload_manager.set_collection_active(False)
         self._refresh_controls()
@@ -511,18 +672,20 @@ class WorkbenchController(QObject):
             self._motion_request = None
             self._motion_sent = None
             panel.apply_button.setEnabled(True)
-        # Producers report a stop error before their final drained snapshot. Keep
-        # the request until SESSION_STOPPED so P4 can save the received data.
+
         if event != Event.SCAN_PROGRESS and not (
-            event == Event.ERROR and request == Command.STOP_SESSION
+            event == Event.ERROR
+            and request == Command.STOP_SESSION
             and role in (Role.P2_EMG, Role.P3_VISION)
         ):
             self._pending.pop(status.correlation_id, None)
+
         if role == Role.P2_EMG and event == Event.SCAN_PROGRESS:
             if status.correlation_id == self._ble_scan_request:
                 self.window.ble_panel.set_devices(payload.get("devices", []))
                 self.window.ble_panel.set_scan_status(payload.get("message", "扫描中…"), payload)
             return
+
         if role == Role.P2_EMG and request == Command.DISCOVER_DEVICES:
             self._ble_scan_request = None
             self.window.ble_panel.set_scanning(False)
@@ -533,12 +696,16 @@ class WorkbenchController(QObject):
                 f"收到 {count} 台 BLE 设备，匹配 {matched} 台。"
             )
             if not count and not payload.get("error"):
-                message += ("收到广播但没有有效设备ID。" if payload.get("advertisement_count")
-                            else "本轮未收到设备广播。")
+                message += (
+                    "收到广播但没有有效设备ID。"
+                    if payload.get("advertisement_count")
+                    else "本轮未收到设备广播。"
+                )
             elif count and not matched:
                 message += "可在列表中按名称或地址选择，连接时验证服务。"
             self.window.ble_panel.set_devices(payload.get("devices", []))
             self.window.ble_panel.set_scan_status(message, payload)
+
         if role == Role.P3_VISION:
             if request == Command.PREPARE_CAMERA:
                 self._camera_request = None
@@ -546,14 +713,19 @@ class WorkbenchController(QObject):
                 self._camera_ready = True
                 if self._state in ("idle", "stopping"):
                     self._attach_idle_preview(payload)
-            elif event == Event.ERROR and (request == Command.PREPARE_CAMERA
-                                          or payload.get("preview_enabled") is False):
+            elif event == Event.ERROR and (
+                request == Command.PREPARE_CAMERA or payload.get("preview_enabled") is False
+            ):
                 self._camera_ready = False
                 self._clear_preview_session()
+                self.window.camera_monitor.set_camera_state(
+                    "error", str(payload.get("error") or "无法打开摄像头")
+                )
                 self.window.camera_panel.summary.set_status("预览失败，请重试", "warning")
             if request == Command.PREPARE_CAMERA and self._camera_pending:
                 self._camera_timer.start()
             self._refresh_controls()
+
         if role == Role.P2_EMG and "filter_epochs" in payload:
             self._filter_epochs = payload["filter_epochs"]
         if role == Role.P2_EMG and "is_connected" in payload:
@@ -563,40 +735,51 @@ class WorkbenchController(QObject):
             )
             drops = payload.get("sample_accounting", {}).get("drop_overflow", 0)
             self.window.drop_badge.set_value(str(drops), "warning" if drops else "neutral")
+            self.window.drop_badge.setVisible(bool(drops))
+
         if role == Role.P3_VISION and "diagnostics" in payload:
-            self.window.task_panel.motion_section.show_feedback(payload.get("motion_feedback"))
+            motion_fb = payload.get("motion_feedback")
+            self.window.task_panel.motion_section.show_feedback(motion_fb)
             self.window.camera_panel.update_status(payload)
-            self.window.camera_monitor.set_discrete_snapshot(payload.get("discrete_snapshot"))
+            snap = payload.get("discrete_snapshot")
+            self.window.camera_monitor.set_discrete_snapshot(snap)
+            self._update_live_motion_card(feedback=motion_fb, discrete_snapshot=snap)
             fps = payload["diagnostics"].get("capture_fps", 0.0)
+            preview_ok = bool(payload.get("preview_enabled") and payload["is_streaming"])
             self.window.vision_badge.set_value(
-                f"{fps:.1f} FPS" if payload.get("session_active") else (
-                    "预览就绪" if payload.get("preview_enabled")
-                    and payload["is_streaming"] else "—"
-                )
+                f"{fps:.1f} FPS"
+                if payload.get("session_active")
+                else ("预览就绪" if preview_ok else "—")
             )
             if (
                 self._state == "active"
                 and self._session.get("collection_mode") == "discrete"
                 and payload.get("session_id") == self._session.get("session_id")
-                and payload.get("discrete_snapshot", {}).get("session_completed")
+                and (snap or {}).get("session_completed")
             ):
                 self.stop_session()
+
         if role == Role.P2_EMG:
             if request == Command.CONFIGURE_DEVICE:
                 self._device_busy = False
                 if event == Event.DEVICE_CONFIGURED:
                     self.window.show_notice(
-                        "腕带连接就绪，未采集时也会保活。" if payload.get("is_connected")
-                        else "腕带已断开。"
+                        "腕带连接就绪，未采集时也会保活。"
+                        if payload.get("is_connected")
+                        else "腕带已断开。",
+                        tone="positive" if payload.get("is_connected") else "neutral",
                     )
             self._refresh_controls()
+
         if request == Command.DISCOVER_DEVICES and self._connect_after_scan:
             connect = self._connect_after_scan
             self._connect_after_scan = None
             if event != Event.ERROR and not self._closing:
                 self._configure_device(connect)
+
         if request == Command.UPDATE_CONFIG and self._filter_payload is not None:
             self._filter_timer.start()
+
         if event == Event.ERROR:
             self.window.show_notice(payload.get("error", "采集进程报告错误。"), error=True)
             if request == Command.START_SESSION and self._state == "starting":
@@ -625,14 +808,14 @@ class WorkbenchController(QObject):
             if role == Role.P4_STORAGE and request == Command.STOP_SESSION:
                 if summary := payload.get("bundle_summary"):
                     self.window.session_panel.refresh()
-                    filename = Path(summary['zip_path']).name
+                    filename = Path(summary["zip_path"]).name
                     if self._session_error or self._failed_roles:
                         self.window.show_notice(
                             f"已保存已接收数据  {filename}；采集停止异常，请检查质量记录与日志。",
                             error=True,
                         )
                     else:
-                        self.window.show_notice(f"已保存实验  {filename}")
+                        self.window.show_notice(f"已保存实验  {filename}", tone="positive")
                 self._return_to_idle()
             elif request == Command.STOP_SESSION and self._state == "stopping":
                 self._stops[role] = payload
@@ -641,8 +824,11 @@ class WorkbenchController(QObject):
                 self._finalize_if_ready()
 
     def _check_workers(self) -> None:
-        dead = {role for role, worker in self.supervisor.workers.items()
-                if worker.process.exitcode is not None}
+        dead = {
+            role
+            for role, worker in self.supervisor.workers.items()
+            if worker.process.exitcode is not None
+        }
         if dead <= self._failed_roles:
             return
         self._failed_roles = dead
@@ -682,8 +868,10 @@ class WorkbenchController(QObject):
                 self.handle_status(status)
             self._drain_monitor_updates()
             self._check_workers()
-            if self._state == "active" and time.monotonic() - self._session_clock >= 300:
-                self.stop_session()
+            if self._state == "active":
+                self._update_readiness_display()
+                if time.monotonic() - self._session_clock >= 300:
+                    self.stop_session()
 
         if self._camera_scan is not None and self._camera_scan.done():
             try:
@@ -733,8 +921,10 @@ class WorkbenchController(QObject):
 
     def _complete_close(self) -> None:
         if (
-            self._startup is not None or self._settings_write is not None
-            or self._camera_scan is not None or self._state != "idle"
+            self._startup is not None
+            or self._settings_write is not None
+            or self._camera_scan is not None
+            or self._state != "idle"
         ):
             return
         if self._ready and self._shutdown is None:
@@ -749,6 +939,7 @@ class WorkbenchController(QObject):
                 _LOG.exception("Failed to stop acquisition workers")
         self._background.shutdown(wait=False)
         if not self._cloud_closed:
+            self.window.session_panel.shutdown()
             self.window.cloud_upload_manager.shutdown()
             self._cloud_closed = True
         self._clear_preview_session()

@@ -1,7 +1,7 @@
 """Live controls for the EMG pipeline."""
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QCheckBox, QFormLayout
+from PySide6.QtWidgets import QCheckBox, QFormLayout, QHBoxLayout, QLabel
 
 from emg_client.config.models import EmgConfig
 from emg_client.emg.filter_config import EmgPipelineConfig
@@ -15,19 +15,22 @@ class EmgProcessingPanel(CollapsibleSectionCard):
     def __init__(self, config: EmgConfig):
         super().__init__("EMG 预处理", "实时")
         self.config = config
-        self.bandpass = QCheckBox("启用带通")
+        self.bandpass = QCheckBox("启用带通滤波")
         self.bandpass.setChecked(config.enable_bandpass)
         self.normalize = QCheckBox("启用归一化")
         self.normalize.setChecked(config.enable_normalize)
-        self.order = LabeledSliderSpin("带通阶数", 1, 10, config.bandpass_order)
+
         self.lowcut = LabeledSliderSpin(
             "低截止频率", 0.1, 999.8, config.bandpass_low_hz, decimals=1, suffix=" Hz"
         )
         self.highcut = LabeledSliderSpin(
             "高截止频率", 0.2, 999.9, config.bandpass_high_hz, decimals=1, suffix=" Hz"
         )
+        self.order = LabeledSliderSpin("带通阶数", 1, 10, config.bandpass_order)
+
         self.notch = combo(
-            "陷波策略", (("关闭", "none"), ("单频", "single"), ("梳状", "comb")),
+            "陷波策略",
+            (("关闭", "none"), ("单频", "single"), ("梳状", "comb")),
             config.notch_strategy or ("comb" if config.enable_notch else "none"),
         )
         self.notch_freq = combo(
@@ -37,19 +40,39 @@ class EmgProcessingPanel(CollapsibleSectionCard):
             self.notch_freq.addItem(f"{config.notch_freq_hz:g} Hz", config.notch_freq_hz)
             self.notch_freq.setCurrentIndex(self.notch_freq.count() - 1)
         self.rectify = combo(
-            "整流方式", (("关闭", "none"), ("全波", "full_wave"), ("均方根 (RMS)", "rms")),
+            "整流方式",
+            (("关闭", "none"), ("全波", "full_wave"), ("均方根 (RMS)", "rms")),
             config.rectify_mode or ("full_wave" if config.enable_rectify else "none"),
         )
+
+        toggles = QHBoxLayout()
+        toggles.addWidget(self.bandpass)
+        toggles.addWidget(self.normalize)
+        toggles.addStretch(1)
+        self.body_layout.addLayout(toggles)
+
+        for control in (self.lowcut, self.highcut):
+            self.body_layout.addWidget(control)
+            control.value_changed.connect(self._update)
+
         form = QFormLayout()
+        form.setSpacing(8)
         form.addRow("陷波策略", self.notch)
         form.addRow("工频", self.notch_freq)
         form.addRow("整流方式", self.rectify)
-        self.body_layout.addWidget(self.bandpass)
-        for control in (self.order, self.lowcut, self.highcut):
-            self.body_layout.addWidget(control)
-            control.value_changed.connect(self._update)
         self.body_layout.addLayout(form)
-        self.body_layout.addWidget(self.normalize)
+
+        self.advanced_section = CollapsibleSectionCard(
+            "高级滤波参数", expanded=False, subtle=True
+        )
+        self.advanced_section.body_layout.addWidget(self.order)
+        hint = QLabel("修改立即发送至采集进程；原始未滤波数据始终独立保留。")
+        hint.setProperty("role", "caption")
+        hint.setWordWrap(True)
+        self.advanced_section.body_layout.addWidget(hint)
+        self.order.value_changed.connect(self._update)
+        self.body_layout.addWidget(self.advanced_section)
+
         for control in (self.notch, self.notch_freq, self.rectify):
             control.currentIndexChanged.connect(self._update)
         for control in (self.bandpass, self.normalize):
@@ -88,4 +111,5 @@ class EmgProcessingPanel(CollapsibleSectionCard):
         cfg.enable_rectify = cfg.rectify_mode != "none"
         cfg.enable_normalize = self.normalize.isChecked()
         pipeline = EmgPipelineConfig.from_emg_config(cfg)
+        self.summary.set_status("归一化" if cfg.enable_normalize else "µV 滤波", "neutral")
         self.update_requested.emit({"pipeline_config": pipeline.to_dict()})
