@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Sequence
+from copy import copy
 from typing import Any
 
 import numpy as np
@@ -17,6 +18,7 @@ from emg_client.emg.stages import (
     NormalizeStage,
     NotchStage,
     RectifyStage,
+    SosFilterStage,
     fuse_sos_stages,
 )
 
@@ -90,8 +92,28 @@ class EmgPipeline:
         *,
         preserve_from: tuple[BandpassStage, NotchStage, RectifyStage, NormalizeStage] | None,
     ) -> tuple[BandpassStage, NotchStage, RectifyStage, NormalizeStage, np.ndarray, np.ndarray]:
-        bp_stage = BandpassStage.from_config(cfg, num_channels=self._num_channels)
-        notch_stage = NotchStage.from_config(cfg, num_channels=self._num_channels)
+        previous_cfg = getattr(self, "_config", None)
+        bp_keys = ("fs", "enable_bandpass", "lowcut_hz", "highcut_hz", "bandpass_order")
+        notch_keys = ("fs", "notch_strategy", "notch_freq_hz", "notch_width_mode",
+                      "notch_bandwidth_hz", "notch_q", "notch_order", "notch_ripple_db",
+                      "highcut_hz", "nyquist_margin_hz", "comb_max_freq_hz")
+
+        def unchanged(keys: tuple[str, ...]) -> bool:
+            return previous_cfg is not None and all(
+                getattr(previous_cfg, key) == getattr(cfg, key) for key in keys)
+
+        if hasattr(self, "_bandpass_stage") and unchanged(bp_keys):
+            bp_stage = copy(self._bandpass_stage)
+            SosFilterStage.__init__(bp_stage, bp_stage.name, bp_stage.sos,
+                                   enabled=bp_stage.enabled, num_channels=self._num_channels)
+        else:
+            bp_stage = BandpassStage.from_config(cfg, num_channels=self._num_channels)
+        if hasattr(self, "_notch_stage") and unchanged(notch_keys):
+            notch_stage = copy(self._notch_stage)
+            SosFilterStage.__init__(notch_stage, notch_stage.name, notch_stage.sos,
+                                   enabled=notch_stage.enabled, num_channels=self._num_channels)
+        else:
+            notch_stage = NotchStage.from_config(cfg, num_channels=self._num_channels)
         rectify_stage = RectifyStage.from_config(cfg, num_channels=self._num_channels)
         normalize_stage = NormalizeStage.from_config(cfg, num_channels=self._num_channels)
 
@@ -370,7 +392,9 @@ class EmgPipeline:
             )
 
         n_samples = batch.sample_count
-        filtered_uv = self._transform_2d(batch.raw_uv)
+        filtered_uv = np.asarray(self._transform_2d(batch.raw_uv), dtype=np.float64)
+        if filtered_uv.shape != batch.raw_uv.shape:
+            raise ValueError(f"filtered_uv shape {filtered_uv.shape} != {batch.raw_uv.shape}")
 
         self._warmup_remaining = max(0, self._warmup_remaining - n_samples)
         self._total_samples_processed += n_samples
@@ -391,5 +415,5 @@ class EmgPipeline:
             tick_ms=batch.tick_ms,
             filtered_uv=filtered_uv,
             tick_raw=batch.tick_raw, tick_unit=batch.tick_unit, clock_epoch_id=batch.clock_epoch_id,
-            t_stream_s=batch.t_stream_s,
+            t_stream_s=batch.t_stream_s, _trusted=True,
         )

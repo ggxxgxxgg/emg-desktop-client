@@ -15,8 +15,6 @@ from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from typing import Any
 
-import numpy as np
-
 from emg_client.emg.contracts import (
     BleConstants,
     BleDeviceConfig,
@@ -1752,24 +1750,6 @@ class BleakEmgSource(EmgDeviceSource):
             self._streaming = True
         return False
 
-    @staticmethod
-    def _concat_batches(batches: list[EmgBatch]) -> EmgBatch:
-        if len(batches) == 1:
-            return batches[0]
-        first = batches[0]
-        return EmgBatch(
-            source_kind=first.source_kind,
-            device_id=first.device_id,
-            seq_start=first.seq_start,
-            t_host_mono_ns=np.concatenate([b.t_host_mono_ns for b in batches]),
-            t_device_s=np.concatenate([b.t_device_s for b in batches]),
-            raw_uv=np.vstack([b.raw_uv for b in batches]),
-            tick_ms=np.concatenate([b.tick_ms for b in batches if b.tick_ms is not None]),
-            tick_raw=np.concatenate([b.tick_raw for b in batches]),
-            tick_unit=first.tick_unit, clock_epoch_id=first.clock_epoch_id,
-            t_stream_s=np.concatenate([b.t_stream_s for b in batches]),
-        )
-
     def _drain_pending_packets(self, timeout_s: float) -> list[tuple[int, bytes]]:
         packets: list[tuple[int, bytes]] = []
         try:
@@ -1805,14 +1785,10 @@ class BleakEmgSource(EmgDeviceSource):
         return self._decode_packets(self._drain_pending_packets(0.0))
 
     def _decode_packets(self, packets: list[tuple[int, bytes]]) -> EmgBatch | None:
-        batches: list[EmgBatch] = []
-        for pkt_ns, raw_bytes in packets:
-            if self._packet_observer is not None:
+        if self._packet_observer is not None:
+            for pkt_ns, raw_bytes in packets:
                 self._packet_observer(pkt_ns, raw_bytes)
-            batch = self._parser.parse_packet_to_batch(raw_bytes, t_host_mono_ns=pkt_ns)
-            if batch is not None:
-                batches.append(batch)
-        return self._concat_batches(batches) if batches else None
+        return self._parser.parse_packets_to_batch(packets)
 
     def read_batch(self, timeout_s: float = 0.05) -> EmgBatch | None:
         """Read next decoded EmgBatch while driving 5s cmd=4 heartbeat and stall watchdog."""

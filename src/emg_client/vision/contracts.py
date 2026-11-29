@@ -159,3 +159,52 @@ __all__ = [
     "VisionFramePacket",
     "VisionStreamDiagnostics",
 ]
+
+@dataclass(frozen=True, slots=True)
+class VideoRecordingSummary:
+    """Conservation and storage accounting summary for a raw video recording session."""
+
+    session_id: str
+    camera_id: str
+    enabled: bool
+    codec_fourcc: str
+    container_ext: str
+    video_path: str | None
+    frames_csv_path: str | None
+    width: int
+    height: int
+    target_fps: float
+    submitted_frames: int
+    written_frames: int
+    dropped_frames: int
+    bytes_written: int
+    write_errors: int
+    peak_queue_depth: int
+    finalized: bool
+    partial_cleaned: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+
+@dataclass(frozen=True, slots=True)
+class OfflineBackfillSummary:
+    """Summary telemetry for post-capture offline full-frame MediaPipe backfill."""
+
+    session_id: str
+    camera_id: str
+    video_path: str
+    frames_csv_path: str
+    output_csv_path: str | None
+    total_video_frames: int
+    inferred_frames: int
+    tracked_hand_frames: int
+    no_hand_frames: int
+    csv_rows_written: int
+    elapsed_ms: float
+    active_delegate: str
+    completed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)

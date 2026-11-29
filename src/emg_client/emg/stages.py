@@ -339,6 +339,134 @@ class NotchStage(SosFilterStage):
         )
 
 
+class _RollingMoments:
+    """Fixed storage and blockwise sliding sums; O(N*C), including periodic rebasing.
+
+    Recompute once per ring turn to bound floating-point drift independent of stream
+    length. Z-score moments are centered on an observed value to avoid DC cancellation.
+    """
+
+    def __init__(self, window: int, channels: int, *, centered: bool) -> None:
+        self.window = window
+        self.centered = centered
+        self.ring = np.zeros((window, channels), dtype=np.float64)
+        self.total = np.zeros(channels, dtype=np.float64)
+        self.total_sq = np.zeros(channels, dtype=np.float64)
+        self.suffix = np.zeros((window + 1, channels), dtype=np.float64)
+        self.suffix_sq = np.zeros_like(self.suffix) if centered else None
+        self.previous_origin = np.zeros(channels, dtype=np.float64)
+        self.steps = np.arange(1, window + 1)[:, None]
+        self.origin = np.zeros(channels, dtype=np.float64)
+        self.compensation = np.zeros(channels, dtype=np.float64)
+        self.position = 0
+        self.seen = 0
+
+    def reset(self) -> None:
+        self.ring.fill(0.0)
+        self.total.fill(0.0)
+        self.total_sq.fill(0.0)
+        self.suffix.fill(0.0)
+        if self.suffix_sq is not None:
+            self.suffix_sq.fill(0.0)
+        self.previous_origin.fill(0.0)
+        self.compensation.fill(0.0)
+        self.origin.fill(0.0)
+        self.position = 0
+        self.seen = 0
+
+    def migrate(self, previous: _RollingMoments) -> None:
+        keep = min(self.window - 1, previous.window - 1, previous.seen)
+        if not keep:
+            return
+        start = (previous.position - keep) % previous.window
+        split = min(keep, previous.window - start)
+        self.ring[:split] = previous.ring[start:start + split]
+        self.ring[split:keep] = previous.ring[:keep - split]
+        self.seen = keep
+        self.position = keep
+        self._rebase()
+
+    def _rebase(self) -> None:
+        count = min(self.seen, self.window)
+        valid = self.ring[:count]
+        if self.centered:
+            if count == self.window:
+                # Both halves are centered on a value inside that half. Merging
+                # their variances avoids subtracting large, almost equal moments
+                # when the signal settles to a constant after a large transient.
+                self.previous_origin[:] = valid[-1]
+                centered = valid[::-1] - self.previous_origin
+                self.suffix[:-1] = np.cumsum(centered, axis=0)[::-1]
+                self.suffix_sq[:-1] = np.cumsum(np.square(centered), axis=0)[::-1]
+                self.total.fill(0.0)
+                self.total_sq.fill(0.0)
+            else:
+                self.origin[:] = valid[0]
+                centered = valid - self.origin
+                self.total[:] = centered.sum(axis=0)
+                self.total_sq[:] = np.square(centered).sum(axis=0)
+        else:
+            # Prefix of the new turn + suffix of the previous turn. All terms are
+            # nonnegative, avoiding catastrophic subtraction as a signal goes quiet.
+            if count == self.window:
+                reverse = valid[::-1]
+                sums = np.cumsum(reverse - reverse[0], axis=0)
+                sums += self.steps[:count] * reverse[0]
+                self.suffix[:-1] = np.maximum(sums[::-1], 0.0)
+                self.total.fill(0.0)
+                self.compensation.fill(0.0)
+            else:
+                self.total[:] = valid.sum(axis=0)
+
+    def transform(self, values: np.ndarray, *, eps: float = 0.0) -> np.ndarray:
+        result = np.empty_like(values)
+        offset = 0
+        while offset < len(values):
+            size = min(len(values) - offset, self.window - self.position)
+            incoming = values[offset:offset + size]
+            slot = self.ring[self.position:self.position + size]
+            counts = np.minimum(self.window, self.seen + self.steps[:size])
+            if self.centered:
+                if self.position == 0:
+                    self.origin[:] = incoming[0]
+                current = incoming - self.origin
+                sums = np.cumsum(current, axis=0) + self.total
+                sq_sums = np.cumsum(np.square(current), axis=0) + self.total_sq
+                count_new = self.position + self.steps[:size]
+                count_old = counts - count_new
+                tail = self.suffix[self.position + 1:self.position + size + 1]
+                tail_sq = self.suffix_sq[self.position + 1:self.position + size + 1]
+                mean_new = sums / count_new
+                mean_old = tail / np.maximum(count_old, 1)
+                difference = (self.origin - self.previous_origin) + mean_new - mean_old
+                weight_old = count_old / counts
+                mean = mean_new - difference * weight_old
+                m2_new = np.maximum(sq_sums - sums * mean_new, 0)
+                m2_old = np.maximum(tail_sq - tail * mean_old, 0)
+                variance = ((m2_new + m2_old + np.square(difference) * count_new * weight_old)
+                            / counts)
+                result[offset:offset + size] = (current - mean) / np.maximum(
+                    np.sqrt(variance), eps)
+                self.total_sq[:] = sq_sums[-1]
+            else:
+                partial = np.cumsum(incoming - incoming[0], axis=0)
+                partial += self.steps[:size] * incoming[0]
+                corrected = partial - self.compensation
+                sums = corrected + self.total
+                self.compensation[:] = (sums[-1] - self.total) - corrected[-1]
+                tails = self.suffix[self.position + 1:self.position + size + 1]
+                result[offset:offset + size] = np.sqrt(np.maximum((sums + tails) / counts, 0))
+            self.total[:] = sums[-1]
+            slot[:] = incoming
+            self.seen += size
+            self.position += size
+            offset += size
+            if self.position == self.window:
+                self.position = 0
+                self._rebase()
+        return result
+
+
 class RectifyStage(EmgStage):
     """Optional EMG rectification stage (`none` / `full_wave` / causal sliding-window `rms`)."""
 
@@ -359,11 +487,7 @@ class RectifyStage(EmgStage):
         self._fs = float(fs)
         self._rms_window_ms = float(rms_window_ms)
         self._window_samples = max(1, int(round(self._fs * self._rms_window_ms / 1000.0)))
-        self._history_sq: np.ndarray = np.zeros(
-            (max(0, self._window_samples - 1), self._num_channels),
-            dtype=np.float64,
-        )
-        self._seen_samples: int = 0
+        self._moments = _RollingMoments(self._window_samples, self._num_channels, centered=False)
 
     @property
     def mode(self) -> RectifyMode:
@@ -374,60 +498,20 @@ class RectifyStage(EmgStage):
         return self._window_samples
 
     def reset(self) -> None:
-        self._history_sq.fill(0.0)
-        self._seen_samples = 0
+        self._moments.reset()
 
     def migrate_state_from(self, previous: EmgStage) -> None:
-        if not isinstance(previous, RectifyStage):
-            return
-        if previous.mode != self._mode or previous.num_channels != self._num_channels:
-            return
-        if (
-            self._mode == "rms"
-            and self._history_sq.shape[0] > 0
-            and previous._history_sq.shape[0] > 0
-        ):
-            keep = min(self._history_sq.shape[0], previous._history_sq.shape[0])
-            self._history_sq.fill(0.0)
-            self._history_sq[-keep:, :] = previous._history_sq[-keep:, :]
-            self._seen_samples = min(previous._seen_samples, keep)
+        if (isinstance(previous, RectifyStage) and previous.mode == self._mode == "rms"
+                and previous.num_channels == self._num_channels):
+            self._moments.migrate(previous._moments)
 
     def process_chunk(self, chunk_uv: np.ndarray) -> np.ndarray:
         arr = _validate_chunk_2d(chunk_uv, self._num_channels)
-        n_samples = arr.shape[0]
-        if not self._enabled or self._mode == "none" or n_samples == 0:
+        if not self._enabled or self._mode == "none" or len(arr) == 0:
             return arr.copy()
-
-        if self._mode == "full_wave":
+        if self._mode == "full_wave" or self._window_samples == 1:
             return np.abs(arr)
-
-        # Causal sliding-window RMS continuous across batch boundaries
-        sq = np.square(arr, dtype=np.float64)
-        win = self._window_samples
-        if win <= 1:
-            self._seen_samples += n_samples
-            return np.sqrt(sq)
-
-        padded = np.vstack([self._history_sq, sq])
-        csum = np.vstack(
-            [
-                np.zeros((1, self._num_channels), dtype=np.float64),
-                np.cumsum(padded, axis=0, dtype=np.float64),
-            ]
-        )
-        window_sum = csum[win : win + n_samples] - csum[0:n_samples]
-        sample_counts = np.minimum(
-            float(win),
-            np.arange(
-                self._seen_samples + 1,
-                self._seen_samples + n_samples + 1,
-                dtype=np.float64,
-            ),
-        )[:, np.newaxis]
-
-        self._history_sq = padded[-(win - 1) :].copy()
-        self._seen_samples += n_samples
-        return np.sqrt(np.maximum(window_sum / sample_counts, 0.0))
+        return self._moments.transform(np.square(arr))
 
     @classmethod
     def from_config(
@@ -470,11 +554,7 @@ class NormalizeStage(EmgStage):
         self._zscore_window_ms = float(zscore_window_ms)
         self._zscore_eps = float(zscore_eps)
         self._window_samples = max(2, int(round(self._fs * self._zscore_window_ms / 1000.0)))
-        self._history: np.ndarray = np.zeros(
-            (self._window_samples - 1, self._num_channels),
-            dtype=np.float64,
-        )
-        self._seen_samples: int = 0
+        self._moments = _RollingMoments(self._window_samples, self._num_channels, centered=True)
 
     @property
     def mode(self) -> NormalizeMode:
@@ -489,58 +569,20 @@ class NormalizeStage(EmgStage):
         return self._window_samples
 
     def reset(self) -> None:
-        self._history.fill(0.0)
-        self._seen_samples = 0
+        self._moments.reset()
 
     def migrate_state_from(self, previous: EmgStage) -> None:
-        if not isinstance(previous, NormalizeStage):
-            return
-        if previous.mode != self._mode or previous.num_channels != self._num_channels:
-            return
-        if self._mode == "zscore":
-            keep = min(self._history.shape[0], previous._history.shape[0])
-            self._history.fill(0.0)
-            if keep > 0:
-                self._history[-keep:, :] = previous._history[-keep:, :]
-            self._seen_samples = min(previous._seen_samples, keep)
+        if (isinstance(previous, NormalizeStage) and previous.mode == self._mode == "zscore"
+                and previous.num_channels == self._num_channels):
+            self._moments.migrate(previous._moments)
 
     def process_chunk(self, chunk_uv: np.ndarray) -> np.ndarray:
         arr = _validate_chunk_2d(chunk_uv, self._num_channels)
-        n_samples = arr.shape[0]
-        if not self._enabled or self._mode == "none" or n_samples == 0:
+        if not self._enabled or self._mode == "none" or len(arr) == 0:
             return arr.copy()
-
         if self._mode == "scale":
             return arr / self._scale_factor
-
-        # Causal sliding-window channel-wise Z-score continuous across batch boundaries
-        win = self._window_samples
-        padded = np.vstack([self._history, arr])
-        padded_sq = np.square(padded, dtype=np.float64)
-
-        zero_row = np.zeros((1, self._num_channels), dtype=np.float64)
-        csum = np.vstack([zero_row, np.cumsum(padded, axis=0, dtype=np.float64)])
-        csum_sq = np.vstack([zero_row, np.cumsum(padded_sq, axis=0, dtype=np.float64)])
-
-        win_sum = csum[win : win + n_samples] - csum[0:n_samples]
-        win_sum_sq = csum_sq[win : win + n_samples] - csum_sq[0:n_samples]
-
-        counts = np.minimum(
-            float(win),
-            np.arange(
-                self._seen_samples + 1,
-                self._seen_samples + n_samples + 1,
-                dtype=np.float64,
-            ),
-        )[:, np.newaxis]
-
-        mean = win_sum / counts
-        var = np.maximum((win_sum_sq / counts) - np.square(mean), 0.0)
-        std = np.sqrt(var)
-
-        self._history = padded[-(win - 1) :].copy()
-        self._seen_samples += n_samples
-        return (arr - mean) / np.maximum(std, self._zscore_eps)
+        return self._moments.transform(arr, eps=self._zscore_eps)
 
     @classmethod
     def from_config(

@@ -9,7 +9,6 @@ import sys
 import time
 from multiprocessing import shared_memory
 
-import cv2
 import numpy as np
 
 from emg_client.contracts.ipc import (
@@ -209,6 +208,8 @@ class SharedMemoryPreviewWriter:
 
         src = frame
         if src.shape[0] != self._height or src.shape[1] != self._width:
+            import cv2
+
             src = cv2.resize(
                 src,
                 (self._width, self._height),

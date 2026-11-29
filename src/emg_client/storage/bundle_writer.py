@@ -29,15 +29,15 @@ from emg_client.vision.contracts import (
     HAND_LANDMARK_COUNT,
     HAND_LANDMARK_CSV_COLUMNS,
     HandLandmarkFrame,
+    OfflineBackfillSummary,
+    VideoRecordingSummary,
 )
 from emg_client.vision.discrete_gesture import (
     DEFAULT_EVENT_KIND,
     EVENT_CSV_COLUMNS,
     DiscreteGestureEvent,
 )
-from emg_client.vision.offline_backfill import OfflineBackfillSummary
 from emg_client.vision.time_alignment import EmgTimeAnchorBuffer
-from emg_client.vision.video_recorder import VideoRecordingSummary
 
 BUNDLE_SCHEMA = "emg-session-bundle"
 BUNDLE_SCHEMA_VERSION = "1.0"

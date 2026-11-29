@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from typing import Literal
 
 import numpy as np
@@ -242,7 +242,12 @@ class EmgBatch:
     clock_epoch_id: int = 0
     t_stream_s: np.ndarray | None = None
 
-    def __post_init__(self) -> None:
+    # Internal producers have already checked identity, dtype and array shapes.
+    _trusted: InitVar[bool] = field(default=False, kw_only=True)
+
+    def __post_init__(self, _trusted: bool) -> None:
+        if _trusted:
+            return
         if self.source_kind not in VALID_SOURCE_KINDS:
             raise ValueError(
                 f"Invalid source_kind {self.source_kind!r}; expected one of {VALID_SOURCE_KINDS}"

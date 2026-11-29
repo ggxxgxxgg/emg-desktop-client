@@ -18,9 +18,6 @@ from emg_client.contracts.ipc import (
 )
 from emg_client.logging_setup import configure_process_logging
 from emg_client.platform_adapters.registry import get_platform_bundle
-from emg_client.processes.p2_emg import run_p2_emg_worker
-from emg_client.processes.p3_vision import run_p3_vision_worker
-from emg_client.processes.p4_storage import run_p4_storage_worker
 
 
 def _emit_status(
@@ -71,6 +68,8 @@ def worker_entrypoint(
     """Top-level picklable entrypoint for spawn worker processes (P2 / P3 / P4)."""
     role = ProcessRole(role_value)
     if role == ProcessRole.P2_EMG:
+        from emg_client.processes.p2_emg import run_p2_emg_worker
+
         run_p2_emg_worker(
             cmd_queue=cmd_queue,
             status_queue=status_queue,
@@ -81,6 +80,8 @@ def worker_entrypoint(
         )
         return
     if role == ProcessRole.P3_VISION:
+        from emg_client.processes.p3_vision import run_p3_vision_worker
+
         run_p3_vision_worker(
             cmd_queue=cmd_queue,
             status_queue=status_queue,
@@ -92,6 +93,8 @@ def worker_entrypoint(
         )
         return
     if role == ProcessRole.P4_STORAGE:
+        from emg_client.processes.p4_storage import run_p4_storage_worker
+
         run_p4_storage_worker(
             cmd_queue=cmd_queue,
             status_queue=status_queue,

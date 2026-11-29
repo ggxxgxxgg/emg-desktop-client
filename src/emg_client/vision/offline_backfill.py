@@ -5,9 +5,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
 
 import cv2
 import numpy as np
@@ -16,6 +14,7 @@ from emg_client.vision.augmentation_hook import DataAugmentationHook
 from emg_client.vision.contracts import (
     HAND_LANDMARK_CSV_COLUMNS,
     HandLandmarkFrame,
+    OfflineBackfillSummary,
     VisionFramePacket,
 )
 from emg_client.vision.mediapipe_runner import (
@@ -29,28 +28,6 @@ from emg_client.vision.video_recorder import (
     VideoRecordingSummary,
     iter_frame_timestamp_records,
 )
-
-
-@dataclass(frozen=True, slots=True)
-class OfflineBackfillSummary:
-    """Summary telemetry for post-capture offline full-frame MediaPipe backfill."""
-
-    session_id: str
-    camera_id: str
-    video_path: str
-    frames_csv_path: str
-    output_csv_path: str | None
-    total_video_frames: int
-    inferred_frames: int
-    tracked_hand_frames: int
-    no_hand_frames: int
-    csv_rows_written: int
-    elapsed_ms: float
-    active_delegate: str
-    completed: bool
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
 
 def iter_recorded_video_frames(

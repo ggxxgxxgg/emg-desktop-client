@@ -23,6 +23,8 @@ _SEGMENT_HEADER_STRUCT = struct.Struct(">QH")
 _CHANNELS_16_STRUCT = struct.Struct(">16H")
 _FULL_SEGMENT_16_STRUCT = struct.Struct(">QH16H")
 
+_SEGMENT_DTYPE = np.dtype([("tick", ">i8"), ("channels", ">u2"), ("adc", ">u2", (16,))])
+
 _UINT64_MASK = 0xFFFFFFFFFFFFFFFF
 _UINT64_SIGN_BIT = 1 << 63
 _UINT64_SIGN_WRAP = 1 << 64
@@ -216,7 +218,7 @@ class EmgPacketParser:
         self._epoch_last_tick = None
         self._epoch_reason = reason
 
-    def _stream_times(self, ticks: list[int], host_ns: int) -> np.ndarray:
+    def _stream_times(self, ticks: list[int] | np.ndarray, host_ns: int) -> np.ndarray:
         device_times = np.asarray(ticks, dtype=np.float64) / self._ticks_per_second
         if not self._epoch_open:
             self._stream_offset_s = 0.0
@@ -226,7 +228,7 @@ class EmgPacketParser:
                 self._stream_offset_s = self._last_stream_s + gap_s - device_times[0]
             self._diagnostics.clock_epochs.append({
                 "epoch_id": self._clock_epoch_id, "reason": self._epoch_reason,
-                "seq_start": self._next_seq_num, "first_tick_raw": ticks[0],
+                "seq_start": self._next_seq_num, "first_tick_raw": int(ticks[0]),
                 "tick_unit": self._tick_unit, "first_host_mono_ns": host_ns,
                 "stream_offset_s": self._stream_offset_s,
                 "mapping": "device_seconds_plus_offset; new epoch anchored to host gap",
@@ -398,31 +400,132 @@ class EmgPacketParser:
             )
         return samples
 
+    def _fast_batch(
+        self, packets: Sequence[tuple[int, bytes | bytearray | memoryview]],
+    ) -> EmgBatch | None:
+        """Decode complete monotone notifications together; never mutate state on fallback."""
+        payloads = []
+        counts = []
+        hosts = []
+        for host, packet in packets:
+            try:
+                view = memoryview(packet).cast("B")
+            except TypeError:
+                return None
+            if (len(view) <= 1 or view[0] != BleConstants.PACKET_HEADER
+                    or (len(view) - 1) % _SEGMENT_DTYPE.itemsize):
+                return None
+            payloads.append(view[1:])
+            counts.append((len(view) - 1) // _SEGMENT_DTYPE.itemsize)
+            hosts.append(int(host))
+        if not payloads:
+            return None
+        if len(hosts) > 1 and (any(b <= a for a, b in zip(hosts, hosts[1:], strict=False))
+                               or (self._diagnostics.last_host_mono_ns is not None
+                                   and hosts[0] <= self._diagnostics.last_host_mono_ns)):
+            return None
+        wire = np.frombuffer(payloads[0] if len(payloads) == 1 else b"".join(payloads),
+                             dtype=_SEGMENT_DTYPE)
+        ticks = wire["tick"].astype(np.int64)
+        deltas = np.diff(ticks)
+        first_tick, last_tick = int(ticks[0]), int(ticks[-1])
+        if (np.any(ticks <= 0) or np.any(wire["channels"] != BleConstants.EMG_CHANNEL_COUNT)
+                or np.any(deltas < 0)
+                or (self._epoch_last_tick is not None and first_tick < self._epoch_last_tick)):
+            return None
+        # Unusual gaps use the reference path to preserve exact rounding. Repeated
+        # millisecond ticks at 2000Hz are valid samples, with explicit duplicate counts.
+        diag = self._diagnostics
+        boundary_delta = (None if self._epoch_last_tick is None
+                          else first_tick - self._epoch_last_tick)
+        expected_step_ms = 1000.0 / max(1, diag.nominal_sample_rate_hz)
+        threshold_ticks = max(2.0, 2.5 * expected_step_ms) * self._ticks_per_second / 1000.0
+        if (np.any(deltas > threshold_ticks)
+                or (boundary_delta is not None and boundary_delta > threshold_ticks)):
+            return None
+        max_delta = int(deltas.max()) if deltas.size else 0
+        if boundary_delta is not None:
+            max_delta = max(max_delta, boundary_delta)
+        diag.duplicate_tick_count += int(np.count_nonzero(deltas == 0)) + int(boundary_delta == 0)
+        diag.max_gap_ms = max(diag.max_gap_ms, max_delta * 1000.0 / self._ticks_per_second)
+        if diag.first_tick_ms is None:
+            diag.first_tick_ms = first_tick * 1000.0 / self._ticks_per_second
+            diag.first_tick_raw = first_tick
+        diag.last_tick_ms = last_tick * 1000.0 / self._ticks_per_second
+        diag.last_tick_raw = last_tick
+        self._epoch_last_tick = last_tick
+        diag.total_packets += len(packets)
+        diag.valid_packets += len(packets)
+        diag.valid_samples += len(ticks)
+        for host, count in zip(hosts, counts, strict=True):
+            if diag.first_host_mono_ns is None:
+                diag.first_host_mono_ns = host
+                diag.first_packet_samples = count
+            elif diag.last_host_mono_ns is not None and host >= diag.last_host_mono_ns:
+                diag.max_host_gap_ms = max(diag.max_host_gap_ms,
+                                          (host - diag.last_host_mono_ns) / 1_000_000.0)
+            diag.last_host_mono_ns = host
+        diag.update_effective_hz()
+        stream_times = self._stream_times(ticks, hosts[0])
+        self._last_stream_host_ns = hosts[-1]
+        seq_start = self._next_seq_num
+        self._next_seq_num += len(ticks)
+        raw_uv = wire["adc"].astype(np.float64)
+        raw_uv -= BleConstants.EMG_RAW_MIDPOINT
+        raw_uv *= BleConstants.EMG_UV_SCALE
+        return EmgBatch(
+            source_kind=self._source_kind, device_id=self._device_id, seq_start=seq_start,
+            t_host_mono_ns=(np.full(len(ticks), hosts[0], dtype=np.int64) if len(hosts) == 1
+                            else np.repeat(np.asarray(hosts, dtype=np.int64), counts)),
+            t_device_s=ticks.astype(np.float64) / self._ticks_per_second, raw_uv=raw_uv,
+            tick_ms=ticks.astype(np.float64) * 1000.0 / self._ticks_per_second,
+            tick_raw=ticks, tick_unit=self._tick_unit, clock_epoch_id=self._clock_epoch_id,
+            t_stream_s=stream_times, _trusted=True,
+        )
+
     def parse_packet_to_batch(
         self,
         packet: bytes | bytearray | memoryview,
         t_host_mono_ns: int | None = None,
     ) -> EmgBatch | None:
-        """Parse a FAD3 binary frame into a vectorized EmgBatch (or None if 0 valid samples)."""
-        host_ns, ticks, uv_rows = self._parse_segments(packet, t_host_mono_ns=t_host_mono_ns)
+        """Parse a notification; malformed or discontinuous data retains reference auditing."""
+        host_ns = time.monotonic_ns() if t_host_mono_ns is None else int(t_host_mono_ns)
+        fast = self._fast_batch(((host_ns, packet),))
+        if fast is not None:
+            return fast
+        host_ns, ticks, uv_rows = self._parse_segments(packet, t_host_mono_ns=host_ns)
         n_valid = len(ticks)
         if n_valid == 0:
             return None
-
         stream_times = self._stream_times(ticks, host_ns)
-
         seq_start = self._next_seq_num
         self._next_seq_num += n_valid
-
         tick_arr = np.asarray(ticks, dtype=np.int64)
         return EmgBatch(
-            source_kind=self._source_kind,
-            device_id=self._device_id,
-            seq_start=seq_start,
+            source_kind=self._source_kind, device_id=self._device_id, seq_start=seq_start,
             t_host_mono_ns=np.full((n_valid,), host_ns, dtype=np.int64),
             t_device_s=tick_arr.astype(np.float64) / self._ticks_per_second,
             raw_uv=np.vstack(uv_rows).astype(np.float64, copy=False),
             tick_ms=tick_arr.astype(np.float64) * 1000.0 / self._ticks_per_second,
             tick_raw=tick_arr, tick_unit=self._tick_unit, clock_epoch_id=self._clock_epoch_id,
-            t_stream_s=stream_times,
+            t_stream_s=stream_times, _trusted=True,
         )
+
+    def parse_packets_to_batch(self, packets: Sequence[tuple[int, bytes]]) -> EmgBatch | None:
+        """Decode a drained notification group with one set of owned output arrays."""
+        fast = self._fast_batch(packets)
+        if fast is not None:
+            return fast
+        batches = [batch for host, packet in packets
+                   if (batch := self.parse_packet_to_batch(packet, host)) is not None]
+        if not batches:
+            return None
+        if len(batches) == 1:
+            return batches[0]
+        first = batches[0]
+        arrays = {name: np.concatenate([getattr(batch, name) for batch in batches])
+                  for name in ("t_host_mono_ns", "t_device_s", "raw_uv", "tick_ms",
+                               "tick_raw", "t_stream_s")}
+        return EmgBatch(source_kind=first.source_kind, device_id=first.device_id,
+                        seq_start=first.seq_start, tick_unit=first.tick_unit,
+                        clock_epoch_id=first.clock_epoch_id, **arrays, _trusted=True)

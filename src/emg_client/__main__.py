@@ -7,10 +7,6 @@ import sys
 from pathlib import Path
 
 from emg_client import __version__
-from emg_client.config.models import AppConfig
-from emg_client.logging_setup import configure_process_logging
-from emg_client.platform_adapters.registry import get_platform_bundle
-from emg_client.platform_adapters.self_check import run_startup_self_check
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -47,6 +43,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    from emg_client.config.models import AppConfig
+    from emg_client.logging_setup import configure_process_logging
+    from emg_client.platform_adapters.registry import get_platform_bundle
+
     logger = configure_process_logging(process_role="P1-GUI")
 
     if args.headless_smoke or args.self_check:
@@ -68,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
             config = AppConfig()
 
     if args.self_check:
+        from emg_client.platform_adapters.self_check import run_startup_self_check
+
         report = run_startup_self_check(config, target=args.platform)
         print(report.to_json())
         return 0 if report.passed else 1

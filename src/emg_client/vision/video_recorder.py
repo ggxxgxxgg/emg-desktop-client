@@ -15,7 +15,7 @@ from typing import Any, BinaryIO, TextIO
 import cv2
 import numpy as np
 
-from emg_client.vision.contracts import VisionFramePacket
+from emg_client.vision.contracts import VideoRecordingSummary, VisionFramePacket
 
 FRAME_INDEX_CSV_COLUMNS: tuple[str, ...] = (
     "seq_num",
@@ -104,33 +104,6 @@ def iter_frame_timestamp_records(csv_path: str | Path) -> Iterator[FrameTimestam
 def load_frame_timestamp_records(csv_path: str | Path) -> list[FrameTimestampRecord]:
     """Load all FrameTimestampRecord entries from `<camera_id>_frames.csv`."""
     return list(iter_frame_timestamp_records(csv_path))
-
-
-@dataclass(frozen=True, slots=True)
-class VideoRecordingSummary:
-    """Conservation and storage accounting summary for a raw video recording session."""
-
-    session_id: str
-    camera_id: str
-    enabled: bool
-    codec_fourcc: str
-    container_ext: str
-    video_path: str | None
-    frames_csv_path: str | None
-    width: int
-    height: int
-    target_fps: float
-    submitted_frames: int
-    written_frames: int
-    dropped_frames: int
-    bytes_written: int
-    write_errors: int
-    peak_queue_depth: int
-    finalized: bool
-    partial_cleaned: bool
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
 
 def _fsync_file_safely(file_obj: TextIO | BinaryIO) -> None:
