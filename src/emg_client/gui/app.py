@@ -992,6 +992,7 @@ class EmgMainWindow(QMainWindow):
             if self._emg_zoom_dialog is not None:
                 self._emg_zoom_dialog.close()
             self.shutdown_session_panel_if_created()
+            self.cloud_upload_manager.shutdown()
             super().closeEvent(event)
 
 

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
+import os
 import re
+import stat
 import threading
 import time
 import uuid
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from emg_client.cloud.auth_client import ApiError, AuthClient
 from emg_client.storage.sqlite_repo import LocalSessionRecord, SessionLedger
 
 DEFAULT_CHUNK_SIZE = 5 * 1024 * 1024
+MAX_INGEST_POLL_INTERVAL = 10.0
 TERMINAL_INGEST_STATES = {"succeeded", "completed", "failed", "error"}
 
 
@@ -65,12 +67,22 @@ class CollectionUploadGate:
             return True
 
 
-def _file_hash(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+def _matches_record(record: LocalSessionRecord, path: Path, info: os.stat_result) -> bool:
+    return (
+        str(path) == record.bundle_path
+        and info.st_size == record.size_bytes
+        and info.st_mtime_ns == record.file_mtime_ns
+        and bool(record.sha256)
+    )
+
+
+def _same_file(expected: os.stat_result, actual: os.stat_result) -> bool:
+    return (
+        os.path.samestat(expected, actual)
+        and expected.st_size == actual.st_size
+        and expected.st_mtime_ns == actual.st_mtime_ns
+        and expected.st_ctime_ns == actual.st_ctime_ns
+    )
 
 
 def _platform_tags(tags: dict[str, str]) -> list[str]:
@@ -98,7 +110,7 @@ class ResumableUploadWorker:
         *,
         gate: CollectionUploadGate | None = None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] | None = None,
         poll_interval: float = 1.0,
         max_polls: int = 300,
     ) -> None:
@@ -106,42 +118,60 @@ class ResumableUploadWorker:
         self.ledger = ledger
         self.gate = gate or CollectionUploadGate()
         self.chunk_size = max(64 * 1024, int(chunk_size))
-        self._sleep = sleep
+        self._cancelled = threading.Event()
+        self._sleep = sleep if sleep is not None else self._cancelled.wait
         self.poll_interval = max(0.0, poll_interval)
         self.max_polls = max(1, max_polls)
 
-    def upload(self, record: LocalSessionRecord) -> UploadResult:
-        path = Path(record.bundle_path)
-        if not path.is_file():
+    def cancel(self) -> None:
+        self._cancelled.set()
+
+    def upload(self, requested: LocalSessionRecord) -> UploadResult:
+        self._wait_until_open()
+        path = Path(requested.bundle_path).resolve()
+        record = self.ledger.get_session(requested.session_id)
+        if record is None or record.bundle_path != str(path):
+            raise ValueError(f"Ledger bundle path changed before upload: {path}")
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
             raise FileNotFoundError(path)
-        file_hash = _file_hash(path)
-        job = self.ledger.get_upload_job_for_session(record.session_id)
-        if job and job.get("file_hash") and job["file_hash"] != file_hash:
-            self.ledger.save_upload_job(
-                job["job_id"],
-                record.session_id,
-                status="queued",
-                upload_id=None,
-                file_hash=file_hash,
-                bytes_sent=0,
-                total_bytes=path.stat().st_size,
-                error=None,
-            )
-            job = None
+        if not _matches_record(record, path, info):
+            record = self.ledger.register_bundle(path, expected_session_id=requested.session_id)
+            info = path.stat()
+            if not _matches_record(record, path, info):
+                raise RuntimeError(f"Bundle changed during upload preparation: {path}")
+        size = info.st_size
+        file_hash = record.sha256
+        job = self.ledger.get_upload_job_for_session(record.session_id, file_hash=file_hash)
         job_id = (job or {}).get("job_id") or uuid.uuid4().hex
         upload_id = str(job.get("upload_id")) if job and job.get("upload_id") else None
+        sent = int(job.get("bytes_sent", 0)) if upload_id else 0
         self.ledger.save_upload_job(
             job_id,
             record.session_id,
             status="uploading",
             upload_id=upload_id,
             file_hash=file_hash,
-            bytes_sent=int(job.get("bytes_sent", 0)) if job else 0,
-            total_bytes=path.stat().st_size,
+            bytes_sent=sent,
+            total_bytes=size,
             error=None,
         )
-        sent = int(job.get("bytes_sent", 0)) if job else 0
         try:
+            progress = None
+            if upload_id is not None:
+                try:
+                    progress = self._progress(upload_id)
+                except ApiError as exc:
+                    if exc.status_code != 404:
+                        raise
+                if (
+                    progress is None
+                    or progress.get("fileHash") not in (None, "", file_hash)
+                    or progress.get("status") == "failed"
+                ):
+                    progress = None
+                    upload_id = None
+                    sent = 0
             if upload_id is None:
                 upload_id, chunk_size, uploaded_chunks = self._init_upload(record, path)
                 self.ledger.save_upload_job(
@@ -151,71 +181,81 @@ class ResumableUploadWorker:
                     upload_id=upload_id,
                     file_hash=file_hash,
                     bytes_sent=0,
-                    total_bytes=path.stat().st_size,
+                    total_bytes=size,
                     error=None,
                 )
             else:
-                try:
-                    progress = self._progress(upload_id)
-                except ApiError as exc:
-                    if exc.status_code != 404:
-                        raise
-                    upload_id, chunk_size, uploaded_chunks = self._init_upload(record, path)
-                    self.ledger.save_upload_job(
-                        job_id, record.session_id, status="uploading", upload_id=upload_id,
-                        file_hash=file_hash, bytes_sent=0,
-                        total_bytes=path.stat().st_size, error=None,
-                    )
-                else:
-                    chunk_size = int(progress.get("chunkSize") or self.chunk_size)
-                    uploaded_chunks = {int(item) for item in progress.get("uploadedChunks", [])}
-            total_chunks = (path.stat().st_size + chunk_size - 1) // chunk_size
-            sent = max(
-                sent,
-                sum(min(chunk_size, path.stat().st_size - i * chunk_size) for i in uploaded_chunks),
-            )
-            with path.open("rb") as stream:
-                for index in range(total_chunks):
-                    if index in uploaded_chunks:
-                        continue
-                    self.gate.wait_until_open()
-                    stream.seek(index * chunk_size)
-                    body = stream.read(chunk_size)
-                    self._put_chunk(upload_id, index, body)
-                    sent += len(body)
-                    self.ledger.save_upload_job(
-                        job_id,
-                        record.session_id,
-                        status="uploading",
-                        upload_id=upload_id,
-                        file_hash=file_hash,
-                        bytes_sent=sent,
-                        total_bytes=path.stat().st_size,
-                        error=None,
-                    )
-            self.gate.wait_until_open()
-            self.client.request(
-                "POST", f"/uploads/{upload_id}/complete", json={"expectedFileHash": file_hash}
-            )
-            progress = self._wait_ingest(
-                upload_id, job_id, record.session_id, file_hash, path.stat().st_size
-            )
-            status = str(progress.get("ingest_status") or progress.get("status") or "unknown")
+                chunk_size = int(progress.get("chunkSize") or self.chunk_size)
+                uploaded_chunks = {int(item) for item in progress.get("uploadedChunks", [])}
+            # Completion may clear the server's chunk indexes before ingest finishes.
+            if progress is None or progress.get("status") != "completed":
+                if chunk_size < 1:
+                    raise ValueError(f"Invalid upload chunk size: {chunk_size}")
+                total_chunks = (size + chunk_size - 1) // chunk_size
+                sent = sum(
+                    min(chunk_size, size - index * chunk_size)
+                    for index in uploaded_chunks
+                    if 0 <= index < total_chunks
+                )
+                with path.open("rb") as stream:
+                    for index in range(total_chunks):
+                        if index in uploaded_chunks:
+                            continue
+                        self._wait_until_open()
+                        stream.seek(index * chunk_size)
+                        expected_size = min(chunk_size, size - index * chunk_size)
+                        body = stream.read(expected_size)
+                        if len(body) != expected_size or not _same_file(
+                            info, os.fstat(stream.fileno())
+                        ):
+                            raise RuntimeError(f"Bundle changed during upload: {path}")
+                        self._put_chunk(upload_id, index, body)
+                        sent += len(body)
+                        self.ledger.save_upload_job(
+                            job_id,
+                            record.session_id,
+                            status="uploading",
+                            upload_id=upload_id,
+                            file_hash=file_hash,
+                            bytes_sent=sent,
+                            total_bytes=size,
+                            error=None,
+                        )
+                self._wait_until_open()
+                if not _same_file(info, path.stat()):
+                    raise RuntimeError(f"Bundle changed during upload: {path}")
+                self._request_with_backoff(
+                    "POST", f"/uploads/{upload_id}/complete", json={"expectedFileHash": file_hash}
+                )
+            sent = size
+            if progress is None or self._ingest_status(progress) not in TERMINAL_INGEST_STATES:
+                self.ledger.save_upload_job(
+                    job_id, record.session_id, status="ingesting", upload_id=upload_id,
+                    file_hash=file_hash, bytes_sent=size, total_bytes=size, error=None,
+                )
+                progress = self._wait_ingest(upload_id)
+            status = self._ingest_status(progress)
             experiment_id = progress.get("experiment_id")
+            succeeded = status in {"succeeded", "completed"}
             self.ledger.save_upload_job(
                 job_id,
                 record.session_id,
-                status="completed" if status not in {"failed", "error"} else "failed",
+                status="completed" if succeeded else "failed",
                 upload_id=upload_id,
                 experiment_id=experiment_id,
                 file_hash=file_hash,
-                bytes_sent=path.stat().st_size,
-                total_bytes=path.stat().st_size,
+                bytes_sent=size,
+                total_bytes=size,
                 error=progress.get("ingest_error_message"),
             )
-            if status not in {"failed", "error"}:
-                self.ledger.set_uploaded(record.session_id, uploaded=True)
-                if experiment_id is not None:
+            if succeeded:
+                try:
+                    unchanged = _same_file(info, path.stat())
+                except OSError:
+                    unchanged = False
+                if unchanged and self.ledger.set_uploaded(
+                    record.session_id, matching_record=record
+                ) and experiment_id is not None:
                     self.ledger.upsert_cloud_mirror(
                         str(experiment_id),
                         0,
@@ -228,24 +268,28 @@ class ResumableUploadWorker:
                     )
             return UploadResult(record.session_id, upload_id, file_hash, status, experiment_id)
         except Exception as exc:
+            paused = self._cancelled.is_set() or self.gate.frozen
             self.ledger.save_upload_job(
                 job_id,
                 record.session_id,
-                status="paused" if self.gate.frozen else "failed",
+                status="paused" if paused else "failed",
                 upload_id=(
                     None if isinstance(exc, ApiError) and exc.status_code == 422 else upload_id
                 ),
                 file_hash=file_hash,
                 bytes_sent=sent,
-                total_bytes=path.stat().st_size,
+                total_bytes=size,
                 error=str(exc),
             )
             raise
 
     def _init_upload(self, record: LocalSessionRecord, path: Path) -> tuple[str, int, set[int]]:
+        # The platform resumes by filename and byte size. Include the content hash so
+        # same-sized replacements cannot pick up chunks from an older upload.
+        stem = re.sub(r"[^A-Za-z0-9._-]", "_", path.stem)[:186].replace("..", "_")
         payload = {
-            "fileName": path.name,
-            "fileSize": path.stat().st_size,
+            "fileName": f"{stem}-{record.sha256}.zip",
+            "fileSize": record.size_bytes,
             "mode": str(record.mode).upper(),
             "experimentName": record.session_id,
             "description": record.task,
@@ -273,36 +317,35 @@ class ResumableUploadWorker:
             headers={"Content-Type": "application/octet-stream"},
         )
 
-    def _wait_ingest(
-        self,
-        upload_id: str,
-        job_id: str,
-        session_id: str,
-        file_hash: str,
-        total_bytes: int,
-    ) -> dict:
-        progress: dict = {}
-        for _ in range(self.max_polls):
-            self.gate.wait_until_open()
+    @staticmethod
+    def _ingest_status(progress: dict) -> str:
+        return str(progress.get("ingest_status") or "").lower()
+
+    def _wait_ingest(self, upload_id: str) -> dict:
+        delay = max(self.poll_interval, 0.0)
+        max_delay = max(delay, MAX_INGEST_POLL_INTERVAL)
+        # Preserve the prior scheduled wait budget while issuing fewer requests.
+        remaining = delay * (self.max_polls - 1)
+        for attempt in range(self.max_polls):
             progress = self._progress(upload_id)
-            status = str(progress.get("ingest_status") or "").lower()
-            if status in TERMINAL_INGEST_STATES:
+            if self._ingest_status(progress) in TERMINAL_INGEST_STATES:
                 return progress
-            self.ledger.save_upload_job(
-                job_id,
-                session_id,
-                status="ingesting",
-                upload_id=upload_id,
-                file_hash=file_hash,
-                bytes_sent=total_bytes,
-                total_bytes=total_bytes,
-                error=None,
-            )
-            self._sleep(self.poll_interval)
+            if attempt + 1 == self.max_polls or (delay > 0 and remaining <= 0):
+                break
+            wait = min(delay, remaining)
+            self._sleep(wait)
+            remaining -= wait
+            delay = min(delay * 2, max_delay)
         raise TimeoutError(f"Timed out waiting for ingest_status for upload {upload_id}")
+
+    def _wait_until_open(self) -> None:
+        self.gate.wait_until_open()
+        if self._cancelled.is_set():
+            raise CancelledError("Upload stopped during application shutdown")
 
     def _request_with_backoff(self, method: str, path: str, **kwargs):
         for attempt in range(5):
+            self._wait_until_open()
             try:
                 return self.client.request(method, path, **kwargs)
             except ApiError as exc:
@@ -327,23 +370,47 @@ class CloudUploadManager:
         self.gate = CollectionUploadGate()
         self.worker = ResumableUploadWorker(client, ledger, gate=self.gate, chunk_size=chunk_size)
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="emg-upload")
+        self._lock = threading.RLock()
+        self._closed = False
+        self._futures: set[Future[UploadResult]] = set()
 
     def set_collection_active(self, active: bool) -> None:
-        self.gate.set_collection_active(active)
+        with self._lock:
+            if not self._closed:
+                self.gate.set_collection_active(active)
 
     def submit_bundle(self, record: LocalSessionRecord) -> Future[UploadResult]:
-        if self.gate.frozen:
-            raise UploadFrozen("Uploads are frozen while collection is active")
-        return self._executor.submit(self.worker.upload, record)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Upload manager is closed")
+            if self.gate.frozen:
+                raise UploadFrozen("Uploads are frozen while collection is active")
+            future = self._executor.submit(self.worker.upload, record)
+            self._futures.add(future)
+            future.add_done_callback(self._upload_finished)
+            return future
+
+    def _upload_finished(self, future: Future[UploadResult]) -> None:
+        with self._lock:
+            self._futures.discard(future)
+            if self._closed and not self._futures:
+                self.ledger.close()
 
     def replay_url(self, experiment_id: int | str) -> str:
         origin = self.client.base_url.removesuffix("/api/v1").rstrip("/")
         return f"{origin}/replay/{experiment_id}"
 
     def shutdown(self) -> None:
-        self.gate.set_collection_active(False)
-        self._executor.shutdown(wait=False, cancel_futures=True)
-        self.client.close()
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.worker.cancel()
+            self.gate.set_collection_active(False)
+            if not self._futures:
+                self.ledger.close()
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self.client.close()
 
 
 __all__ = [

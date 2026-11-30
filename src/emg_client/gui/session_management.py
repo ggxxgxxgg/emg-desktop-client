@@ -79,7 +79,9 @@ class SessionManagementPanel(QWidget):
         super().__init__(parent)
         self.config = config
         self.ledger = SessionLedger(config.data_root_dir)
-        self.gc = StorageGarbageCollector(config.data_root_dir, config.gc)
+        self.gc = StorageGarbageCollector(
+            config.data_root_dir, config.gc, is_uploaded_fn=self.ledger.is_uploaded,
+        )
         self.upload_manager = upload_manager
         self._cloud_future: Future | None = None
         self._cloud_action = ""
@@ -538,6 +540,12 @@ class SessionManagementPanel(QWidget):
         self.cloud_poll.stop()
         self._net_poll.stop()
         self._net_executor.shutdown(wait=False, cancel_futures=True)
+        future = self._net_future
+        if future is None:
+            self.ledger.close()
+        else:
+            ledger = self.ledger
+            future.add_done_callback(lambda _future: ledger.close())
 
     def _sync_account_badge(self) -> None:
         logged_in = (
@@ -563,7 +571,10 @@ class SessionManagementPanel(QWidget):
         record = self._selected_record()
         mirror = self.ledger.get_cloud_mirror(record.session_id) if record else None
         exp_id = mirror.get("experiment_id") if mirror else None
-        job = self.ledger.get_upload_job_for_session(record.session_id) if record else None
+        job = (
+            self.ledger.get_upload_job_for_session(record.session_id, file_hash=record.sha256)
+            if record else None
+        )
         already_completed = bool(record and record.uploaded and exp_id is not None)
         active_job = bool(job and job.get("status") in {"queued", "uploading", "ingesting"})
         uploading_this = bool(self._cloud_future is not None and active_job)
@@ -791,7 +802,7 @@ class SessionManagementPanel(QWidget):
         self.list_status_label.setVisible(bool(message))
 
     def _render_upload_state(self, record: LocalSessionRecord) -> None:
-        job = self.ledger.get_upload_job_for_session(record.session_id)
+        job = self.ledger.get_upload_job_for_session(record.session_id, file_hash=record.sha256)
         mirror = self.ledger.get_cloud_mirror(record.session_id)
         exp_id = mirror.get("experiment_id") if mirror else None
         frozen = bool(self.upload_manager and self.upload_manager.gate.frozen)
@@ -853,7 +864,7 @@ class SessionManagementPanel(QWidget):
             self.upload_progress_label.setText("")
             err = str((job or {}).get("error") or "未知错误")
             self.upload_status.setText(f"上传失败：{err}（可点击“上传到平台”重试或续传）")
-        elif record.uploaded or exp_id is not None:
+        elif record.uploaded:
             self.upload_state_pill.set_status("已上传", "positive")
             self.upload_progress_bar.hide()
             self.upload_progress_label.setText("")

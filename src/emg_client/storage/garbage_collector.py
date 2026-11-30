@@ -83,7 +83,7 @@ def _extract_session_stem(name: str) -> str:
         return name[: -len(".zip.partial")]
     if name.endswith(".partial"):
         return name[: -len(".partial")]
-    if name.endswith(".zip"):
+    if name.lower().endswith(".zip"):
         return name[: -len(".zip")]
     return name
 
@@ -152,7 +152,7 @@ class StorageGarbageCollector:
         *,
         log_dir: str | Path | None = None,
         uploaded_session_ids: Iterable[str] = (),
-        is_uploaded_fn: Callable[[str], bool] | None = None,
+        is_uploaded_fn: Callable[[Path], bool] | None = None,
         low_disk_threshold_bytes: int = DEFAULT_LOW_DISK_THRESHOLD_BYTES,
         quota_warning_ratio: float = DEFAULT_QUOTA_WARNING_RATIO,
         free_bytes_provider: Callable[[Path], int] | None = None,
@@ -246,16 +246,16 @@ class StorageGarbageCollector:
         Any uncertainty or missing record defaults strictly to False (protected unuploaded).
         """
         path = Path(zip_path)
-        if not path.name.endswith(".zip") or path.name.endswith(".zip.partial"):
+        if path.suffix.lower() != ".zip" or path.is_symlink():
             return False
-        stem = _extract_session_stem(path.name)
         if self._is_uploaded_fn is not None:
             try:
-                if bool(self._is_uploaded_fn(stem)) or bool(self._is_uploaded_fn(path.name)):
-                    return True
+                return bool(self._is_uploaded_fn(path))
             except Exception:
                 return False
-        return stem in self._uploaded_keys or path.name in self._uploaded_keys
+        # A legacy registry identifies only a filename. Keep it for collectors
+        # without a ledger, where callers explicitly use that registry as the authority.
+        return _extract_session_stem(path.name) in self._uploaded_keys
 
     def _get_disk_free_bytes(self) -> int:
         target = self._data_root_dir if self._data_root_dir.exists() else Path.cwd()
@@ -289,7 +289,7 @@ class StorageGarbageCollector:
             (
                 p
                 for p in self._data_root_dir.iterdir()
-                if p.is_file() and p.name.endswith(".zip") and not p.name.endswith(".zip.partial")
+                if p.is_file() and p.suffix.lower() == ".zip"
             ),
             key=lambda p: p.name,
         )
@@ -503,21 +503,32 @@ class StorageGarbageCollector:
         #    IRON RULE (DEC-009): Unuploaded formal ZIPs (`is_zip_uploaded == False`) are
         #    UNCONDITIONALLY exempted and recorded in `protected_unuploaded_zip_paths`.
         for zip_path in self._iter_formal_zips():
-            sz = _compute_path_bytes(zip_path)
             stem = _extract_session_stem(zip_path.name)
-            if not self.is_zip_uploaded(zip_path) or stem in active_stems:
-                result.protected_unuploaded_zip_paths.append(str(zip_path))
-                result.protected_unuploaded_zip_bytes += sz
+            try:
+                original = zip_path.lstat()
+            except OSError as exc:
+                result.errors.append(f"Failed to inspect ZIP {zip_path}: {exc}")
                 continue
-
-            if do_clean_uploaded:
+            uploaded = stem not in active_stems and self.is_zip_uploaded(zip_path)
+            if uploaded and do_clean_uploaded:
                 try:
-                    _remove_path(zip_path)
-                    result.removed_uploaded_zip_paths.append(str(zip_path))
-                    result.removed_uploaded_zip_bytes += sz
-                    result.total_freed_bytes += sz
+                    current = zip_path.lstat()
+                    uploaded = (
+                        os.path.samestat(original, current)
+                        and original.st_size == current.st_size
+                        and original.st_mtime_ns == current.st_mtime_ns
+                        and original.st_ctime_ns == current.st_ctime_ns
+                    )
+                    if uploaded:
+                        zip_path.unlink()
+                        result.removed_uploaded_zip_paths.append(str(zip_path))
+                        result.removed_uploaded_zip_bytes += original.st_size
+                        result.total_freed_bytes += original.st_size
                 except OSError as exc:
                     result.errors.append(f"Failed to remove uploaded cache ZIP {zip_path}: {exc}")
+            if not uploaded:
+                result.protected_unuploaded_zip_paths.append(str(zip_path))
+                result.protected_unuploaded_zip_bytes += original.st_size
 
         # 4. Clean local raw video recordings when explicitly requested or expired by policy
         if clean_all_raw_videos or video_retention_days is not None:

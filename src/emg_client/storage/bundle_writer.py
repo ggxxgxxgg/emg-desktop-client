@@ -271,6 +271,7 @@ class BundleFinalizeSummary:
     finalize_elapsed_ms: float
     manifest: dict[str, Any]
     quality: dict[str, Any]
+    file_mtime_ns: int
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1074,7 +1075,17 @@ class SessionBundleWriter:
         manifest_dict = self._pack_zip(manifest)
         # The seekable ZIP writer backpatches local headers and writes the central directory at
         # close. Hash those final bytes in one sequential read.
+        packed = self._temp_zip_path.stat()
         zip_size, zip_sha256 = compute_file_sha256(self._temp_zip_path)
+        hashed = self._temp_zip_path.stat()
+        if (
+            not os.path.samestat(packed, hashed)
+            or packed.st_size != hashed.st_size
+            or hashed.st_size != zip_size
+            or packed.st_mtime_ns != hashed.st_mtime_ns
+            or packed.st_ctime_ns != hashed.st_ctime_ns
+        ):
+            raise OSError("Finalized session ZIP changed before publication")
         os.replace(self._temp_zip_path, self._final_zip_path)
         _fsync_path_safely(self._data_root_dir)
 
@@ -1102,6 +1113,7 @@ class SessionBundleWriter:
             finalize_elapsed_ms=elapsed_ms,
             manifest=manifest_dict,
             quality=quality_dict,
+            file_mtime_ns=hashed.st_mtime_ns,
         )
         return self._last_summary
 

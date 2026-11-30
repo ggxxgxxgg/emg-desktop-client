@@ -11,10 +11,11 @@ into `<session_id>.partial/`, atomically finalizes flat `emg_session_bundle_v1` 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
+import sqlite3
 import time
-import zipfile
 from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
@@ -22,11 +23,7 @@ from typing import Any
 
 import numpy as np
 
-from emg_client.config.models import (
-    AppConfig,
-    ConfigValidationError,
-    GarbageCollectionConfig,
-)
+from emg_client.config.models import AppConfig, GarbageCollectionConfig
 from emg_client.contracts.ipc import (
     ControlCommand,
     ControlCommandType,
@@ -55,6 +52,8 @@ from emg_client.vision.contracts import HandLandmarkFrame
 from emg_client.vision.discrete_gesture import DiscreteGestureEvent
 from emg_client.vision.quality import CaptureQuality, CaptureQualityState
 from emg_client.vision.time_alignment import EmgTimeAnchorBuffer
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _iter_backfilled_frames(path: Path) -> Iterator[HandLandmarkFrame]:
@@ -120,15 +119,21 @@ class P4StorageRuntime:
             if time_aligner is not None
             else EmgTimeAnchorBuffer(max_anchors=65536)
         )
-        self._gc: StorageGarbageCollector = (
+        data_root_dir = (
+            garbage_collector.data_root_dir
+            if garbage_collector is not None
+            else Path(self._config.data_root_dir)
+        )
+        self._ledger = SessionLedger(data_root_dir)
+        self._gc = (
             garbage_collector
             if garbage_collector is not None
             else StorageGarbageCollector(
-                data_root_dir=self._config.data_root_dir,
+                data_root_dir=data_root_dir,
                 config=self._config.gc,
+                is_uploaded_fn=self._ledger.is_uploaded,
             )
         )
-        self._ledger = SessionLedger(self._config.data_root_dir)
 
         self.status_accounting = QueueAccounting(queue_name="P4-STORAGE->P1.status")
         self.emg_batch_accounting = QueueAccounting(queue_name="P4.emg_batches")
@@ -439,23 +444,31 @@ class P4StorageRuntime:
 
         return emg_drained, vis_drained
 
+    def _set_data_root(self, data_root_dir: Path, config: GarbageCollectionConfig) -> None:
+        if data_root_dir == self._gc.data_root_dir:
+            self._gc.update_config(config)
+            return
+        ledger = SessionLedger(data_root_dir)
+        collector = StorageGarbageCollector(
+            data_root_dir, config, is_uploaded_fn=ledger.is_uploaded,
+        )
+        self._ledger.close()
+        self._ledger = ledger
+        self._gc = collector
+
     def _start_new_session(self, payload: dict[str, Any]) -> None:
         if self._writer is not None and not self._writer.is_finalized:
             raise RuntimeError("Previous session still owns unsaved data; stop it before starting")
 
         session_id = str(payload.get("session_id", "default")).strip() or "default"
-        if (self._gc.data_root_dir / f"{session_id}.recovery").exists():
+        data_root_dir = Path(str(payload.get("data_root_dir", self._config.data_root_dir)))
+        if (data_root_dir / f"{session_id}.recovery").exists():
             raise FileExistsError("Recovery material already exists for this session")
         raw_mode = str(payload.get("mode", payload.get("collection_mode", "continuous"))).lower()
         mode = "discrete" if raw_mode == "discrete" else "continuous"
         sample_rate_hz = int(payload.get("sample_rate_hz", self._config.emg.sample_rate_hz))
         rate_hint_fps = int(payload.get("rate_hint_fps", self._config.vision.target_fps))
-        data_root_dir = Path(str(payload.get("data_root_dir", self._config.data_root_dir)))
-        if data_root_dir != self._gc.data_root_dir:
-            self._gc = StorageGarbageCollector(
-                data_root_dir=data_root_dir,
-                config=self._config.gc,
-            )
+        self._set_data_root(data_root_dir, self._config.gc)
 
         start_ns = payload.get("start_host_mono_ns")
         self._time_aligner.clear(
@@ -592,10 +605,10 @@ class P4StorageRuntime:
             )
             self._last_finalize_summary = summary
             try:
-                self._ledger.register_bundle(summary.zip_path)
-            except (OSError, ValueError, zipfile.BadZipFile):
-                # SQLite bookkeeping must never turn a finalized acquisition into a failed save.
-                pass
+                self._ledger.register_bundle_from_summary(summary)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                # A scan can register the published archive even if indexing failed here.
+                _LOGGER.warning("Could not index finalized bundle %s: %s", summary.zip_path, exc)
             if backfill_path:
                 try:
                     Path(backfill_path).unlink(missing_ok=True)
@@ -675,12 +688,13 @@ class P4StorageRuntime:
             try:
                 if "config" in cmd.payload:
                     new_cfg = AppConfig.from_dict(cmd.payload["config"])
-                    self._config = new_cfg
-                    self._gc = StorageGarbageCollector(
-                        data_root_dir=new_cfg.data_root_dir,
-                        config=new_cfg.gc,
+                    # The current writer and its recoverable material stay at their original root.
+                    data_root_dir = (
+                        self._gc.data_root_dir if self._writer is not None
+                        else Path(new_cfg.data_root_dir)
                     )
-                    self._ledger = SessionLedger(new_cfg.data_root_dir)
+                    self._set_data_root(data_root_dir, new_cfg.gc)
+                    self._config = new_cfg
                 elif "gc_config" in cmd.payload:
                     raw_gc = cmd.payload["gc_config"]
                     gc_cfg = (
@@ -694,8 +708,8 @@ class P4StorageRuntime:
 
                 if "mark_uploaded_session_ids" in cmd.payload:
                     for sid in cmd.payload["mark_uploaded_session_ids"]:
-                        self._gc.mark_session_uploaded(str(sid), uploaded=True)
                         self._ledger.set_uploaded(str(sid), uploaded=True)
+                        self._gc.mark_session_uploaded(str(sid), uploaded=True)
 
                 if cmd.payload.get("run_gc_sweep"):
                     active_ids = self._protected_session_ids()
@@ -716,7 +730,7 @@ class P4StorageRuntime:
                     correlation_id=cmd.command_id,
                     payload=self.build_telemetry_payload(),
                 )
-            except (ConfigValidationError, ValueError, TypeError, KeyError) as exc:
+            except (ValueError, TypeError, KeyError, OSError, sqlite3.Error) as exc:
                 self.emit_status(
                     StatusEventType.ERROR,
                     correlation_id=cmd.command_id,
@@ -743,6 +757,7 @@ class P4StorageRuntime:
                 correlation_id=cmd.command_id,
                 payload=self.build_telemetry_payload(),
             )
+            self._ledger.close()
             return False
 
         return True
