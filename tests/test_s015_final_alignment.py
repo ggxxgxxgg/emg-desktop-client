@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import sqlite3
 from zipfile import ZipFile
 
 import numpy as np
@@ -12,6 +13,8 @@ import pytest
 
 from emg_client.emg.contracts import EmgBatch
 from emg_client.storage.bundle_writer import SessionBundleWriter
+from emg_client.storage.final_alignment import FinalAlignmentSpool
+from emg_client.vision.discrete_gesture import DiscreteGestureEvent
 from emg_client.vision.time_alignment import EmgTimeAnchorBuffer
 from tests.test_s008_p4_storage_bundle_and_gc import _make_hand_frame
 
@@ -92,8 +95,6 @@ def read_csv(bundle, name):
 
 
 def test_discrete_endpoints_wait_for_final_anchors_and_preserve_empty_trials(tmp_path):
-    from emg_client.vision.discrete_gesture import DiscreteGestureEvent
-
     writer = SessionBundleWriter(data_root_dir=tmp_path, session_id="events", mode="discrete")
     writer.write_emg_batch(batch(10, 100, 0))
     writer.write_emg_batch(batch(10.01, 100.05, 1))
@@ -213,12 +214,120 @@ def test_abort_releases_alignment_database(tmp_path, clean):
     if clean:
         assert not writer.partial_dir.exists()
     else:
-        import sqlite3
-
         with sqlite3.connect(writer.partial_dir / "alignment.sqlite3", timeout=0) as db:
             assert db.execute("SELECT COUNT(*) FROM frames").fetchone()[0] == 1
             db.execute("BEGIN EXCLUSIVE")
             db.rollback()
+
+
+@pytest.mark.parametrize("mode", ["continuous", "discrete"])
+def test_alignment_select_count_is_independent_of_row_count(tmp_path, mode):
+    def finalize(size):
+        writer = SessionBundleWriter(data_root_dir=tmp_path, session_id=str(size), mode=mode)
+        for seq in range(10):
+            writer.write_emg_batch(batch(10 + seq, 20 + seq, seq))
+        for i in reversed(range(size)):
+            host = 10_000_000_000 + i * 10_000_000
+            if mode == "continuous":
+                writer.write_hand_landmark_frame(_make_hand_frame(i, host, 0.0))
+            else:
+                writer.write_discrete_event(DiscreteGestureEvent(
+                    start=0.0,
+                    end=1.0,
+                    name=f"trial-{i}",
+                    onset_host_mono_ns=host,
+                    offset_host_mono_ns=19_000_000_000 - i * 10_000_000,
+                ))
+        statements = []
+        writer._alignment.db.set_trace_callback(statements.append)
+        result = writer.finalize()
+        if mode == "discrete":
+            with ZipFile(result.zip_path) as archive:
+                rows = read_csv(archive, "events_timing.csv")
+                assert [row["arrival"] for row in rows] == [str(i) for i in range(size, 0, -1)]
+                np.testing.assert_allclose(
+                    [float(row["end"]) for row in rows],
+                    [29 - i * 0.01 for i in range(size)],
+                    rtol=0,
+                    atol=1e-12,
+                )
+        return sum(query.lstrip().startswith("SELECT") for query in statements)
+
+    assert 0 < finalize(1) == finalize(128) <= 5
+
+
+def test_binary_landmarks_snapshot_preserves_float64_and_stable_order(tmp_path):
+    writer = SessionBundleWriter(
+        data_root_dir=tmp_path, session_id="bytes", vision_buffer_rows=2,
+    )
+    original = np.zeros((21, 6), dtype=">f8")
+    coords = original[:, ::2]
+    coords[0] = [-0.0, np.nextafter(0.0000005, 1.0), float("inf")]
+    frame = _make_hand_frame(1, 0, float("nan"))
+    frame.world_landmarks_m = coords
+    assert writer.write_hand_landmark_frame(frame)
+    coords[0] = [1.0, 2.0, 3.0]
+    assert writer.write_hand_landmark_frame(frame)
+    coords.fill(4)
+    writer.flush()
+    assert writer.hand_landmark_rows_written == 2
+    assert not (writer.partial_dir / "hand_landmarks.csv").exists()
+    with sqlite3.connect(writer.partial_dir / "alignment.sqlite3") as db:
+        assert db.execute("SELECT DISTINCT typeof(payload) FROM frames").fetchall() == [("blob",)]
+    result = writer.finalize()
+    with ZipFile(result.zip_path) as archive:
+        rows = read_csv(archive, "hand_landmarks.csv")
+        assert [(row["timestamp"], row["lm0_x"], row["lm0_y"], row["lm0_z"]) for row in rows] == [
+            ("nan", "-0.000000", "0.000001", "inf"),
+            ("nan", "1.000000", "2.000000", "3.000000"),
+        ]
+        timing = read_csv(archive, "vision_timing.csv")
+        assert [(row["arrival"], row["mapping"]) for row in timing] == [
+            ("1", "missing_host"), ("2", "missing_host"),
+        ]
+    alignment = result.quality["cross_stream_alignment"]
+    assert alignment["nonfinite_timestamps"] == 2
+    assert not alignment["valid"]
+
+
+def test_failed_frame_batch_rolls_back_inserted_prefix(tmp_path):
+    spool = FinalAlignmentSpool(tmp_path)
+    coords = np.zeros((21, 3))
+    valid = spool.pack_frame(1, 1, 0.0, 0.0, coords, True)
+    invalid = spool.pack_frame(2, 2**63, 0.0, 0.0, coords, True)
+    try:
+        with pytest.raises(OverflowError):
+            spool.frames([valid, invalid])
+        spool.frames([valid])
+        assert spool.db.execute("SELECT id, host FROM frames").fetchall() == [(1, 1)]
+    finally:
+        spool.close()
+
+
+@pytest.mark.parametrize("csv_write_fails", [False, True])
+def test_controlled_recovery_keeps_buffered_frames(tmp_path, monkeypatch, csv_write_fails):
+    writer = SessionBundleWriter(data_root_dir=tmp_path, session_id="recover", vision_buffer_rows=2)
+    writer.write_hand_landmark_frame(_make_hand_frame(1, 9_000_000_000, -0.0, base_val=0.1))
+    writer.write_emg_batch(batch(8, 20, 0))
+    writer.write_hand_landmark_frame(_make_hand_frame(2, 9_000_000_000, 0.5, base_val=0.2))
+    writer.write_hand_landmark_frame(_make_hand_frame(3, 0, 0.6, base_val=0.3))
+
+    if csv_write_fails:
+        def fail_write(_directory):
+            raise OSError("injected recovery CSV failure")
+
+        monkeypatch.setattr(writer._alignment, "write_recovery_frames", fail_write)
+    directory = writer.preserve_partial()
+    with sqlite3.connect(directory / "alignment.sqlite3", timeout=0) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT COUNT(*) FROM frames").fetchone() == (3,)
+        db.execute("BEGIN EXCLUSIVE")
+        db.rollback()
+    if not csv_write_fails:
+        with (directory / "hand_landmarks.csv").open(newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        assert [row["timestamp"] for row in rows] == ["-0.000000", "21.000000", "0.600000"]
+    assert not list(tmp_path.glob("*.zip"))
 
 
 def test_acceptance_catches_legacy_backward_and_nonfinite_visual_timestamps(tmp_path):

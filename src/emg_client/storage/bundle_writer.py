@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import time
@@ -25,7 +26,7 @@ from typing import Any, BinaryIO, TextIO
 import numpy as np
 
 from emg_client.emg.contracts import BleConstants, EmgBatch
-from emg_client.storage.final_alignment import TIMING_COLUMNS, FinalAlignmentSpool
+from emg_client.storage.final_alignment import TIMING_COLUMNS, FinalAlignmentSpool, StagedFrame
 from emg_client.vision.contracts import (
     HAND_LANDMARK_COUNT,
     HAND_LANDMARK_CSV_COLUMNS,
@@ -39,6 +40,8 @@ from emg_client.vision.discrete_gesture import (
     DiscreteGestureEvent,
 )
 from emg_client.vision.time_alignment import EmgTimeAnchorBuffer
+
+_LOG = logging.getLogger(__name__)
 
 BUNDLE_SCHEMA = "emg-session-bundle"
 BUNDLE_SCHEMA_VERSION = "1.0"
@@ -113,13 +116,6 @@ def compute_file_sha256(path: str | Path, *, chunk_size: int = 1024 * 1024) -> t
             total_bytes += len(chunk)
             hasher.update(chunk)
     return total_bytes, hasher.hexdigest()
-
-
-def _format_hand_landmark_row(timestamp_s: float, world_landmarks_m: np.ndarray) -> str:
-    flat = np.asarray(world_landmarks_m, dtype=np.float64).reshape(-1)
-    parts = [f"{float(timestamp_s):.6f}"]
-    parts.extend(f"{float(v):.6f}" for v in flat)
-    return ",".join(parts)
 
 
 def _csv_escape(value: str) -> str:
@@ -287,8 +283,8 @@ class SessionBundleWriter:
     - Streams filtered EMG rows to `<session_id>.partial/emg.csv` and 100% unfiltered raw µV rows
       to `<session_id>.partial/emg_raw.csv` (DEC-011) via bounded batch buffers (`buffer_rows`);
     - Records `(t_host_mono_ns, t_device_s)` time anchors into `EmgTimeAnchorBuffer`;
-    - In `continuous` mode, aligns tracked `HandLandmarkFrame` timestamps to the EMG time axis
-      and streams 1+63 columns to `hand_landmarks.csv` (skipping no-hand frames);
+    - In `continuous` mode, stages tracked `HandLandmarkFrame` coordinates as float64
+      for final EMG time alignment (skipping no-hand frames);
     - In `discrete` mode, aligns `DiscreteGestureEvent` `(onset_host_mono_ns, offset_host_mono_ns)`
       intervals to the EMG time axis and streams 4 columns to `events.csv`.
 
@@ -386,7 +382,6 @@ class SessionBundleWriter:
         self._emg_filtered_fh: TextIO | None = None
         self._emg_raw_fh: TextIO | None = None
         self._emg_timing_fh: TextIO | None = None
-        self._hand_fh: TextIO | None = None
         self._events_fh: TextIO | None = None
         self._motion_fh: TextIO | None = None
         self._motion_rows = 0
@@ -400,7 +395,7 @@ class SessionBundleWriter:
         self._pending_timing_blocks: list[str] = []
         self._emg_write_incomplete = False
 
-        self._pending_hand_rows: list[str] = []
+        self._pending_hand_rows: list[StagedFrame] = []
         self._pending_event_rows: list[str] = []
 
         self._emg_rows_written = 0
@@ -502,13 +497,7 @@ class SessionBundleWriter:
         )
         self._emg_timing_fh.write(",".join(EMG_TIMING_COLUMNS) + "\n")
 
-        if self._mode == "continuous":
-            hand_header = ",".join(HAND_LANDMARK_CSV_COLUMNS) + "\n"
-            self._hand_fh = (self._partial_dir / HAND_LANDMARKS_FILENAME).open(
-                "w", encoding="utf-8", buffering=65536
-            )
-            self._hand_fh.write(hand_header)
-        else:
+        if self._mode == "discrete":
             event_header = ",".join(EVENT_CSV_COLUMNS) + "\n"
             self._events_fh = (self._partial_dir / EVENTS_FILENAME).open(
                 "w", encoding="utf-8", buffering=32768
@@ -519,8 +508,10 @@ class SessionBundleWriter:
             )
 
         self._alignment = FinalAlignmentSpool(self._partial_dir)
-        for anchor in self._time_aligner.snapshot_anchors():
-            self._alignment.anchor(anchor.t_host_mono_ns, anchor.emg_timestamp_s)
+        self._alignment.anchors(
+            (anchor.t_host_mono_ns, anchor.emg_timestamp_s, None)
+            for anchor in self._time_aligner.snapshot_anchors()
+        )
         self._last_flush_mono = time.monotonic()
         self._started = True
 
@@ -554,8 +545,10 @@ class SessionBundleWriter:
         # Keep every notification/sample host anchor on disk; the bounded live buffer is
         # only a provisional preview. Duplicate hosts resolve to the lowest sample sequence.
         assert self._alignment is not None
-        for i in np.r_[0, np.flatnonzero(np.diff(t_host)) + 1]:
-            self._alignment.anchor(int(t_host[i]), float(t_dev[i]), batch.seq_start + int(i))
+        self._alignment.anchors(
+            (int(t_host[i]), float(t_dev[i]), batch.seq_start + int(i))
+            for i in chain((0,), self._anchor_changes(t_host))
+        )
 
         # Record provisional live anchors.
         self._time_aligner.record_anchor(int(t_host[0]), float(t_dev[0]))
@@ -569,6 +562,13 @@ class SessionBundleWriter:
             self._emg_write_incomplete = True
             raise
         return n
+
+    @staticmethod
+    def _anchor_changes(hosts: np.ndarray) -> Iterable[int]:
+        for start in range(1, len(hosts), _CSV_BLOCK_ROWS):
+            end = min(start + _CSV_BLOCK_ROWS, len(hosts))
+            offsets = np.flatnonzero(hosts[start:end] != hosts[start - 1:end - 1])
+            yield from (start + offset for offset in offsets.tolist())
 
     def _buffer_emg_batch(self, batch: EmgBatch) -> None:
         assert self._alignment is not None
@@ -626,10 +626,13 @@ class SessionBundleWriter:
             self._handedness_score_sum += float(frame.handedness_score)
             self._handedness_score_count += 1
 
-    def resolve_vision_timestamp_s(self, t_host_mono_ns: int, fallback_timestamp_s: float) -> float:
+    def resolve_vision_timestamp_s(
+        self, t_host_mono_ns: int, fallback_timestamp_s: float, *, align_to_emg: bool | None = None,
+    ) -> float:
         """Align a vision host monotonic timestamp (ns) to EMG seconds when anchors exist."""
+        align = self._align_vision_to_emg if align_to_emg is None else align_to_emg
         if (
-            self._align_vision_to_emg
+            align
             and self._time_aligner.anchor_count > 0
             and int(t_host_mono_ns) > 0
         ):
@@ -637,7 +640,7 @@ class SessionBundleWriter:
         return float(fallback_timestamp_s)
 
     def write_hand_landmark_frame(self, frame: HandLandmarkFrame) -> bool:
-        """Buffer a `HandLandmarkFrame` into `hand_landmarks.csv` (continuous mode)."""
+        """Stage a tracked `HandLandmarkFrame` for the continuous bundle."""
         self._ensure_started()
         self._vision_frames_received += 1
         self._record_landmark_stats(frame)
@@ -656,23 +659,24 @@ class SessionBundleWriter:
             self._vision_no_hand_frames_skipped += 1
             return False
 
-        if self._mode != "continuous" or self._hand_fh is None:
+        if self._mode != "continuous" or self._alignment is None:
             return False
 
-        assert self._alignment is not None
-        self._alignment.frame(
-            frame.t_host_mono_ns, frame.seq_num, frame.timestamp_s,
-            _format_hand_landmark_row(0, frame.world_landmarks_m).split(",", 1)[1],
-            self._align_vision_to_emg,
+        self._stage_hand_frame(frame, align=self._align_vision_to_emg)
+        self.maybe_flush()
+        return True
+
+    def _stage_hand_frame(self, frame: HandLandmarkFrame, *, align: bool) -> None:
+        assert frame.world_landmarks_m is not None
+        provisional = self.resolve_vision_timestamp_s(
+            frame.t_host_mono_ns, frame.timestamp_s, align_to_emg=align,
         )
-        aligned_ts = self.resolve_vision_timestamp_s(frame.t_host_mono_ns, frame.timestamp_s)
-        row = _format_hand_landmark_row(aligned_ts, frame.world_landmarks_m)
-        self._pending_hand_rows.append(row + "\n")
+        self._pending_hand_rows.append(FinalAlignmentSpool.pack_frame(
+            frame.t_host_mono_ns, frame.seq_num, float(frame.timestamp_s), provisional,
+            frame.world_landmarks_m, align,
+        ))
         if len(self._pending_hand_rows) >= self._vision_buffer_rows:
             self._flush_hand_buffer()
-        else:
-            self.maybe_flush()
-        return True
 
     def write_discrete_event(
         self,
@@ -732,16 +736,6 @@ class SessionBundleWriter:
         assert self._alignment is not None
         self._alignment.clear_frames()
         self._pending_hand_rows.clear()
-        if self._hand_fh is not None:
-            try:
-                self._hand_fh.close()
-            except Exception:
-                pass
-            self._hand_fh = None
-
-        hand_path = self._partial_dir / HAND_LANDMARKS_FILENAME
-        self._hand_fh = hand_path.open("w", encoding="utf-8", buffering=65536)
-        self._hand_fh.write(",".join(HAND_LANDMARK_CSV_COLUMNS) + "\n")
 
         self._hand_rows_written = 0
         self._vision_frames_received = 0
@@ -758,18 +752,7 @@ class SessionBundleWriter:
             if not frame.should_write_csv_row() or frame.world_landmarks_m is None:
                 self._vision_no_hand_frames_skipped += 1
                 continue
-            self._alignment.frame(
-                frame.t_host_mono_ns, frame.seq_num, frame.timestamp_s,
-                _format_hand_landmark_row(0, frame.world_landmarks_m).split(",", 1)[1], use_align,
-            )
-            if use_align and self._time_aligner.anchor_count > 0 and frame.t_host_mono_ns > 0:
-                ts = self._time_aligner.map_host_ns_to_emg_s(frame.t_host_mono_ns)
-            else:
-                ts = float(frame.timestamp_s)
-            row = _format_hand_landmark_row(ts, frame.world_landmarks_m)
-            self._pending_hand_rows.append(row + "\n")
-            if len(self._pending_hand_rows) >= self._vision_buffer_rows:
-                self._flush_hand_buffer()
+            self._stage_hand_frame(frame, align=use_align)
 
         self._flush_hand_buffer()
         self._offline_backfill_applied = True
@@ -825,10 +808,10 @@ class SessionBundleWriter:
             raw.write(raw_block)
 
     def _flush_hand_buffer(self) -> None:
-        if not self._pending_hand_rows or self._hand_fh is None:
+        if not self._pending_hand_rows:
             return
-        self._hand_fh.writelines(self._pending_hand_rows)
-        self._hand_fh.flush()
+        assert self._alignment is not None
+        self._alignment.frames(self._pending_hand_rows)
         self._hand_rows_written += len(self._pending_hand_rows)
         self._pending_hand_rows.clear()
         self._last_flush_mono = time.monotonic()
@@ -870,13 +853,12 @@ class SessionBundleWriter:
     def _close_staging_streams(self) -> None:
         self.flush()
         for fh in (self._emg_filtered_fh, self._emg_raw_fh, self._emg_timing_fh,
-                   self._hand_fh, self._events_fh, self._motion_fh):
+                   self._events_fh, self._motion_fh):
             if fh is not None:
                 fh.close()
         self._emg_filtered_fh = None
         self._emg_raw_fh = None
         self._emg_timing_fh = None
-        self._hand_fh = None
         self._events_fh = None
         self._motion_fh = None
 
@@ -1176,11 +1158,15 @@ class SessionBundleWriter:
     def abort(self, *, clean_partial: bool = False) -> None:
         """Close open file handles without finalizing into a `.zip`."""
         if self._alignment is not None:
-            self._alignment.flush()
-            self._alignment.close()
-            self._alignment = None
+            if clean_partial:
+                self._alignment.close()
+                self._alignment = None
+            else:
+                self._flush_hand_buffer()
+                self._alignment.flush()
+                self._close_recovery_alignment()
         for fh in (self._emg_filtered_fh, self._emg_raw_fh, self._emg_timing_fh,
-                   self._hand_fh, self._events_fh, self._motion_fh):
+                   self._events_fh, self._motion_fh):
             if fh is not None:
                 try:
                     fh.close()
@@ -1189,7 +1175,6 @@ class SessionBundleWriter:
         self._emg_filtered_fh = None
         self._emg_raw_fh = None
         self._emg_timing_fh = None
-        self._hand_fh = None
         self._events_fh = None
         self._motion_fh = None
         self._discard_emg_buffers()
@@ -1206,10 +1191,7 @@ class SessionBundleWriter:
         if self._emg_write_incomplete:
             self._discard_emg_buffers()
         self._close_staging_streams()
-        if self._alignment is not None:
-            self._alignment.flush()
-            self._alignment.close(remove=False)
-            self._alignment = None
+        self._close_recovery_alignment()
         # Also sync files whose streams were already closed by a failed finalize attempt.
         for path in self._partial_dir.iterdir():
             if path.is_file():
@@ -1219,6 +1201,19 @@ class SessionBundleWriter:
                 except OSError:
                     _fsync_path_safely(path)
         return self._partial_dir
+
+    def _close_recovery_alignment(self) -> None:
+        if self._alignment is None:
+            return
+        try:
+            if self._mode == "continuous":
+                self._alignment.write_recovery_frames(self._partial_dir)
+        except OSError:
+            # The committed binary spool is still readable if there is no space for a CSV.
+            _LOG.exception("Could not materialize recovery landmarks in %s", self._partial_dir)
+        finally:
+            self._alignment.close()
+            self._alignment = None
 
 
 __all__ = [
