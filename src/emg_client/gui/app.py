@@ -362,6 +362,7 @@ class EmgMainWindow(QMainWindow):
 
     changed = Signal()
     closing = Signal()
+    camera_display_visibility_changed = Signal(bool)
 
     def __init__(self, config: AppConfig | None = None) -> None:
         super().__init__()
@@ -454,6 +455,11 @@ class EmgMainWindow(QMainWindow):
         self.drawer_button.setEnabled(index == 0)
         if index == 1:
             self.session_panel.refresh()
+        self.camera_display_visibility_changed.emit(self.camera_display_visible)
+
+    @property
+    def camera_display_visible(self) -> bool:
+        return self.pages.currentIndex() == 0 and self._focus_target != "emg"
 
     def _on_processing_updated(self, payload: dict) -> None:
         self.waveform_monitor.set_rectify_mode(payload["pipeline_config"]["rectify_mode"])
@@ -764,6 +770,7 @@ class EmgMainWindow(QMainWindow):
                 self.camera_focus_button.setText("聚焦画面")
                 self.emg_focus_button.setChecked(False)
                 self.camera_focus_button.setChecked(False)
+        self.camera_display_visibility_changed.emit(self.camera_display_visible)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)

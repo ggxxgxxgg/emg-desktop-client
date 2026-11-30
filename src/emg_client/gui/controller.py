@@ -95,6 +95,13 @@ class WorkbenchController(QObject):
         self._session_error = False
         self._filter_epochs: list[dict] = []
         self._cloud_closed = False
+        self._readiness_display_key: tuple | None = None
+        self._motion_display_key: tuple | None = None
+        self._motion_display_at_ns = 0
+        self._motion_feedback_key: tuple | None = None
+        self._motion_feedback_at_ns = 0
+        self._camera_status_key: tuple | None = None
+        self._camera_status_at_ns = 0
 
         self._poll = QTimer(self)
         self._poll.setInterval(50)
@@ -134,8 +141,10 @@ class WorkbenchController(QObject):
         window.task_panel.motion_section.apply_requested.connect(self._apply_motion)
         window.task_panel.motion_section.save_requested.connect(self._save_motion_defaults)
         window.closing.connect(self.close)
+        window.camera_display_visibility_changed.connect(self._set_camera_display_visible)
         window.ble_panel.sample_rate_changed.connect(self.window.waveform_monitor.set_sample_rate)
         self._refresh_controls()
+        self._set_camera_display_visible(window.camera_display_visible)
 
     def start(self) -> None:
         self.window.show_notice("正在启动采集进程…")
@@ -150,15 +159,26 @@ class WorkbenchController(QObject):
         elif action_key == "open_task":
             self.window.open_drawer_section("task")
 
+    def _set_camera_display_visible(self, visible: bool) -> None:
+        visible = bool(visible)
+        self._preview_bridge.set_preview_visible(visible)
+        self.window.camera_monitor.set_display_visible(visible)
+        if visible:
+            self._preview_bridge.trigger()
+
     def _show_preview_frame(self) -> None:
+        if not self.window.camera_display_visible:
+            self._preview_bridge.take_latest()
+            return
         latest = self._preview_bridge.take_latest()
         if latest is None:
             return
         header, frame = latest
         self.window.camera_monitor.set_preview_frame(frame, header)
-        self.window.camera_diag_label.setText(
-            f"帧诊断：{self.window.camera_monitor.diagnostic_summary()}"
-        )
+        if self.window.camera_diag_label.isVisible():
+            self.window.camera_diag_label.setText(
+                f"帧诊断：{self.window.camera_monitor.diagnostic_summary()}"
+            )
 
     def _set_preview_session(self, payload: dict, started_mono_ns: int) -> None:
         shm_name = payload.get("shm_preview_name")
@@ -198,6 +218,7 @@ class WorkbenchController(QObject):
         *,
         feedback: dict | None = None,
         discrete_snapshot: dict | None = None,
+        force: bool = False,
     ) -> None:
         if discrete_snapshot:
             phase = discrete_snapshot.get("phase")
@@ -208,6 +229,20 @@ class WorkbenchController(QObject):
             ratio = float(discrete_snapshot.get("motion_progress_ratio", 0.0))
             vel = float(discrete_snapshot.get("motion_velocity_m_s", 0.0))
             unit = "图像/s" if discrete_snapshot.get("motion_metric_unit") == "image/s" else "m/s"
+            key = (
+                "discrete", phase, idx, total, title,
+                bool(discrete_snapshot.get("action_completed_check")),
+                bool(discrete_snapshot.get("session_completed")),
+            )
+            now_ns = time.monotonic_ns()
+            if (
+                not force
+                and key == self._motion_display_key
+                and now_ns - self._motion_display_at_ns < 1_000_000_000
+            ):
+                return
+            self._motion_display_key = key
+            self._motion_display_at_ns = now_ns
             self.window.live_motion_bar.setValue(min(100, max(0, int(round(ratio * 100)))))
             self.window.live_motion_bar.setFormat(f"运动检测 · {vel:.3f} {unit}")
             if phase in {"prepare", "action_window", "fast_transition_hold"} and total:
@@ -221,11 +256,61 @@ class WorkbenchController(QObject):
             th_on = max(1e-6, float(feedback.get("threshold_on", 0.1)))
             ratio = min(1.0, max(0.0, vel / th_on))
             unit = feedback.get("metric_unit", "m/s")
+            key = (
+                "continuous", sample.get("evidence_state"),
+                feedback.get("completed_count", 0),
+                feedback.get("config_revision", 0),
+                sample.get("input_status"),
+            )
+            now_ns = time.monotonic_ns()
+            if (
+                not force
+                and key == self._motion_display_key
+                and now_ns - self._motion_display_at_ns < 1_000_000_000
+            ):
+                return
+            self._motion_display_key = key
+            self._motion_display_at_ns = now_ns
             self.window.live_motion_bar.setValue(int(round(ratio * 100)))
             cnt = feedback.get("completed_count", 0)
             self.window.live_motion_bar.setFormat(
                 f"运动检测 · {vel:.3f} / {th_on:.3f} {unit} · 已完成 {cnt} 次"
             )
+
+    def _show_motion_feedback(self, feedback: dict | None) -> None:
+        sample = feedback.get("sample") if feedback else None
+        key = (
+            "idle",
+        ) if not sample else (
+            sample.get("evidence_state"),
+            feedback.get("completed_count", 0),
+            feedback.get("config_revision", 0),
+            sample.get("input_status"),
+        )
+        now_ns = time.monotonic_ns()
+        if (
+            key == self._motion_feedback_key
+            and now_ns - self._motion_feedback_at_ns < 1_000_000_000
+        ):
+            return
+        self._motion_feedback_key = key
+        self._motion_feedback_at_ns = now_ns
+        self.window.task_panel.motion_section.show_feedback(feedback)
+
+    def _update_camera_status(self, payload: dict) -> None:
+        diagnostics = payload.get("diagnostics") or {}
+        key = (
+            bool(payload.get("session_active")),
+            bool(payload.get("is_streaming")),
+            bool(payload.get("preview_enabled")),
+            round(float(diagnostics.get("capture_fps", 0.0)), 1),
+        )
+        now_ns = time.monotonic_ns()
+        if key == self._camera_status_key and now_ns - self._camera_status_at_ns < 1_000_000_000:
+            return
+        self._camera_status_key = key
+        self._camera_status_at_ns = now_ns
+        self.window.camera_panel.update_status(payload)
 
     def _drain_monitor_updates(self) -> None:
         monitor = self.window.waveform_monitor
@@ -236,7 +321,7 @@ class WorkbenchController(QObject):
                 self.window.camera_monitor.set_landmarks(update)
             elif isinstance(update, dict):
                 motion_fb = update.get("motion_feedback")
-                self.window.task_panel.motion_section.show_feedback(motion_fb)
+                self._show_motion_feedback(motion_fb)
                 frame = update.get("landmark_frame")
                 if isinstance(frame, HandLandmarkFrame):
                     self.window.camera_monitor.set_landmarks(frame)
@@ -445,7 +530,7 @@ class WorkbenchController(QObject):
         else:
             self._filter_payload = None
 
-    def _refresh_controls(self) -> None:
+    def _refresh_controls(self, *, force_display: bool = False) -> None:
         idle = self._state == "idle"
         blocked = not self._ready or self._closing or self._failed_roles
         self.window.task_panel.set_active(
@@ -475,70 +560,55 @@ class WorkbenchController(QObject):
         self.window.session_badge.set_status(text, tone)
         self.window.waveform_monitor.set_acquisition_active(self._state == "active")
 
-        self._update_readiness_display()
+        self._update_readiness_display(force=force_display)
 
-    def _update_readiness_display(self) -> None:
+    def _update_readiness_display(self, *, force: bool = False) -> None:
         task = self.window.task_panel
-
+        text: str
+        tone: str
+        action_label: str | None = None
+        action_key = ""
         if self._state == "active":
             elapsed = max(0, int(time.monotonic() - self._session_clock))
             mins, secs = divmod(elapsed, 60)
             is_disc = self._session.get("collection_mode") == "discrete"
             mode_lbl = "离散手势" if is_disc else "连续采集"
-            task.set_readiness_hint(
-                f"{mode_lbl}进行中 · {mins:02d}:{secs:02d} / 05:00", tone="positive"
-            )
-            if not is_disc:
+            text, tone = f"{mode_lbl}进行中 · {mins:02d}:{secs:02d} / 05:00", "positive"
+            if not is_disc and (force or self._readiness_display_key != (text, tone, None, "")):
                 self.window.live_phase_label.setText(
                     f"连续采集进行中（已采 {mins:02d}:{secs:02d}）"
                 )
-            return
-        if self._state == "starting":
-            task.set_readiness_hint("正在启动采集进程…", tone="warning")
-            return
-        if self._state == "stopping":
-            task.set_readiness_hint("正在保存实验包，请稍候…", tone="warning")
-            return
-        if not self._ready:
-            task.set_readiness_hint("正在初始化后台进程…", tone="muted")
-            return
-        if self._ble_scan_request:
-            task.set_readiness_hint("正在扫描蓝牙设备…", tone="warning")
-            return
-        if self.config.emg.source_kind == "ble" and not self.window.ble_panel.connection_ready:
-            task.set_readiness_hint(
-                "需先连接蓝牙腕带",
-                tone="warning",
-                action_label="连接腕带",
-                action_key="open_ble",
-            )
-            return
-        if self._prepare_camera_on_start and not self._camera_ready:
+        elif self._state == "starting":
+            text, tone = "正在启动采集进程…", "warning"
+        elif self._state == "stopping":
+            text, tone = "正在保存实验包，请稍候…", "warning"
+        elif not self._ready:
+            text, tone = "正在初始化后台进程…", "muted"
+        elif self._ble_scan_request:
+            text, tone = "正在扫描蓝牙设备…", "warning"
+        elif self.config.emg.source_kind == "ble" and not self.window.ble_panel.connection_ready:
+            text, tone = "需先连接蓝牙腕带", "warning"
+            action_label, action_key = "连接腕带", "open_ble"
+        elif self._prepare_camera_on_start and not self._camera_ready:
             if self._camera_request:
-                task.set_readiness_hint("正在预加载摄像头预览…", tone="warning")
+                text, tone = "正在预加载摄像头预览…", "warning"
             else:
-                task.set_readiness_hint(
-                    "摄像头预览未就绪",
-                    tone="danger",
-                    action_label="重试预览",
-                    action_key="retry_camera",
-                )
-            return
-        if task.mode.currentData() == "discrete" and task.trial_list.plan is None:
-            task.set_readiness_hint(
-                "离散模式需先生成试次列表",
-                tone="warning",
-                action_label="生成试次",
-                action_key="open_task",
-            )
-            return
-        if task.mode.currentData() == "discrete" and task.trial_list.plan is not None:
-            task.set_readiness_hint(
-                f"就绪 · {len(task.trial_list.plan)} 个离散试次",
-                tone="positive",
-            )
+                text, tone = "摄像头预览未就绪", "danger"
+                action_label, action_key = "重试预览", "retry_camera"
+        elif task.mode.currentData() == "discrete" and task.trial_list.plan is None:
+            text, tone = "离散模式需先生成试次列表", "warning"
+            action_label, action_key = "生成试次", "open_task"
+        elif task.mode.currentData() == "discrete" and task.trial_list.plan is not None:
+            text, tone = f"就绪 · {len(task.trial_list.plan)} 个离散试次", "positive"
         else:
-            task.set_readiness_hint("就绪 · 可开始连续采集", tone="positive")
+            text, tone = "就绪 · 可开始连续采集", "positive"
+
+        key = (text, tone, action_label, action_key)
+        if force or key != self._readiness_display_key:
+            task.set_readiness_hint(
+                text, tone=tone, action_label=action_label, action_key=action_key,
+            )
+            self._readiness_display_key = key
 
     def start_session(self, payload: dict) -> None:
         if not self._ready or self._closing or self._device_busy or self._state != "idle":
@@ -767,8 +837,8 @@ class WorkbenchController(QObject):
 
         if role == Role.P3_VISION and "diagnostics" in payload:
             motion_fb = payload.get("motion_feedback")
-            self.window.task_panel.motion_section.show_feedback(motion_fb)
-            self.window.camera_panel.update_status(payload)
+            self._show_motion_feedback(motion_fb)
+            self._update_camera_status(payload)
             snap = payload.get("discrete_snapshot")
             self.window.camera_monitor.set_discrete_snapshot(snap)
             self._update_live_motion_card(feedback=motion_fb, discrete_snapshot=snap)

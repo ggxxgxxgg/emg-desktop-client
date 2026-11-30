@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -71,8 +72,14 @@ class CameraMonitor(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
 
         self._theme = "light"
+        self._display_visible = True
         self._pixels: np.ndarray | None = None
         self._image = QImage()
+        self._scaled_image = QImage()
+        self._preview_cache_key: tuple | None = None
+        self._preview_cache_bytes = 0
+        self.preview_cache_rebuilds = 0
+        self.preview_cache_releases = 0
         self._header: SharedMemoryPreviewHeader | None = None
         self._landmarks: HandLandmarkFrame | None = None
         self._mode = "continuous"
@@ -80,6 +87,10 @@ class CameraMonitor(QWidget):
         self._snapshot: dict | None = None
         self._asset_key: tuple | None = None
         self._asset = QImage()
+        self._asset_cache: OrderedDict[tuple[str, int, int], QImage] = OrderedDict()
+        self._asset_metadata_cache: OrderedDict[str, tuple[QSize, bytes]] = OrderedDict()
+        self.asset_cache_evictions = 0
+        self.asset_metadata_cache_evictions = 0
         self._movie: QMovie | None = None
         self._expected_aspect = 16.0 / 9.0
         self._camera_state = "preloading"
@@ -88,10 +99,10 @@ class CameraMonitor(QWidget):
 
         self._clock = QTimer(self)
         self._clock.setInterval(33)
-        self._clock.timeout.connect(self.update)
+        self._clock.timeout.connect(self._request_update)
         self._landmark_expiry = QTimer(self)
         self._landmark_expiry.setSingleShot(True)
-        self._landmark_expiry.timeout.connect(self.update)
+        self._landmark_expiry.timeout.connect(self._request_update)
 
         self.retry_button = QPushButton("重试预览", self)
         self.retry_button.setProperty("role", "accent")
@@ -111,6 +122,32 @@ class CameraMonitor(QWidget):
     @property
     def camera_state(self) -> str:
         return self._camera_state
+
+    @property
+    def display_visible(self) -> bool:
+        return self._display_visible
+
+    @property
+    def preview_cache_bytes(self) -> int:
+        return self._preview_cache_bytes
+
+    def set_display_visible(self, visible: bool) -> None:
+        """Pause visual timers while hidden while retaining the latest model state."""
+        visible = bool(visible)
+        if visible == self._display_visible:
+            return
+        self._display_visible = visible
+        if not visible:
+            self._clock.stop()
+            self._landmark_expiry.stop()
+            if self._movie is not None:
+                self._movie.stop()
+            return
+        self._refresh_cue()
+        self._arm_landmark_expiry()
+        if self._movie is not None and not self._movie.state() == QMovie.MovieState.Running:
+            self._movie.start()
+        self._request_update()
 
     def set_expected_resolution(self, width: int, height: int) -> None:
         if width > 0 and height > 0:
@@ -135,7 +172,7 @@ class CameraMonitor(QWidget):
         self.retry_button.setVisible(show_retry)
         if show_retry:
             self._position_retry_button()
-        self.update()
+        self._request_update()
 
     def diagnostic_summary(self) -> str:
         if self._header is None:
@@ -152,6 +189,7 @@ class CameraMonitor(QWidget):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        self._invalidate_preview_cache()
         if self.retry_button.isVisible():
             self._position_retry_button()
 
@@ -171,16 +209,19 @@ class CameraMonitor(QWidget):
             self._mode = mode
             self._refresh_cue()
             self.mode_changed.emit(mode)
-            self.update()
+            self._request_update()
 
     def set_session_started(self, timestamp_mono_ns: int) -> None:
         self._session_started_mono_ns = int(timestamp_mono_ns)
         self._landmarks = None
-        self.update()
+        self._request_update()
 
     def set_theme(self, theme: str) -> None:
-        self._theme = "dark" if theme == "dark" else "light"
-        self.update()
+        next_theme = "dark" if theme == "dark" else "light"
+        if next_theme != self._theme:
+            self._theme = next_theme
+            self._invalidate_preview_cache()
+        self._request_update()
 
     def set_preview_frame(
         self, frame_rgb: np.ndarray, header: SharedMemoryPreviewHeader
@@ -197,6 +238,7 @@ class CameraMonitor(QWidget):
         )
         self._pixels = pixels
         self._header = header
+        self._invalidate_preview_cache()
         if header.height > 0:
             self._expected_aspect = header.width / header.height
         self.retry_button.hide()
@@ -206,17 +248,12 @@ class CameraMonitor(QWidget):
             self.frame_dimensions_changed.emit(header.width, header.height)
         if abs(self.frame_aspect_ratio - prev_aspect) > 1e-3:
             self.aspect_changed.emit(self.frame_aspect_ratio)
-        self.update()
+        self._request_update()
 
     def set_landmarks(self, frame: HandLandmarkFrame | None) -> None:
         self._landmarks = frame
-        self._landmark_expiry.stop()
-        if frame is not None:
-            expires_ns = frame.t_host_mono_ns + _LANDMARK_MAX_AGE_NS
-            remaining_ns = expires_ns - time.monotonic_ns()
-            if remaining_ns > 0:
-                self._landmark_expiry.start(1 + remaining_ns // 1_000_000)
-        self.update()
+        self._arm_landmark_expiry()
+        self._request_update()
 
     def set_discrete_snapshot(self, snapshot: dict | DiscreteUiSnapshot | None) -> None:
         if isinstance(snapshot, DiscreteUiSnapshot):
@@ -224,9 +261,10 @@ class CameraMonitor(QWidget):
         else:
             self._snapshot = snapshot
         self._refresh_cue()
-        self.update()
+        self._request_update()
 
     def clear_preview(self) -> None:
+        self._invalidate_preview_cache()
         self._image = QImage()
         self._pixels = None
         self._header = None
@@ -236,7 +274,7 @@ class CameraMonitor(QWidget):
         self._landmark_expiry.stop()
         self.last_painted_seq = 0
         self.last_paint_latency_ms = None
-        self.update()
+        self._request_update()
 
     def close_monitor(self) -> None:
         self.set_discrete_snapshot(None)
@@ -247,7 +285,7 @@ class CameraMonitor(QWidget):
             DiscretePhase.START_PAUSE, DiscretePhase.PREPARE, DiscretePhase.ACTION_WINDOW,
             DiscretePhase.FAST_TRANSITION_HOLD,
         }
-        if active:
+        if active and self._display_visible:
             if not self._clock.isActive():
                 self._clock.start()
         else:
@@ -271,22 +309,43 @@ class CameraMonitor(QWidget):
         self._asset = QImage()
         if not path:
             return
-        reader = QImageReader(str(Path(path).expanduser()))
-        size = reader.size()
+        resolved_path = str(Path(path).expanduser())
+        metadata = self._asset_metadata_cache.pop(resolved_path, None)
+        if metadata is None:
+            reader = QImageReader(resolved_path)
+            metadata = (reader.size(), reader.format())
+            while len(self._asset_metadata_cache) >= 8:
+                self._asset_metadata_cache.popitem(last=False)
+                self.asset_metadata_cache_evictions += 1
+        size, image_format = metadata
+        self._asset_metadata_cache[resolved_path] = metadata
         if not size.isValid():
             return
         size.scale(QSize(144, 96), Qt.AspectRatioMode.KeepAspectRatio)
-        if reader.format() == b"gif":
-            movie = QMovie(reader.fileName(), parent=self)
+        if image_format == b"gif":
+            movie = QMovie(resolved_path, parent=self)
             if movie.isValid():
                 movie.setScaledSize(size)
-                movie.frameChanged.connect(self.update)
+                movie.frameChanged.connect(self._request_update)
                 self._movie = movie
-                movie.start()
+                if self._display_visible:
+                    movie.start()
                 return
             movie.deleteLater()
+        cache_key = (resolved_path, size.width(), size.height())
+        cached = self._asset_cache.pop(cache_key, None)
+        if cached is not None:
+            self._asset_cache[cache_key] = cached
+            self._asset = cached
+            return
+        reader = QImageReader(resolved_path)
         reader.setScaledSize(size)
         self._asset = reader.read()
+        if not self._asset.isNull():
+            self._asset_cache[cache_key] = self._asset
+            while len(self._asset_cache) > 8:
+                self._asset_cache.popitem(last=False)
+                self.asset_cache_evictions += 1
 
     def _fresh_landmarks(self, now_ns: int) -> HandLandmarkFrame | None:
         frame, header = self._landmarks, self._header
@@ -316,7 +375,8 @@ class CameraMonitor(QWidget):
                 painter.fillRect(bounds, QColor(tokens["video_stage"]))
                 image_rect = _aspect_fit(self._image.size(), bounds)
                 self.last_image_rect = image_rect
-                painter.drawImage(image_rect, self._image)
+                self._ensure_preview_cache(image_rect)
+                painter.drawImage(image_rect, self._scaled_image)
                 if self._mode == "continuous":
                     frame = self._fresh_landmarks(now_ns)
                     self._draw_tracking(painter, image_rect, frame)
@@ -558,6 +618,51 @@ class CameraMonitor(QWidget):
         font.setPointSize(point_size)
         font.setBold(bold)
         return font
+
+    def _request_update(self) -> None:
+        if self._display_visible:
+            self.update()
+
+    def _arm_landmark_expiry(self) -> None:
+        self._landmark_expiry.stop()
+        if not self._display_visible or self._landmarks is None:
+            return
+        expires_ns = self._landmarks.t_host_mono_ns + _LANDMARK_MAX_AGE_NS
+        remaining_ns = expires_ns - time.monotonic_ns()
+        if remaining_ns > 0:
+            self._landmark_expiry.start(1 + remaining_ns // 1_000_000)
+
+    def _invalidate_preview_cache(self) -> None:
+        if not self._scaled_image.isNull():
+            self.preview_cache_releases += 1
+        self._scaled_image = QImage()
+        self._preview_cache_key = None
+        self._preview_cache_bytes = 0
+
+    def _ensure_preview_cache(self, image_rect: QRectF) -> None:
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        target_w = max(1, round(image_rect.width() * dpr))
+        target_h = max(1, round(image_rect.height() * dpr))
+        key = (
+            self._header.width if self._header is not None else 0,
+            self._header.height if self._header is not None else 0,
+            target_w,
+            target_h,
+            round(dpr * 100),
+            self._theme,
+        )
+        if key == self._preview_cache_key and not self._scaled_image.isNull():
+            return
+        self._invalidate_preview_cache()
+        self._scaled_image = self._image.scaled(
+            QSize(target_w, target_h),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self._scaled_image.setDevicePixelRatio(dpr)
+        self._preview_cache_key = key
+        self._preview_cache_bytes = self._scaled_image.sizeInBytes()
+        self.preview_cache_rebuilds += 1
 
     @staticmethod
     def _elide(painter: QPainter, text: str, bounds: QRectF) -> str:
