@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QCoreApplication, QEvent, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QSignalBlocker, Qt, Signal, Slot
 from PySide6.QtGui import QCloseEvent, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -215,6 +215,7 @@ class EmgZoomDialog(QDialog):
             sample_rate_hz=source.sample_rate_hz,
             history_seconds=source.history_seconds,
             refresh_hz=source.refresh_hz,
+            model=source.model,
         )
         self.monitor.sync_from(source)
         card_layout.addWidget(self.monitor, 1)
@@ -236,10 +237,9 @@ class EmgZoomDialog(QDialog):
         self._sync_compare_controls()
 
         self._source = source
-        source.batch_appended.connect(self._on_batch)
-        source.cleared.connect(self.monitor.clear)
-        source.sample_rate_changed.connect(self.monitor.set_sample_rate)
+        self._cleaned_up = False
         source.processing_changed.connect(self._sync_processing)
+        source.acquisition_active_changed.connect(self.monitor.set_acquisition_active)
 
     def _apply_preset_4ch(self) -> None:
         self.set_compared_channels([0, 1, 2, 3])
@@ -277,12 +277,10 @@ class EmgZoomDialog(QDialog):
         else:
             self.monitor.set_visible_channels(selected)
 
+    @Slot(str, bool)
     def _sync_processing(self, mode: str, normalized: bool) -> None:
         self.monitor.set_rectify_mode(mode)
         self.monitor.set_signal_normalized(normalized)
-
-    def _on_batch(self, batch, warmup: int) -> None:
-        self.monitor.append_batch(batch, warmup_samples=warmup)
 
     def _sync_compare_controls(self, *_args: object) -> None:
         ch = self.monitor.focused_channel
@@ -329,19 +327,33 @@ class EmgZoomDialog(QDialog):
             self.all_btn.setEnabled(layout == "overlay")
             self.focus_ch_btn.setText("放大 CH01")
 
-    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        for sig, slot in (
-            (self._source.batch_appended, self._on_batch),
-            (self._source.cleared, self.monitor.clear),
-            (self._source.sample_rate_changed, self.monitor.set_sample_rate),
+    def _cleanup(self) -> None:
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        for signal, slot in (
             (self._source.processing_changed, self._sync_processing),
+            (self._source.acquisition_active_changed, self.monitor.set_acquisition_active),
         ):
             try:
-                sig.disconnect(slot)
+                signal.disconnect(slot)
             except RuntimeError:
-                pass
-        self.monitor.stop()
+                pass  # The source may already have been destroyed by its parent.
+        self.monitor.release_history()
         self.closed.emit()
+
+    def done(self, result: int) -> None:
+        self._cleanup()
+        super().done(result)
+
+    def accept(self) -> None:
+        self.done(QDialog.DialogCode.Accepted)
+
+    def reject(self) -> None:
+        self.done(QDialog.DialogCode.Rejected)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._cleanup()
         super().closeEvent(event)
 
 

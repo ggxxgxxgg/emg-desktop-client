@@ -7,7 +7,7 @@ import time
 from collections.abc import Sequence
 
 import numpy as np
-from PySide6.QtCore import QLineF, QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QLineF, QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen, QPolygonF, QWheelEvent
 from PySide6.QtWidgets import (
     QComboBox,
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from emg_client.emg.contracts import BleConstants, EmgBatch
 from emg_client.gui.theme import get_theme_tokens
+from emg_client.gui.waveform_model import EmgRingBufferModel
 
 _LEFT_GUTTER_PX = 86
 _RIGHT_PAD_PX = 12
@@ -140,6 +141,7 @@ class EmgWaveformMonitor(QWidget):
     cleared = Signal()
     sample_rate_changed = Signal(int)
     processing_changed = Signal(str, bool)
+    acquisition_active_changed = Signal(bool)
 
     def __init__(
         self,
@@ -149,6 +151,7 @@ class EmgWaveformMonitor(QWidget):
         sample_rate_hz: int = BleConstants.MAX_SAMPLE_RATE_HZ,
         history_seconds: float = 6.0,
         refresh_hz: int = 60,
+        model: EmgRingBufferModel | None = None,
     ) -> None:
         super().__init__(parent)
         if channels <= 0 or sample_rate_hz <= 0 or history_seconds <= 0:
@@ -156,19 +159,12 @@ class EmgWaveformMonitor(QWidget):
         if not 1 <= refresh_hz <= 240:
             raise ValueError("refresh_hz must be between 1 and 240")
 
-        self.channels = int(channels)
-        self.sample_rate_hz = int(sample_rate_hz)
-        self.history_seconds = float(history_seconds)
         self.refresh_hz = int(refresh_hz)
-        self.capacity = max(1, round(self.sample_rate_hz * self.history_seconds))
-        self._raw = np.full((self.capacity, self.channels), np.nan, dtype=np.float64)
-        self._filtered = np.full_like(self._raw, np.nan)
-        self._seq = np.full(self.capacity, -1, dtype=np.int64)
-        self._break_before = np.zeros(self.capacity, dtype=bool)
-        self._warmup = np.zeros(self.capacity, dtype=bool)
-        self._head = 0
-        self._count = 0
-        self._next_seq: int | None = None
+        self.model = model if model is not None else EmgRingBufferModel(
+            channels=channels, sample_rate_hz=sample_rate_hz, history_seconds=history_seconds,
+        )
+        self._owns_model_writes = model is None
+        self._model_attached = False
         self._theme = "light"
         self._display_mode = "filtered"
         self._view_seconds: float | None = None
@@ -181,7 +177,7 @@ class EmgWaveformMonitor(QWidget):
         self._signal_normalized = False
         self._rectify_mode = "none"
         self._acquisition_active = False
-        self._has_received_data = False
+        self._has_received_data = self.model.count > 0
         self._last_scale_value = 0.0
         self._last_y_bounds: dict[int, tuple[float, float]] = {}
         self._last_bounds_symmetric: bool = True
@@ -349,6 +345,80 @@ class EmgWaveformMonitor(QWidget):
         self._timer.timeout.connect(self._paint_if_needed)
         self._timer.start()
         self._refresh_processing_label()
+        self._attach_history()
+
+    @property
+    def channels(self) -> int:
+        return self.model.channels
+
+    @property
+    def sample_rate_hz(self) -> int:
+        return self.model.sample_rate_hz
+
+    @property
+    def history_seconds(self) -> float:
+        return self.model.history_seconds
+
+    @property
+    def capacity(self) -> int:
+        return self.model.capacity
+
+    @property
+    def _raw(self) -> np.ndarray:
+        return self.model.raw
+
+    @property
+    def _filtered(self) -> np.ndarray:
+        return self.model.filtered
+
+    @property
+    def _seq(self) -> np.ndarray:
+        return self.model.seq
+
+    @property
+    def _break_before(self) -> np.ndarray:
+        return self.model.break_before
+
+    @property
+    def _warmup(self) -> np.ndarray:
+        return self.model.warmup
+
+    @property
+    def _head(self) -> int:
+        return self.model.head
+
+    @property
+    def _count(self) -> int:
+        return self.model.count
+
+    @property
+    def _next_seq(self) -> int | None:
+        return self.model.next_seq
+
+    @history_seconds.setter
+    def history_seconds(self, seconds: float) -> None:
+        if seconds <= 0:
+            raise ValueError("history duration must be positive")
+        self.model.history_seconds = float(seconds)
+
+    def _attach_history(self) -> None:
+        self.model.appended.connect(self._history_appended)
+        self.model.cleared.connect(self._history_cleared)
+        self.model.sample_rate_changed.connect(self._history_sample_rate_changed)
+        self._model_attached = True
+
+    def release_history(self) -> None:
+        """Detach this observer; other views retain the model and their own timers."""
+        if not self._model_attached:
+            return
+        self._model_attached = False
+        for signal, slot in (
+            (self.model.appended, self._history_appended),
+            (self.model.cleared, self._history_cleared),
+            (self.model.sample_rate_changed, self._history_sample_rate_changed),
+        ):
+            signal.disconnect(slot)
+        self.stop()
 
     @property
     def display_mode(self) -> str:
@@ -429,10 +499,12 @@ class EmgWaveformMonitor(QWidget):
         self.processing_label.setText(text)
         self.mode_combo.setToolTip(text)
 
+    @Slot(bool)
     def set_acquisition_active(self, active: bool) -> None:
         active = bool(active)
         if active != self._acquisition_active:
             self._acquisition_active = active
+            self.acquisition_active_changed.emit(active)
             self._refresh_meta_labels()
             self._dirty = True
 
@@ -601,34 +673,13 @@ class EmgWaveformMonitor(QWidget):
         self.set_focused_channel((self._focused_channel + delta) % self.channels)
 
     def set_sample_rate(self, sample_rate_hz: int) -> None:
-        if sample_rate_hz <= 0:
-            raise ValueError("sample rate must be positive")
-        self.sample_rate_hz = int(sample_rate_hz)
-        new_capacity = max(1, round(self.sample_rate_hz * self.history_seconds))
-        if new_capacity != self.capacity:
-            old = self._ordered_indices()
-            raw = self._raw[old].copy()
-            filtered = self._filtered[old].copy()
-            seq = self._seq[old].copy()
-            breaks = self._break_before[old].copy()
-            warmup = self._warmup[old].copy()
-            keep = min(raw.shape[0], new_capacity)
-            self.capacity = new_capacity
-            self._raw = np.full((new_capacity, self.channels), np.nan, dtype=np.float64)
-            self._filtered = np.full_like(self._raw, np.nan)
-            self._seq = np.full(new_capacity, -1, dtype=np.int64)
-            self._break_before = np.zeros(new_capacity, dtype=bool)
-            self._warmup = np.zeros(new_capacity, dtype=bool)
-            self._count = keep
-            self._head = keep % new_capacity
-            if keep:
-                self._raw[:keep] = raw[-keep:]
-                self._filtered[:keep] = filtered[-keep:]
-                self._seq[:keep] = seq[-keep:]
-                self._break_before[:keep] = breaks[-keep:]
-                self._warmup[:keep] = warmup[-keep:]
+        self.model.set_sample_rate(sample_rate_hz)
+
+    @Slot(int)
+    def _history_sample_rate_changed(self, _sample_rate_hz: int) -> None:
         self._refresh_meta_labels()
         self._dirty = True
+        self.canvas.update()
         self.sample_rate_changed.emit(self.sample_rate_hz)
 
     def set_display_mode(self, mode: str) -> None:
@@ -758,24 +809,16 @@ class EmgWaveformMonitor(QWidget):
         return list(range(self.channels))
 
     def sync_from(self, source: EmgWaveformMonitor) -> None:
-        """Copy buffer history and current display settings from another monitor."""
+        """Share source history, copying only the initial independent view settings."""
         if source is self:
             return
-        self.set_sample_rate(source.sample_rate_hz)
-        ordered = source._ordered_indices()
-        keep = min(ordered.size, self.capacity)
-        self.clear()
-        if keep:
-            tail = ordered[-keep:]
-            self._raw[:keep] = source._raw[tail]
-            self._filtered[:keep] = source._filtered[tail]
-            self._seq[:keep] = source._seq[tail]
-            self._break_before[:keep] = source._break_before[tail]
-            self._warmup[:keep] = source._warmup[tail]
-            self._count = keep
-            self._head = keep % self.capacity
-            self._next_seq = source._next_seq
-            self._has_received_data = source._has_received_data
+        if self.model is not source.model:
+            self.release_history()
+            self.model = source.model
+            self._owns_model_writes = False
+            self._attach_history()
+            self.start()
+        self._has_received_data = source._has_received_data
         self.set_theme(source._theme)
         self.set_signal_normalized(source._signal_normalized)
         self.set_rectify_mode(source._rectify_mode)
@@ -811,45 +854,15 @@ class EmgWaveformMonitor(QWidget):
         self.set_focused_channel(self.channel_combo.itemData(index))
 
     def append_batch(self, batch: EmgBatch, *, warmup_samples: int = 0) -> None:
-        """Copy a complete EMG batch into a fixed-capacity sample ring."""
-        if not isinstance(batch, EmgBatch):
-            raise TypeError("batch must be an EmgBatch")
-        if batch.raw_uv.shape[1] != self.channels:
-            raise ValueError(f"expected {self.channels} channels, got {batch.raw_uv.shape[1]}")
-        size = batch.sample_count
-        if size == 0:
-            return
+        """Write once; all attached views receive the model's invalidation signal."""
+        if not self._owns_model_writes:
+            raise RuntimeError("append to the source monitor, not a shared observer")
+        self.model.append_batch(batch, warmup_samples=warmup_samples)
+
+    @Slot(object, int)
+    def _history_appended(self, batch: EmgBatch, warmup_samples: int) -> None:
         self._has_received_data = True
-        raw = np.asarray(batch.raw_uv, dtype=np.float64)
-        filtered = (
-            np.full_like(raw, np.nan)
-            if batch.filtered_uv is None
-            else np.asarray(batch.filtered_uv, dtype=np.float64)
-        )
-        warmup = np.zeros(size, dtype=bool)
-        warmup[: min(size, max(0, int(warmup_samples)))] = True
-
-        first_seq = int(batch.seq_start)
-        is_gap = self._next_seq is not None and first_seq != self._next_seq
-        self._next_seq = first_seq + size
-        if size > self.capacity:
-            trim = size - self.capacity
-            raw = raw[trim:]
-            filtered = filtered[trim:]
-            warmup = warmup[trim:]
-            first_seq += trim
-            size = self.capacity
-            is_gap = False
-
-        positions = (self._head + np.arange(size)) % self.capacity
-        self._raw[positions] = raw
-        self._filtered[positions] = filtered
-        self._seq[positions] = np.arange(first_seq, first_seq + size, dtype=np.int64)
-        self._break_before[positions] = False
-        self._break_before[positions[0]] = is_gap
-        self._warmup[positions] = warmup
-        self._head = (self._head + size) % self.capacity
-        self._count = min(self.capacity, self._count + size)
+        size = min(batch.sample_count, self.capacity)
         if self._scrub_active:
             self._pan_offset_samples = min(
                 self._max_pan_offset(), self._pan_offset_samples + size
@@ -859,9 +872,10 @@ class EmgWaveformMonitor(QWidget):
         self.batch_appended.emit(batch, int(warmup_samples))
 
     def clear(self) -> None:
-        self._head = 0
-        self._count = 0
-        self._next_seq = None
+        self.model.clear()
+
+    @Slot()
+    def _history_cleared(self) -> None:
         self._has_received_data = False
         self._last_scale_value = 0.0
         self._last_y_bounds.clear()
@@ -937,8 +951,7 @@ class EmgWaveformMonitor(QWidget):
             self.scale_label.setText(f"{view_tag}自动 · {self.current_unit}")
 
     def _ordered_indices(self) -> np.ndarray:
-        start = (self._head - self._count) % self.capacity
-        return (start + np.arange(self._count)) % self.capacity
+        return self.model.ordered_indices()
 
     def _visible_count(self) -> int:
         if self._view_seconds is None:
@@ -1056,7 +1069,8 @@ class EmgWaveformMonitor(QWidget):
         _x0, _y0, plot_w, _h = self._plot_geometry(
             max(160, self.canvas.width()), max(160, self.canvas.height())
         )
-        minima, maxima, _gaps, _warmup = self.envelope(int(plot_w))
+        requested = channels_to_draw if ch in channels_to_draw else [*channels_to_draw, ch]
+        minima, maxima, _gaps, _warmup = self.envelope(int(plot_w), channels=requested)
         if not minima.size:
             scale = self._fixed_scale if self._fixed_scale is not None else 1.0
             return (-scale, scale)
@@ -1070,39 +1084,14 @@ class EmgWaveformMonitor(QWidget):
         single = self._channel_y_bounds(minima[:, ch], maxima[:, ch], allow_auto_center=True)
         return (single[0], single[1])
 
-    def envelope(self, width: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Return per-pixel channel minima, maxima, discontinuities, and warmup marks."""
-        indices = self._visible_indices()
-        count = indices.size
-        bins = min(max(0, int(width)), count)
-        if bins == 0:
-            shape = (0, self.channels)
-            return (
-                np.empty(shape),
-                np.empty(shape),
-                np.empty(0, dtype=bool),
-                np.empty(0, dtype=bool),
-            )
-        values = (self._raw if self._display_mode == "raw" else self._filtered)[indices]
-        if self._display_mode == "filtered":
-            values = values.copy()
-            values[self._warmup[indices]] = np.nan
-        starts = (np.arange(bins + 1, dtype=np.int64) * count) // bins
-        minima = np.fmin.reduceat(values, starts[:-1], axis=0)
-        maxima = np.fmax.reduceat(values, starts[:-1], axis=0)
-        minima[~np.isfinite(minima)] = np.nan
-        maxima[~np.isfinite(maxima)] = np.nan
-        gaps = np.zeros(bins, dtype=bool)
-        warmup_bins = np.zeros(bins, dtype=bool)
-        gap_indices = np.flatnonzero(self._break_before[indices])
-        if gap_indices.size:
-            gap_bins = (gap_indices * bins) // count
-            gap_bins = gap_bins[gap_bins > 0]
-            gaps[gap_bins] = True
-        sample_to_bin = (np.arange(count, dtype=np.int64) * bins) // count
-        if self._display_mode == "filtered":
-            np.logical_or.at(warmup_bins, sample_to_bin, self._warmup[indices])
-        return minima, maxima, gaps, warmup_bins
+    def envelope(
+        self, width: int, *, channels: Sequence[int] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return immutable peak envelopes; omitted channels preserve the legacy full view."""
+        keep = self._visible_count()
+        end = max(0, self._count - self._clamped_pan_offset(keep))
+        start = max(0, end - keep)
+        return self.model.decimator.envelope(start, end, width, self._display_mode, channels)
 
     def _paint_if_needed(self) -> None:
         if self._dirty:
@@ -1146,36 +1135,28 @@ class EmgWaveformMonitor(QWidget):
             )
             return
 
-        indices = self._visible_indices()
-        filtered_samples = self._filtered[indices]
-        if self._display_mode == "filtered" and not np.isfinite(filtered_samples).any():
-            self._draw_message(
-                painter,
-                width,
-                height,
-                border,
-                bg,
-                text_color,
-                muted_color,
-                "滤波数据等待中",
-                "当前仅收到原始通道样本；可切换上方“显示 -> 原始波形”查看。",
-            )
-            return
-
         plot_x0, plot_y0, plot_w, plot_h = self._plot_geometry(width, height)
-
-        minima, maxima, gaps, warmup_bins = self.envelope(int(plot_w))
+        channels_to_draw = self._channels_to_draw()
+        minima, maxima, gaps, warmup_bins = self.envelope(int(plot_w), channels=channels_to_draw)
         bins = minima.shape[0]
         if not np.isfinite(minima).any() and not np.isfinite(maxima).any():
+            end = self._count - self._clamped_pan_offset(self._visible_count())
+            start = max(0, end - self._visible_count())
+            missing_filtered = self._display_mode == "filtered" and not any(
+                np.isfinite(self._filtered[span]).any()
+                for span, _offset in self.model.spans(start, end)
+            )
             self._draw_message(
                 painter,
                 width,
                 height,
                 border,
                 bg,
-                warning_color,
+                text_color if missing_filtered else warning_color,
                 muted_color,
-                "滤波预热中（暂不绘制伪平线）",
+                "滤波数据等待中" if missing_filtered else "滤波预热中（暂不绘制伪平线）",
+                "当前仅收到原始通道样本；可切换上方“显示 -> 原始波形”查看。"
+                if missing_filtered else
                 "可切换“原始波形”核对未滤波信号，预热完成后自动恢复滤波曲线。",
             )
             return
@@ -1323,7 +1304,7 @@ class EmgWaveformMonitor(QWidget):
                 plot_y0,
                 plot_w,
                 plot_h,
-                indices.size,
+                self._visible_count(),
                 accent_color,
                 surface,
                 text_color,
@@ -1331,7 +1312,8 @@ class EmgWaveformMonitor(QWidget):
 
         # Bottom time axis
         self._draw_time_axis(
-            painter, plot_x0, plot_y0 + plot_h, plot_w, indices.size, muted_color, text_color
+            painter, plot_x0, plot_y0 + plot_h, plot_w, self._visible_count(),
+            muted_color, text_color,
         )
 
     def _channel_trace_color(
