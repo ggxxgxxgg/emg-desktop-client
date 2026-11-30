@@ -2,7 +2,20 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QCoreApplication, QEvent, QSignalBlocker, Qt, Signal, Slot
+import logging
+import threading
+import time
+
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QObject,
+    QSignalBlocker,
+    Qt,
+    QTimer,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import QCloseEvent, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -32,12 +45,17 @@ from emg_client.gui.panels.collection import CollectionTaskPanel
 from emg_client.gui.panels.devices import BleDevicePanel
 from emg_client.gui.panels.emg_processing import EmgProcessingPanel
 from emg_client.gui.session_management import SessionManagementPanel
-from emg_client.gui.theme import APP_FONT_FAMILIES, apply_widget_theme
+from emg_client.gui.theme import APP_FONT_FAMILIES, apply_application_theme
 from emg_client.gui.waveform import EmgWaveformMonitor
 from emg_client.storage.sqlite_repo import SessionLedger
 
 _DOCK_BREAKPOINT_PX = 1180
 _DRAWER_WIDTH_PX = 360
+_LOG = logging.getLogger(__name__)
+
+
+class _CredentialRestoreBridge(QObject):
+    completed = Signal(object, object)
 
 
 def _label(text: str, role: str) -> QLabel:
@@ -366,18 +384,28 @@ class EmgMainWindow(QMainWindow):
 
     def __init__(self, config: AppConfig | None = None) -> None:
         super().__init__()
+        startup_started = time.perf_counter()
         self.config = config or AppConfig()
+        app = QApplication.instance()
+        font = QFont(app.font())
+        font.setFamilies(APP_FONT_FAMILIES)
         self.close_deferred = False
         self._focus_target = "none"
         self._drawer_overlay = False
         self._emg_zoom_dialog: EmgZoomDialog | None = None
+        self._session_panel: SessionManagementPanel | None = None
+        self._session_page_layout: QVBoxLayout | None = None
+        self._restore_bridge = _CredentialRestoreBridge(self)
+        self._restore_bridge.completed.connect(self._on_saved_session_restored)
+        self._credential_restore_active = True
+        self._credential_restore_finished = False
+        self._credential_restore_cancel = threading.Event()
+        self._credential_restore_tokens = None
+        self._credential_restore_ignored_callbacks = 0
         self.setWindowTitle(f"EMG Desktop Acquisition Client v{__version__}")
         self.setMinimumSize(960, 600)
         self.resize(1380, 840)
-        font = QFont(self.font())
-        font.setFamilies(APP_FONT_FAMILIES)
         self.setFont(font)
-
         self.ble_panel = BleDevicePanel(self.config.emg)
         self.processing_panel = EmgProcessingPanel(self.config.emg)
         self.camera_panel = CameraVisionPanel(self.config.vision)
@@ -391,13 +419,6 @@ class EmgMainWindow(QMainWindow):
             SessionLedger(self.config.data_root_dir),
             chunk_size=self.config.cloud.chunk_size_bytes,
         )
-        self.session_panel = SessionManagementPanel(
-            self.config,
-            upload_manager=self.cloud_upload_manager,
-        )
-        if self.cloud_client.load_saved_session() is not None:
-            self.session_panel.account_status.setText("已恢复平台登录")
-            self.session_panel._sync_account_badge()
         self.ble_panel.sample_rate_changed.connect(self.processing_panel.set_sample_rate)
         self.ble_panel.changed.connect(self.changed)
         self.processing_panel.update_requested.connect(self._on_processing_updated)
@@ -428,7 +449,7 @@ class EmgMainWindow(QMainWindow):
         mgmt_header.addStretch(1)
         mgmt_header.addWidget(_label(f"存储目录  {self.config.data_root_dir}", "muted"))
         management_layout.addLayout(mgmt_header)
-        management_layout.addWidget(self.session_panel, 1)
+        self._session_page_layout = management_layout
         self.pages.currentChanged.connect(self._on_page_changed)
         self.pages.addWidget(management)
 
@@ -444,6 +465,97 @@ class EmgMainWindow(QMainWindow):
 
         self.apply_theme(self.config.gui.theme)
         self._toggle_drawer(False)
+        _LOG.info("Workbench shell constructed in %.1f ms", (
+            time.perf_counter() - startup_started
+        ) * 1000)
+        QTimer.singleShot(0, self._start_credential_restore)
+
+    @property
+    def session_panel(self) -> SessionManagementPanel:
+        """Compatibility accessor; create the management surface only when requested."""
+        return self.ensure_session_panel()
+
+    @property
+    def session_panel_created(self) -> bool:
+        return self._session_panel is not None
+
+    def ensure_session_panel(self) -> SessionManagementPanel:
+        if self._session_panel is not None:
+            return self._session_panel
+        started = time.perf_counter()
+        panel = SessionManagementPanel(
+            self.config,
+            parent=self.pages.widget(1),
+            upload_manager=self.cloud_upload_manager,
+        )
+        self._session_page_layout.addWidget(panel, 1)
+        self._session_panel = panel
+        if self._credential_restore_finished:
+            self._apply_restored_session_status()
+        panel.refresh()
+        _LOG.info("Management panel constructed and populated in %.1f ms", (
+            time.perf_counter() - started
+        ) * 1000)
+        return panel
+
+    def refresh_session_panel_if_created(self) -> None:
+        if self._session_panel is not None:
+            self._session_panel.refresh()
+
+    def shutdown_session_panel_if_created(self) -> None:
+        if self._session_panel is not None:
+            self._session_panel.shutdown()
+
+    def _start_credential_restore(self) -> None:
+        if (
+            not self._credential_restore_active
+            or self._credential_restore_finished
+            or self._credential_restore_cancel.is_set()
+        ):
+            return
+        started = time.perf_counter()
+        bridge = self._restore_bridge
+        client = self.cloud_client
+
+        def restore() -> None:
+            if self._credential_restore_cancel.is_set():
+                return
+            try:
+                result, error = client.load_saved_session(), None
+            except Exception as exc:  # the optional keyring backend may be unavailable
+                result, error = None, type(exc).__name__
+            if self._credential_restore_cancel.is_set():
+                return
+            try:
+                bridge.completed.emit(result, (error, started))
+            except RuntimeError:
+                # The parent window may have been destroyed while the keyring blocked.
+                return
+
+        threading.Thread(target=restore, name="emg-keyring-restore", daemon=True).start()
+
+    @Slot(object, object)
+    def _on_saved_session_restored(self, tokens, details) -> None:
+        error, started = details
+        if self._credential_restore_finished:
+            self._credential_restore_ignored_callbacks += 1
+            return
+        if not self._credential_restore_active:
+            self._credential_restore_ignored_callbacks += 1
+            return
+        self._credential_restore_finished = True
+        self._credential_restore_tokens = tokens
+        if error:
+            _LOG.debug("Saved credential restore unavailable (%s)", error)
+        _LOG.info("Saved credential restore completed in %.1f ms", (
+            time.perf_counter() - started
+        ) * 1000)
+        self._apply_restored_session_status()
+
+    def _apply_restored_session_status(self) -> None:
+        if self._session_panel is not None and self._credential_restore_tokens is not None:
+            self._session_panel.account_status.setText("已恢复平台登录")
+            self._session_panel._sync_account_badge()
 
     def _select_page(self, index: int) -> None:
         button = self._nav_group.button(index)
@@ -454,7 +566,10 @@ class EmgMainWindow(QMainWindow):
     def _on_page_changed(self, index: int) -> None:
         self.drawer_button.setEnabled(index == 0)
         if index == 1:
-            self.session_panel.refresh()
+            if self._session_panel is None:
+                self.ensure_session_panel()
+            else:
+                self._session_panel.refresh()
         self.camera_display_visibility_changed.emit(self.camera_display_visible)
 
     @property
@@ -836,7 +951,6 @@ class EmgMainWindow(QMainWindow):
         """Open or focus the standalone maximizable EMG monitor window."""
         if self._emg_zoom_dialog is None:
             dlg = EmgZoomDialog(self.waveform_monitor, self)
-            apply_widget_theme(dlg, self.config.gui.theme)
             dlg.closed.connect(self._on_emg_zoom_closed)
             self._emg_zoom_dialog = dlg
         if channel is not None:
@@ -856,22 +970,28 @@ class EmgMainWindow(QMainWindow):
         if theme not in ("light", "dark"):
             raise ConfigValidationError(f"Unknown GUI theme {theme!r}")
         self.config.gui.theme = theme
-        apply_widget_theme(self, theme)
+        apply_application_theme(QApplication.instance(), theme)
         self.camera_monitor.set_theme(theme)
         self.waveform_monitor.set_theme(theme)
         if self._emg_zoom_dialog is not None:
-            apply_widget_theme(self._emg_zoom_dialog, theme)
             self._emg_zoom_dialog.monitor.set_theme(theme)
         self.theme_button.setText("深色主题" if theme == "light" else "浅色主题")
 
+    def styleSheet(self) -> str:  # noqa: N802
+        """Keep QWidget's historical accessor aligned with the application theme."""
+        app = QApplication.instance()
+        return app.styleSheet() if app is not None else super().styleSheet()
+
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._credential_restore_active = False
+        self._credential_restore_cancel.set()
         self.closing.emit()
         if self.close_deferred:
             event.ignore()
         else:
             if self._emg_zoom_dialog is not None:
                 self._emg_zoom_dialog.close()
-            self.session_panel.shutdown()
+            self.shutdown_session_panel_if_created()
             super().closeEvent(event)
 
 

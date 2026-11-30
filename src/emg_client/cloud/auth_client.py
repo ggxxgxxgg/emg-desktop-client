@@ -190,8 +190,13 @@ class AuthClient:
         return tokens
 
     def load_saved_session(self) -> AuthTokens | None:
+        with self._refresh_lock:
+            observed_version = self._token_version
         tokens = self._load()
         with self._refresh_lock:
+            # A slow keyring read must not replace a newer login or logout.
+            if self._token_version != observed_version:
+                return self._tokens
             self._tokens = tokens
             if tokens:
                 self._token_version += 1

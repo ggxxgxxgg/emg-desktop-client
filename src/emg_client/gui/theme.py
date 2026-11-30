@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 APP_FONT_FAMILIES = [
     "Noto Sans CJK SC",
@@ -483,7 +483,7 @@ LIGHT_THEME_QSS = _stylesheet(PALETTES["light"])
 DARK_THEME_QSS = _stylesheet(PALETTES["dark"])
 
 
-def apply_widget_theme(widget: QWidget, theme: str) -> None:
+def _palette_for_theme(theme: str) -> QPalette:
     tokens = get_theme_tokens(theme)
     palette = QPalette()
     for role, token in (
@@ -500,8 +500,24 @@ def apply_widget_theme(widget: QWidget, theme: str) -> None:
         (QPalette.ColorRole.HighlightedText, "text"),
     ):
         palette.setColor(role, QColor(tokens[token]))
-    widget.setPalette(palette)
-    widget.setStyleSheet(DARK_THEME_QSS if theme == "dark" else LIGHT_THEME_QSS)
+    return palette
+
+
+def apply_application_theme(app: QApplication, theme: str) -> None:
+    """Apply the shared palette and stylesheet once at the application boundary."""
+    normalized = "dark" if theme == "dark" else "light"
+    if app.property("emg_theme") == normalized:
+        return
+    app.setPalette(_palette_for_theme(normalized))
+    app.setStyleSheet(DARK_THEME_QSS if normalized == "dark" else LIGHT_THEME_QSS)
+    app.setProperty("emg_theme", normalized)
+
+
+def apply_widget_theme(widget: QWidget, theme: str) -> None:
+    """Apply a local theme to standalone widgets outside the main application tree."""
+    normalized = "dark" if theme == "dark" else "light"
+    widget.setPalette(_palette_for_theme(normalized))
+    widget.setStyleSheet(DARK_THEME_QSS if normalized == "dark" else LIGHT_THEME_QSS)
 
 
 __all__ = [
@@ -509,6 +525,7 @@ __all__ = [
     "DARK_THEME_QSS",
     "LIGHT_THEME_QSS",
     "PALETTES",
+    "apply_application_theme",
     "apply_widget_theme",
     "get_theme_tokens",
 ]

@@ -916,7 +916,7 @@ class WorkbenchController(QObject):
         elif event == Event.SESSION_STOPPED:
             if role == Role.P4_STORAGE and request == Command.STOP_SESSION:
                 if summary := payload.get("bundle_summary"):
-                    self.window.session_panel.refresh()
+                    self.window.refresh_session_panel_if_created()
                     filename = Path(summary["zip_path"]).name
                     if self._session_error or self._failed_roles:
                         self.window.show_notice(
@@ -1055,7 +1055,7 @@ class WorkbenchController(QObject):
                 _LOG.exception("Failed to stop acquisition workers")
         self._background.shutdown(wait=False)
         if not self._cloud_closed:
-            self.window.session_panel.shutdown()
+            self.window.shutdown_session_panel_if_created()
             self.window.cloud_upload_manager.shutdown()
             self._cloud_closed = True
         self._clear_preview_session()
