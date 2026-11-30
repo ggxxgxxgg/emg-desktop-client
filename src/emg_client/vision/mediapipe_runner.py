@@ -430,6 +430,11 @@ class MediaPipeHandRunner:
         self._on_result = on_result
 
         self._gate_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
+        self._backend_lock = threading.Lock()
+        self._backend_owner: int | None = None
+        self._accepting_frames = True
+        self._closed = False
         self._pending_frame: VisionFramePacket | None = None
         self._active_frame: VisionFramePacket | None = None
         self._rgb_slots = [RgbFrameTransform(), RgbFrameTransform()]
@@ -526,15 +531,24 @@ class MediaPipeHandRunner:
 
     def start(self) -> None:
         """Start the background decoupled inference worker thread."""
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            return
-        self._stop_requested = False
-        self._worker_thread = threading.Thread(
-            target=self._inference_worker_loop,
-            name="P3-MediaPipeInferenceWorker",
-            daemon=True,
-        )
-        self._worker_thread.start()
+        with self._lifecycle_lock, self._gate_lock:
+            if self._closed:
+                raise RuntimeError("Inference runner is closed")
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                if not self._accepting_frames:
+                    raise RuntimeError("Previous inference worker is still stopping")
+                return
+            if self._worker_thread is not None:
+                self._worker_thread.join(timeout=0)
+            self._stop_requested = False
+            self._accepting_frames = True
+            thread = threading.Thread(
+                target=self._inference_worker_loop,
+                name="P3-MediaPipeInferenceWorker",
+                daemon=True,
+            )
+            self._worker_thread = thread
+            thread.start()
 
     def submit_frame(self, frame: VisionFramePacket) -> bool:
         """Non-blocking latest-frame submission from the capture thread.
@@ -544,6 +558,8 @@ class MediaPipeHandRunner:
         """
         overwrote_pending = False
         with self._gate_lock:
+            if self._closed or not self._accepting_frames:
+                raise RuntimeError("Inference runner is stopping or closed")
             if self._pending_frame is not None:
                 overwrote_pending = True
             # The worker exclusively holds one RGB slot; the other can replace
@@ -573,6 +589,21 @@ class MediaPipeHandRunner:
         video_timestamp_ms: int | None = None,
     ) -> HandLandmarkFrame:
         """Synchronously infer a single VisionFramePacket and evaluate CaptureQuality."""
+        with self._backend_lock:
+            if self._closed:
+                raise RuntimeError("Inference runner is closed")
+            self._backend_owner = threading.get_ident()
+            try:
+                return self._infer_frame(
+                    frame, notify_listener=notify_listener, video_timestamp_ms=video_timestamp_ms,
+                )
+            finally:
+                self._backend_owner = None
+
+    def _infer_frame(
+        self, frame: VisionFramePacket, *, notify_listener: bool,
+        video_timestamp_ms: int | None,
+    ) -> HandLandmarkFrame:
         t0 = time.perf_counter()
         # Offline workers retain their VIDEO graph across recordings. Its private
         # clock must advance independently of the original capture clock in output.
@@ -669,25 +700,39 @@ class MediaPipeHandRunner:
         return self._idle_event.wait(timeout=timeout_s)
 
     def stop(self, timeout_s: float = 2.0) -> None:
-        """Stop the background inference worker thread cleanly."""
-        self._stop_requested = True
-        self._frame_ready_event.set()
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=timeout_s)
-        self._worker_thread = None
-        with self._gate_lock:
-            had_pending = self._pending_frame is not None
-            self._pending_frame = None
-            self._in_flight = False
-            self._idle_event.set()
-        if had_pending:
-            with self._stats_lock:
-                self._skipped_busy_frames += 1
+        """Drain inference and retain thread ownership if bounded shutdown times out."""
+        with self._lifecycle_lock:
+            if self._backend_owner == threading.get_ident():
+                raise RuntimeError("Inference callback cannot close its own backend")
+            with self._gate_lock:
+                self._accepting_frames = False
+                thread = self._worker_thread
+            if thread is None:
+                return
+            if not self.wait_until_idle(timeout_s=timeout_s):
+                raise TimeoutError("Vision inference did not drain before shutdown")
+            self._stop_requested = True
+            self._frame_ready_event.set()
+            if thread.is_alive():
+                thread.join(timeout=timeout_s)
+            if thread.is_alive():
+                raise TimeoutError("Vision inference worker did not exit before shutdown")
+            if self._worker_thread is thread:
+                self._worker_thread = None
 
     def close(self) -> None:
         """Stop worker thread and release native detector backend."""
-        self.stop()
-        self._backend.close()
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self.stop()
+            if not self._backend_lock.acquire(timeout=2.0):
+                raise TimeoutError("Synchronous inference still owns the detector backend")
+            try:
+                self._backend.close()
+                self._closed = True
+            finally:
+                self._backend_lock.release()
 
 
 __all__ = [

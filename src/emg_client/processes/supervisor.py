@@ -416,6 +416,19 @@ class ProcessSupervisor:
             emg = final_payloads.get(ProcessRole.P2_EMG, {})
             vision = final_payloads.get(ProcessRole.P3_VISION, {})
             send_shutdown(storage, {
+                "session_id": vision.get("session_id") or emg.get("session_id"),
+                "producers_complete": all(
+                    not worker.process.is_alive() and worker.process.exitcode == 0
+                    for worker in producers
+                ),
+                "vision_stop_success": vision.get("session_success", None),
+                "backfill_required": vision.get("backfill_required", False),
+                "backfill_results_dir": vision.get("backfill_results_dir"),
+                "emg_samples_enqueued": (emg.get("sample_accounting") or {}).get("enqueued"),
+                "vision_frames_enqueued": (vision.get("data_accounting") or {}).get("enqueued"),
+                "discrete_events_enqueued": (vision.get("discrete_event_accounting") or {}).get(
+                    "enqueued",
+                ),
                 "emg_quality_metrics": emg.get("quality_metrics"),
                 "filter_epochs": emg.get("filter_epochs"),
                 "vision_diagnostics": vision.get("diagnostics"),

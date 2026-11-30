@@ -61,6 +61,7 @@ def iter_recorded_video_frames(
     *,
     start_index: int = 0,
     stop_index: int | None = None,
+    on_progress: Callable[[], None] | None = None,
 ) -> Iterator[VisionFramePacket]:
     """Borrow consecutive decoded frames, failing closed on index/decode mismatches.
 
@@ -112,6 +113,8 @@ def iter_recorded_video_frames(
                     (int(height), int(width), 3)
                 )
                 np.copyto(reusable_rgb, flat_src)
+                if on_progress is not None:
+                    on_progress()
                 yield VisionFramePacket(
                     camera_id=rec.camera_id,
                     seq_num=rec.seq_num,
@@ -137,6 +140,8 @@ def iter_recorded_video_frames(
             if ordinal < start_index:
                 if not cap.grab():
                     raise ValueError(f"Truncated video before frame {ordinal}: {v_path}")
+                if on_progress is not None:
+                    on_progress()
                 continue
             ok, frame_bgr = cap.read()
             if not ok or frame_bgr is None:
@@ -155,6 +160,8 @@ def iter_recorded_video_frames(
             else:
                 gray_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_GRAY2RGB)
                 np.copyto(reusable_rgb_buf, gray_rgb)
+            if on_progress is not None:
+                on_progress()
 
             yield VisionFramePacket(
                 camera_id=rec.camera_id,

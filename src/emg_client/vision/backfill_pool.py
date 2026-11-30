@@ -69,6 +69,14 @@ def _worker_main(connection: Connection, factory: Callable[[], LandmarkDetectorB
                 break
             try:
                 start_time = time.monotonic()
+
+                def report_progress() -> None:
+                    nonlocal start_time
+                    now = time.monotonic()
+                    if now - start_time >= 0.5:
+                        connection.send({"kind": "progress"})
+                        start_time = now
+
                 # VIDEO has no public in-place reset. Explicit no-hand inputs drop
                 # previous ROIs without recreating the graph or exposing artificial
                 # frames to consumers. Fail closed if the detector retains a hand.
@@ -93,7 +101,8 @@ def _worker_main(connection: Connection, factory: Callable[[], LandmarkDetectorB
                     # With two visible hands, detection at an arbitrary chunk start
                     # can select a different hand. Seed the original first ROI.
                     prefix = iter_recorded_video_frames(
-                        job["video"], job["index"], start_index=0, stop_index=1
+                        job["video"], job["index"], start_index=0, stop_index=1,
+                        on_progress=report_progress,
                     )
                     try:
                         anchor = next(prefix)
@@ -115,6 +124,7 @@ def _worker_main(connection: Connection, factory: Callable[[], LandmarkDetectorB
                             job["index"],
                             start_index=job["warm_start"],
                             stop_index=job["stop"],
+                            on_progress=report_progress,
                         ),
                         start=job["warm_start"],
                     ):
@@ -142,10 +152,7 @@ def _worker_main(connection: Connection, factory: Callable[[], LandmarkDetectorB
                         else:
                             warmup += 1
                         # At most two small messages/sec, never landmarks or pixels.
-                        now = time.monotonic()
-                        if now - start_time >= 0.5:
-                            connection.send({"kind": "progress"})
-                            start_time = now
+                        report_progress()
                     if count != job["stop"] - job["start"]:
                         raise ValueError("Incomplete backfill segment")
                     stream.flush()

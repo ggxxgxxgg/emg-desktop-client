@@ -50,6 +50,7 @@ from emg_client.storage.garbage_collector import (
     StorageUsageReport,
 )
 from emg_client.storage.sqlite_repo import SessionLedger
+from emg_client.vision.backfill_results import iter_backfill_results, read_result_manifest
 from emg_client.vision.contracts import HandLandmarkFrame
 from emg_client.vision.discrete_gesture import DiscreteGestureEvent
 from emg_client.vision.quality import CaptureQuality, CaptureQualityState
@@ -144,6 +145,10 @@ class P4StorageRuntime:
         self._last_gc_result: GcSweepResult | None = None
         self._last_usage_report: StorageUsageReport = self._gc.inspect_usage()
         self._last_heartbeat_mono = time.monotonic()
+        self._require_stop_proof = False
+        self._required_backfill = False
+        self._expected_camera_id = self._config.vision.camera_id
+        self._last_recovery_path: str | None = None
 
         if self._run_gc_on_startup:
             self.run_startup_gc()
@@ -190,7 +195,7 @@ class P4StorageRuntime:
 
     def run_startup_gc(self) -> GcSweepResult:
         """Execute startup garbage collection sweep and refresh storage usage snapshot."""
-        active_ids = (self._session_id,) if self._session_active and self._session_id else ()
+        active_ids = self._protected_session_ids()
         res = self._gc.run_startup_sweep(active_session_ids=active_ids)
         self._last_gc_result = res
         if res.usage_after is not None:
@@ -198,6 +203,32 @@ class P4StorageRuntime:
         else:
             self._last_usage_report = self._gc.inspect_usage()
         return res
+
+    def _protected_session_ids(self) -> tuple[str, ...]:
+        protected = [p.name.removesuffix(".recovery")
+                     for p in self._gc.data_root_dir.glob("*.recovery") if p.is_dir()]
+        if self._session_id and self._writer is not None:
+            protected.append(self._session_id)
+        return tuple(protected)
+
+    def _preserve_failed_session(self, payload: dict[str, Any], error: str) -> None:
+        writer = self._writer
+        if writer is None or writer.is_finalized:
+            return
+        writer.preserve_partial()
+        directory = writer.partial_dir.with_suffix(".recovery")
+        if directory.exists():
+            raise FileExistsError(f"Existing recovery material must be retained: {directory}")
+        writer.partial_dir.rename(directory)
+        metadata = {"session_id": self._session_id, "camera_id": self._expected_camera_id,
+                    "error": error, "required_backfill": self._required_backfill,
+                    "stop_payload": payload, "mode": self._collection_mode}
+        (directory / "recovery.json").write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+        )
+        self._last_recovery_path = str(directory)
+        self._writer = None
+        self._session_active = False
 
     def _build_queue_accounting_snapshot(self) -> dict[str, dict[str, Any]]:
         return {
@@ -410,13 +441,11 @@ class P4StorageRuntime:
 
     def _start_new_session(self, payload: dict[str, Any]) -> None:
         if self._writer is not None and not self._writer.is_finalized:
-            try:
-                self._writer.finalize(queue_accounting=self._build_queue_accounting_snapshot())
-            except Exception:
-                self._writer.abort(clean_partial=True)
-            self._writer = None
+            raise RuntimeError("Previous session still owns unsaved data; stop it before starting")
 
         session_id = str(payload.get("session_id", "default")).strip() or "default"
+        if (self._gc.data_root_dir / f"{session_id}.recovery").exists():
+            raise FileExistsError("Recovery material already exists for this session")
         raw_mode = str(payload.get("mode", payload.get("collection_mode", "continuous"))).lower()
         mode = "discrete" if raw_mode == "discrete" else "continuous"
         sample_rate_hz = int(payload.get("sample_rate_hz", self._config.emg.sample_rate_hz))
@@ -459,22 +488,99 @@ class P4StorageRuntime:
         self._session_id = session_id
         self._collection_mode = mode
         self._session_active = True
+        self._require_stop_proof = bool(payload.get("require_stop_proof", False))
+        self._required_backfill = bool(
+            payload.get("record_raw_video", self._config.vision.record_raw_video)
+            and payload.get("offline_full_frame_backfill",
+                            self._config.vision.offline_full_frame_backfill)
+        )
+        self._expected_camera_id = str(payload.get("camera_id", self._config.vision.camera_id))
 
     def _stop_and_finalize_session(self, payload: dict[str, Any]) -> BundleFinalizeSummary | None:
+        if payload.get("session_id") not in (None, self._session_id):
+            raise ValueError("Storage stop refers to another session")
         self.drain_all_queues()
+        expected = [
+            ("emg_samples_enqueued", self.emg_sample_accounting, self._emg_data_queue),
+            ("vision_frames_enqueued", self.vision_frame_accounting, self._vision_data_queue),
+        ]
+        deadline = time.monotonic() + 3.0
+        # Status and data use separate Queue feeders. An empty get_nowait is
+        # not a producer barrier; wait for the exact cumulative terminal counts.
+        while any(channel is not None and payload.get(key) is not None
+                  and account.consumed < int(payload[key]) for key, account, channel in expected):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Producer tail did not reach storage before its deadline")
+            self.drain_all_queues()
+            time.sleep(.002)
+        if (self._discrete_event_queue is not None
+                and payload.get("discrete_events_enqueued") is not None):
+            while self.discrete_event_accounting.consumed < int(
+                payload["discrete_events_enqueued"]
+            ):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Discrete event tail did not reach storage")
+                self.drain_all_queues()
+                time.sleep(.002)
+        if any(channel is not None and payload.get(key) is not None
+               and account.consumed != int(payload[key]) for key, account, channel in expected):
+            raise ValueError("Producer terminal queue counts do not match storage")
         summary: BundleFinalizeSummary | None = None
         if self._writer is not None and not self._writer.is_finalized:
             if payload.get("abort_session"):
-                self._writer.abort(clean_partial=True)
-                self._session_active = False
-                self._writer = None
+                self._preserve_failed_session(payload, "Session aborted; received data retained")
                 return None
+            if payload.get("vision_stop_success") is False:
+                raise ValueError("Vision producer failed or was cancelled")
+            if payload.get("producers_complete") is False:
+                raise ValueError("Producer exit or drain was incomplete")
+            if self._require_stop_proof and (
+                payload.get("session_id") != self._session_id
+                or payload.get("vision_stop_success") is not True
+                or payload.get("producers_complete") is not True
+            ):
+                raise ValueError("Complete producer stop proof is required")
+            result_dir = payload.get("backfill_results_dir")
+            recording = payload.get("video_recording") or {}
+            backfill = payload.get("offline_backfill") or {}
+            required = self._required_backfill or payload.get("backfill_required", False)
+            if required and (
+                recording.get("session_id") != self._session_id
+                or recording.get("camera_id") != self._expected_camera_id
+                or recording.get("finalized") is not True
+                or recording.get("write_errors", 0) != 0
+                or recording.get("dropped_frames", 0) != 0
+                or recording.get("submitted_frames") != recording.get("written_frames")
+            ):
+                raise ValueError("Finalized recording identity/conservation proof is missing")
+            if required and int(recording.get("written_frames", -1)) != 0:
+                if (not result_dir or backfill.get("completed") is not True
+                        or recording.get("finalized") is not True):
+                    raise ValueError("Required full-frame backfill is incomplete")
+                manifest = read_result_manifest(
+                    result_dir, session_id=str(self._session_id),
+                    camera_id=self._expected_camera_id,
+                )
+                if (manifest["frame_count"] != recording.get("written_frames")
+                        or manifest["frame_count"] != backfill.get("inferred_frames")):
+                    raise ValueError("Backfill result/recording frame count mismatch")
             backfill_path = payload.get("backfill_frames_path")
             if self._collection_mode == "continuous":
-                if backfill_path:
+                if result_dir:
+                    self._writer.replace_hand_landmarks(iter_backfill_results(
+                        result_dir, session_id=str(self._session_id),
+                        camera_id=self._expected_camera_id,
+                    ))
+                elif backfill_path:
                     self._writer.replace_hand_landmarks(_iter_backfilled_frames(Path(backfill_path)))
                 elif payload.get("backfilled_frames") is not None:
                     self._writer.replace_hand_landmarks(payload["backfilled_frames"])
+            elif result_dir:
+                for _ in iter_backfill_results(
+                    result_dir, session_id=str(self._session_id),
+                    camera_id=self._expected_camera_id,
+                ):
+                    pass
 
             summary = self._writer.finalize(
                 emg_quality_metrics=payload.get("emg_quality_metrics"),
@@ -494,6 +600,17 @@ class P4StorageRuntime:
                 try:
                     Path(backfill_path).unlink(missing_ok=True)
                 except OSError:
+                    pass
+            if result_dir:
+                # P4 owns the reference after P3's complete event. Only after
+                # the final ZIP is durable may canonical result files be removed.
+                try:
+                    directory = Path(result_dir)
+                    for name in ("manifest.json", "frames.npy"):
+                        (directory / name).unlink(missing_ok=True)
+                    directory.rmdir()
+                except OSError:
+                    # ZIP is durable; leftovers remain attributable via quality.json.
                     pass
 
         self._session_active = False
@@ -525,7 +642,6 @@ class P4StorageRuntime:
                     payload=self.build_telemetry_payload(),
                 )
             except Exception as exc:
-                self._session_active = False
                 self.emit_status(
                     StatusEventType.ERROR,
                     correlation_id=cmd.command_id,
@@ -544,11 +660,14 @@ class P4StorageRuntime:
                     ),
                 )
             except Exception as exc:
-                self._session_active = False
+                if cmd.payload.get("session_id") in (None, self._session_id):
+                    self._preserve_failed_session(cmd.payload, str(exc))
                 self.emit_status(
                     StatusEventType.ERROR,
                     correlation_id=cmd.command_id,
-                    payload={"error": f"Failed to finalize P4 storage session: {exc}"},
+                    payload={"error": f"Failed to finalize P4 storage session: {exc}",
+                             "session_id": self._session_id,
+                             "recovery_path": self._last_recovery_path},
                 )
             return True
 
@@ -579,9 +698,7 @@ class P4StorageRuntime:
                         self._ledger.set_uploaded(str(sid), uploaded=True)
 
                 if cmd.payload.get("run_gc_sweep"):
-                    active_ids = (
-                        (self._session_id,) if self._session_active and self._session_id else ()
-                    )
+                    active_ids = self._protected_session_ids()
                     self._last_gc_result = self._gc.run_policy_sweep(
                         active_session_ids=active_ids,
                         clean_partials=bool(cmd.payload.get("clean_partials", True)),
@@ -609,15 +726,17 @@ class P4StorageRuntime:
 
         if cmd.command_type == ControlCommandType.SHUTDOWN:
             try:
-                if self._session_active and self._writer is not None:
-                    if cmd.payload.get("abort_session", False):
-                        self._writer.abort(clean_partial=True)
-                        self._writer = None
-                        self._session_active = False
-                    else:
-                        self._stop_and_finalize_session(cmd.payload)
-            except Exception:
-                pass
+                if self._writer is not None:
+                    self._stop_and_finalize_session(cmd.payload)
+            except Exception as exc:
+                self.drain_all_queues()
+                self._preserve_failed_session(cmd.payload, str(exc))
+                self.emit_status(
+                    StatusEventType.ERROR, correlation_id=cmd.command_id,
+                    payload={"error": f"Shutdown save failed: {exc}",
+                             "session_id": self._session_id,
+                             "recovery_path": self._last_recovery_path},
+                )
             self._session_active = False
             self.emit_status(
                 StatusEventType.SHUTTING_DOWN,

@@ -602,7 +602,21 @@ def test_spawn_p3_vision_worker_process_cross_session_and_shm_preview() -> None:
         assert all(f.camera_id == "cam0" for f in frames)
         assert all(f.should_write_csv_row() for f in frames)
 
-        supervisor.send_command(ProcessRole.P3_VISION, ControlCommandType.STOP_SESSION)
+        first_stop = supervisor.send_command(
+            ProcessRole.P3_VISION, ControlCommandType.STOP_SESSION,
+        )
+        # STOP is accepted asynchronously; a new generation is legal only after
+        # the previous session's correlated complete terminal.
+        stopped_events = []
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not stopped_events:
+            stopped_events.extend(
+                ev for ev in supervisor.drain_status_events()
+                if ev.event_type == StatusEventType.SESSION_STOPPED
+                and ev.correlation_id == first_stop
+            )
+            time.sleep(.01)
+        assert stopped_events and stopped_events[0].payload["session_success"]
 
         # Session 2: verify camera handle was kept open across sessions (device_open_count == 1)
         supervisor.send_command(
@@ -613,7 +627,6 @@ def test_spawn_p3_vision_worker_process_cross_session_and_shm_preview() -> None:
         time.sleep(0.1)
         supervisor.send_command(ProcessRole.P3_VISION, ControlCommandType.STOP_SESSION)
 
-        stopped_events = []
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and len(stopped_events) < 2:
             for ev in supervisor.drain_status_events():

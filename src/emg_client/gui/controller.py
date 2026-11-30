@@ -558,6 +558,10 @@ class WorkbenchController(QObject):
             "sample_rate_hz": self.config.emg.sample_rate_hz,
             "rate_hint_fps": self.config.vision.target_fps,
             "data_root_dir": self.config.data_root_dir,
+            "require_stop_proof": True,
+            "record_raw_video": self.config.vision.record_raw_video,
+            "offline_full_frame_backfill": self.config.vision.offline_full_frame_backfill,
+            "camera_id": self.config.vision.camera_id,
         }
         self.window.cloud_upload_manager.set_collection_active(True)
         self._state = "starting"
@@ -587,12 +591,23 @@ class WorkbenchController(QObject):
         self._refresh_controls()
         for role in (Role.P2_EMG, Role.P3_VISION):
             try:
-                self._request(role, Command.STOP_SESSION)
+                self._request(role, Command.STOP_SESSION,
+                              {"session_id": self._session.get("session_id")})
             except (RuntimeError, queue.Full) as exc:
                 self.window.show_notice(f"无法停止 {role.value}。{exc}", error=True)
                 self._session_error = True
-                self._stops[role] = {}
+                self._stops[role] = {"session_success": False, "stop_state": "failed"}
+        if self._closing:
+            self._cancel_visual_stop_for_close()
         self._finalize_if_ready()
+
+    def _cancel_visual_stop_for_close(self) -> None:
+        # P3 cancels its owned coordinator and still publishes the original STOP
+        # correlation. P4 must receive that terminal before preserving/finalizing.
+        try:
+            self._request(Role.P3_VISION, Command.SHUTDOWN)
+        except (RuntimeError, queue.Full) as exc:
+            self.window.show_notice(f"无法取消视觉补算。{exc}", error=True)
 
     def _finalize_if_ready(self) -> None:
         if self._storage_finalizing or len(self._stops) != 2:
@@ -601,6 +616,20 @@ class WorkbenchController(QObject):
         vision = self._stops[Role.P3_VISION]
         payload = {
             "abort_session": self._abort,
+            "session_id": self._session.get("session_id"),
+            "producers_complete": all(
+                data.get("session_success") is not False for data in (emg, vision)
+            ),
+            "vision_stop_success": vision.get("session_success", not self._session.get(
+                "require_stop_proof", False,
+            )),
+            "backfill_required": vision.get("backfill_required", False),
+            "backfill_results_dir": vision.get("backfill_results_dir"),
+            "emg_samples_enqueued": (emg.get("sample_accounting") or {}).get("enqueued"),
+            "vision_frames_enqueued": (vision.get("data_accounting") or {}).get("enqueued"),
+            "discrete_events_enqueued": (vision.get("discrete_event_accounting") or {}).get(
+                "enqueued",
+            ),
             "emg_quality_metrics": emg.get("quality_metrics"),
             "filter_epochs": emg.get("filter_epochs"),
             "vision_diagnostics": {
@@ -639,6 +668,13 @@ class WorkbenchController(QObject):
         self.status_received.emit(status)
         role, event, payload = status.source_role, status.event_type, status.payload
         request = self._pending.get(status.correlation_id)
+        if (event == Event.SESSION_STOPPED and request == Command.STOP_SESSION
+                and self._session.get("require_stop_proof")
+                and payload.get("session_id") != self._session.get("session_id")
+                and not (self._abort and role in (Role.P2_EMG, Role.P3_VISION)
+                         and payload.get("session_id") is None
+                         and payload.get("session_active") is False)):
+            return
         if self._motion_request and status.correlation_id == self._motion_request:
             self._motion_timer.stop()
             panel = self.window.task_panel.motion_section
@@ -660,12 +696,17 @@ class WorkbenchController(QObject):
             self._motion_sent = None
             panel.apply_button.setEnabled(True)
 
-        if event != Event.SCAN_PROGRESS and not (
+        if event not in (Event.SCAN_PROGRESS, Event.SESSION_STOPPING) and not (
             event == Event.ERROR
             and request == Command.STOP_SESSION
             and role in (Role.P2_EMG, Role.P3_VISION)
         ):
             self._pending.pop(status.correlation_id, None)
+
+        if event == Event.SESSION_STOPPING and request == Command.STOP_SESSION:
+            if payload.get("session_id") == self._session.get("session_id"):
+                self.window.live_phase_label.setText("正在保存录像并补全手部数据…")
+            return
 
         if role == Role.P2_EMG and event == Event.SCAN_PROGRESS:
             if status.correlation_id == self._ble_scan_request:
@@ -818,7 +859,10 @@ class WorkbenchController(QObject):
             elif request == Command.STOP_SESSION and self._state == "stopping":
                 self._stops[role] = payload
                 if role == Role.P3_VISION:
-                    self._clear_preview_session()
+                    if payload.get("preview_enabled"):
+                        self._attach_idle_preview(payload)
+                    else:
+                        self._clear_preview_session()
                 self._finalize_if_ready()
 
     def _check_workers(self) -> None:
@@ -826,6 +870,8 @@ class WorkbenchController(QObject):
             role
             for role, worker in self.supervisor.workers.items()
             if worker.process.exitcode is not None
+            and not (self._closing and role == Role.P3_VISION
+                     and worker.process.exitcode == 0 and role in self._stops)
         }
         if dead <= self._failed_roles:
             return
@@ -837,7 +883,7 @@ class WorkbenchController(QObject):
         elif self._state == "stopping":
             for role in (Role.P2_EMG, Role.P3_VISION):
                 if role in dead:
-                    self._stops[role] = {}
+                    self._stops[role] = {"session_success": False, "stop_state": "failed"}
             if Role.P4_STORAGE in dead:
                 self._return_to_idle()
             elif not self._storage_finalizing:
@@ -914,6 +960,8 @@ class WorkbenchController(QObject):
         self._save()
         if self._state == "active":
             self.stop_session()
+        elif self._state == "stopping":
+            self._cancel_visual_stop_for_close()
         self._refresh_controls()
         self._complete_close()
 

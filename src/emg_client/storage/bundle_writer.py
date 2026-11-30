@@ -1165,6 +1165,18 @@ class SessionBundleWriter:
         if clean_partial and self._partial_dir.exists():
             shutil.rmtree(self._partial_dir, ignore_errors=True)
 
+    def preserve_partial(self) -> Path:
+        """Flush and fsync accepted rows, then close streams without publishing a ZIP."""
+        if self._finalized:
+            raise RuntimeError("A finalized bundle cannot become recovery material")
+        self._ensure_started()
+        self._close_and_fsync_csv_streams()
+        if self._alignment is not None:
+            self._alignment.flush()
+            self._alignment.close(remove=False)
+            self._alignment = None
+        return self._partial_dir
+
 
 __all__ = [
     "BUNDLE_FILE_FORMAT",

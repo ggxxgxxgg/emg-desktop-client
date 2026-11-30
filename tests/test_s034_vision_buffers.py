@@ -225,6 +225,8 @@ def test_p3_reuses_recorder_pool_between_sessions(tmp_path):
             runtime.capture_and_dispatch_once()
             runtime.handle_command(ControlCommand(command_id=session+"stop",
                 command_type=ControlCommandType.STOP_SESSION, target_role=ProcessRole.P3_VISION))
+            runtime._stop_thread.join(timeout=5)
+            assert not runtime._stop_thread.is_alive()
             assert not pool.in_use
             assert runtime.last_recording_summary.written_frames == 1
     finally:

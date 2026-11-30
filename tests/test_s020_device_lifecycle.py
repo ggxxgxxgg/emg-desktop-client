@@ -250,7 +250,11 @@ def test_workbench_previews_before_ble_connection_and_after_stop(tmp_path):
         seq = window.camera_monitor._header.seq_num
         _wait(lambda: window.camera_monitor._header.seq_num > seq + 3)
         prepared = [e for e in events if e.event_type == Event.CAMERA_PREPARED]
-        assert len(prepared) >= 2
+        assert prepared
+        stopped = [e for e in events if e.source_role == Role.P3_VISION
+                   and e.event_type == Event.SESSION_STOPPED]
+        assert stopped[-1].payload["preview_enabled"] is True
+        assert stopped[-1].payload["session_success"] is True
         assert prepared[-1].payload["negotiated_profile"]["open_count"] == 1
         # Changing capture dimensions re-preloads in idle and updates the shared memory shape.
         box = window.camera_panel.resolution

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import tracemalloc
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,6 @@ from emg_client.contracts.ipc import (
 )
 from emg_client.processes.p3_vision import P3VisionRuntime
 from emg_client.vision import (
-    HAND_LANDMARK_CSV_COLUMNS,
     FrameTimestampRecord,
     MediaPipeTasksBackend,
     OfflineLandmarkBackfiller,
@@ -25,6 +25,7 @@ from emg_client.vision import (
     SyntheticCameraSource,
     load_frame_timestamp_records,
 )
+from emg_client.vision.backfill_results import iter_backfill_results
 
 
 def test_p3_vision_record_raw_video_disabled_creates_no_video_files(tmp_path: Path) -> None:
@@ -269,11 +270,6 @@ def test_120hz_live_spike_skips_recovered_by_offline_full_frame_backfill(
         tracked_delay_ms=8.0,
         no_hand_spike_delay_ms=90.0,
     )
-    offline_backend = SimulatedDetectorBackend(
-        tracked_delay_ms=0.0,
-        no_hand_spike_delay_ms=0.0,
-    )
-
     runtime = P3VisionRuntime(
         config=cfg,
         cmd_queue=cmd_q,
@@ -281,7 +277,8 @@ def test_120hz_live_spike_skips_recovered_by_offline_full_frame_backfill(
         vision_data_queue=vision_data_q,
         source=source,
         detector_backend=live_backend,
-        offline_backfill_backend=offline_backend,
+        offline_backend_factory=partial(SimulatedDetectorBackend, tracked_delay_ms=0,
+                                        no_hand_spike_delay_ms=0),
         enable_shm_preview=False,
         async_inference=True,
         recorder_queue_capacity=64,
@@ -319,6 +316,8 @@ def test_120hz_live_spike_skips_recovered_by_offline_full_frame_backfill(
             )
         )
 
+        runtime._stop_thread.join(timeout=20)
+        assert not runtime._stop_thread.is_alive()
         rec_summary = runtime.last_recording_summary
         bf_summary = runtime.last_backfill_summary
         assert rec_summary is not None
@@ -332,44 +331,23 @@ def test_120hz_live_spike_skips_recovered_by_offline_full_frame_backfill(
         assert rec_summary.finalized is True
         assert rec_summary.partial_cleaned is True
 
-        # 2. Offline backfill inferred 100% of the 60 frames (48 tracked + 12 no-hand)
+        # All capture metadata survives the product binary handoff exactly.
         expected_no_hand = total_frames // 5
         expected_tracked = total_frames - expected_no_hand
-        assert bf_summary.total_video_frames == total_frames
-        assert bf_summary.inferred_frames == total_frames
-        assert bf_summary.tracked_hand_frames == expected_tracked
-        assert bf_summary.no_hand_frames == expected_no_hand
-        assert bf_summary.csv_rows_written == expected_tracked
-
-        # 3. Verify every backfilled frame's timestamp matches original capture monotonic clock
-        backfilled_frames = runtime.last_backfilled_frames
+        assert bf_summary["frame_count"] == total_frames
+        assert bf_summary["inferred_frames"] == total_frames
+        assert bf_summary["tracked_hand_frames"] == expected_tracked
+        assert bf_summary["no_hand_frames"] == expected_no_hand
+        backfilled_frames = list(iter_backfill_results(
+            bf_summary["result_dir"], session_id="sess-120hz-spike", camera_id="cam0",
+        ))
         assert len(backfilled_frames) == total_frames
         for orig_pkt, bf_frame in zip(captured_packets, backfilled_frames, strict=True):
             assert bf_frame.seq_num == orig_pkt.seq_num
             assert bf_frame.t_host_mono_ns == orig_pkt.t_host_mono_ns
             assert bf_frame.timestamp_s == orig_pkt.timestamp_s
-            expected_has_hand = (orig_pkt.seq_num % 5) != 0
-            assert bf_frame.hand_detected is expected_has_hand
-
-        # 4. Verify output hand_landmarks.csv skips no-hand frames and preserves exact timestamps
-        assert bf_summary.output_csv_path is not None
-        csv_path = Path(bf_summary.output_csv_path)
-        assert csv_path.is_file()
-        lines = [
-            line.strip()
-            for line in csv_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        assert lines[0] == ",".join(HAND_LANDMARK_CSV_COLUMNS)
-        assert len(lines) == 1 + expected_tracked
-
-        expected_tracked_timestamps = [
-            f"{pkt.timestamp_s:.6f}"
-            for pkt in captured_packets
-            if (pkt.seq_num % 5) != 0
-        ]
-        actual_csv_timestamps = [line.split(",")[0] for line in lines[1:]]
-        assert actual_csv_timestamps == expected_tracked_timestamps
+            assert bf_frame.hand_detected is ((orig_pkt.seq_num % 5) != 0)
+        assert not list(data_root.rglob("*hand_landmarks.jsonl"))
 
         # 5. Verify telemetry payload in SESSION_STOPPED status event contains recording & backfill
         events = []

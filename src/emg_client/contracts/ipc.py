@@ -40,6 +40,7 @@ class StatusEventType(StrEnum):
     PONG = "pong"
     HEARTBEAT = "heartbeat"
     SESSION_STARTED = "session_started"
+    SESSION_STOPPING = "session_stopping"
     SESSION_STOPPED = "session_stopped"
     CONFIG_UPDATED = "config_updated"
     DEVICES_DISCOVERED = "devices_discovered"

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import queue
 import threading
@@ -11,6 +10,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +36,7 @@ from emg_client.vision.augmentation_hook import (
     DataAugmentationHook,
     NoOpAugmentationHook,
 )
+from emg_client.vision.backfill_pool import BackfillCancelled, OfflineBackfillPool
 from emg_client.vision.capture import (
     CameraFrameSource,
     RgbFrameTransform,
@@ -80,7 +81,7 @@ _CAMERA_CONFIG = (
     "width", "height", "target_fps", "prefer_mjpeg",
 )
 _DETECTOR_CONFIG = (
-    "source_kind", "model_asset_path", "accelerator_preference", "mediapipe_workers",
+    "source_kind", "model_asset_path", "accelerator_preference",
 )
 
 
@@ -122,6 +123,7 @@ class P3VisionRuntime:
         source: CameraFrameSource | None = None,
         detector_backend: LandmarkDetectorBackend | None = None,
         offline_backfill_backend: LandmarkDetectorBackend | None = None,
+        offline_backend_factory: Callable[[], LandmarkDetectorBackend] | None = None,
         augmentation_hook: DataAugmentationHook | None = None,
         discrete_state_machine: DiscreteGestureStateMachine | None = None,
         time_aligner: EmgTimeAnchorBuffer | None = None,
@@ -194,6 +196,8 @@ class P3VisionRuntime:
         self._offline_backfill_backend: LandmarkDetectorBackend | None = (
             offline_backfill_backend
         )
+        self._offline_backend_factory = offline_backend_factory
+        self._backfill_pool: OfflineBackfillPool | None = None
         hook: DataAugmentationHook = (
             augmentation_hook
             if augmentation_hook is not None
@@ -206,6 +210,7 @@ class P3VisionRuntime:
         )
 
         self._queue_lock = threading.Lock()
+        self._status_lock = threading.Lock()
         self.status_accounting = QueueAccounting(queue_name="P3-VISION->P1.status")
         self.data_accounting = QueueAccounting(queue_name="P3-VISION->P4.vision_data")
         self.tracked_frame_accounting = QueueAccounting(
@@ -243,12 +248,22 @@ class P3VisionRuntime:
         self._shm_writer: SharedMemoryPreviewWriter | None = None
         self._video_recorder: StreamingVideoRecorder | None = None
         self._last_recording_summary: VideoRecordingSummary | None = None
-        self._last_backfill_summary: OfflineBackfillSummary | None = None
+        self._last_backfill_summary: OfflineBackfillSummary | dict[str, Any] | None = None
         self._last_backfilled_frames: list[HandLandmarkFrame] = []
         self._backfill_frames_path: Path | None = None
+        self._backfill_results_dir: Path | None = None
         self._stream_backfill = False
 
         self._session_active = False
+        self._session_stopping = False
+        self._stop_lock = threading.Lock()
+        self._stop_cancel = threading.Event()
+        self._stop_thread: threading.Thread | None = None
+        self._stopping_recorder: StreamingVideoRecorder | None = None
+        self._last_stop_outcome: dict[str, Any] | None = None
+        self._stop_command_ids: list[str] = []
+        self._stop_shutdown_id: str | None = None
+        self._shutdown_after_stop = False
         self._preview_enabled = False
         self._idle_preview_frames = 0
         self._preview_read_failures = 0
@@ -291,7 +306,7 @@ class P3VisionRuntime:
         return self._last_recording_summary
 
     @property
-    def last_backfill_summary(self) -> OfflineBackfillSummary | None:
+    def last_backfill_summary(self) -> OfflineBackfillSummary | dict[str, Any] | None:
         return self._last_backfill_summary
 
     @property
@@ -378,6 +393,7 @@ class P3VisionRuntime:
             getattr(previous, field) != getattr(current, field) for field in _DETECTOR_CONFIG
         )
         if replace_detector:
+            self._runner.close()
             backend = build_detector_backend_from_config(
                 current, use_real_mediapipe=self._use_real_mediapipe,
             )
@@ -386,7 +402,6 @@ class P3VisionRuntime:
                 augmentation_hook=self._runner.augmentation_hook,
                 on_result=self._on_landmark_result,
             )
-            self._runner.close()
             self._runner = runner
         if replace_camera:
             source = build_camera_source_from_config(
@@ -396,12 +411,182 @@ class P3VisionRuntime:
             )
             self._source.close()
             self._source = source
+        if (self._backfill_pool is not None
+                and (previous.mediapipe_workers != current.mediapipe_workers
+                     or replace_detector)):
+            self._backfill_pool.close()
+            self._backfill_pool = None
         name = self._shm_preview_override or current.shm_preview_name
         if self._shm_writer is not None and (replace_camera or name != self._shm_preview_name):
             self._shm_writer.close(unlink=True)
             self._shm_writer = None
         self._shm_preview_name = name
         self._config = config
+
+    def _ensure_backfill_pool(self) -> OfflineBackfillPool:
+        workers = int(self._config.vision.mediapipe_workers)
+        if self._backfill_pool is not None and self._backfill_pool.workers != workers:
+            self._backfill_pool.close()
+            self._backfill_pool = None
+        if self._backfill_pool is None:
+            factory = self._offline_backend_factory or partial(
+                build_detector_backend_from_config,
+                replace(self._config.vision, accelerator_preference="cpu", mediapipe_workers=1),
+                use_real_mediapipe=self._use_real_mediapipe,
+            )
+            self._backfill_pool = OfflineBackfillPool(
+                workers=workers, backend_factory=factory,
+            )
+        return self._backfill_pool
+
+    def _complete_stop(self, cmd: ControlCommand, recorder: StreamingVideoRecorder | None) -> None:
+        command_ids = [cmd.command_id]
+        session_id = str(cmd.payload.get("session_id") or self._session_id or "")
+        outcome: dict[str, Any] = {
+            "session_id": session_id,
+            "session_success": False,
+            "stop_state": "failed",
+            "backfill_required": False,
+            "backfill_results_dir": None,
+            "stop_error": None,
+        }
+        try:
+            deadline = time.monotonic() + 60.0
+            while not self._runner.wait_until_idle(timeout_s=0.05):
+                if self._stop_cancel.is_set() or time.monotonic() >= deadline:
+                    raise TimeoutError("Live vision inference did not drain; owner retained")
+            if self._discrete_state_machine.is_active:
+                self._discrete_state_machine.reset_to_idle(time.monotonic_ns())
+            recording = recorder.stop_and_finalize() if recorder is not None else None
+            self._last_recording_summary = recording
+            self._stopping_recorder = None
+            if recording is not None and (
+                not recording.finalized or recording.write_errors
+                or recording.submitted_frames != recording.written_frames
+                or recording.dropped_frames
+            ):
+                raise ValueError("Recording did not drain without frame loss")
+            run_backfill = bool(cmd.payload.get(
+                "offline_full_frame_backfill", self._config.vision.offline_full_frame_backfill,
+            ))
+            required = bool(
+                run_backfill and recording is not None and recording.written_frames > 0
+            )
+            outcome["backfill_required"] = required
+            if required:
+                if not recording.video_path or not recording.frames_csv_path:
+                    raise RuntimeError("Finalized video is missing its frame index")
+                output_dir = Path(recording.video_path).parent / (
+                    f"{session_id}_{recording.camera_id}_backfill"
+                )
+                self.emit_status(
+                    StatusEventType.SESSION_STOPPING, correlation_id=cmd.command_id,
+                    payload={"session_id": session_id, "stop_state": "backfilling"},
+                )
+                summary = self._ensure_backfill_pool().backfill_session(
+                    video_path=recording.video_path,
+                    frames_csv_path=recording.frames_csv_path,
+                    output_dir=output_dir,
+                    session_id=session_id,
+                    camera_id=recording.camera_id,
+                    cancel_event=self._stop_cancel,
+                )
+                if int(summary.get("inferred_frames", -1)) != recording.written_frames:
+                    raise ValueError("Backfill result count does not match finalized recording")
+                self._last_backfill_summary = summary
+                self._backfill_results_dir = Path(summary["result_dir"])
+                outcome["backfill_results_dir"] = str(self._backfill_results_dir)
+            self._backfill_frames_path = None
+            outcome["session_success"] = True
+            outcome["stop_state"] = "completed"
+        except BackfillCancelled as exc:
+            outcome["stop_state"] = "cancelled"
+            outcome["stop_error"] = f"{type(exc).__name__}: {exc}"
+        except Exception as exc:
+            outcome["stop_error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            with self._stop_lock:
+                self._session_active = False
+                self._last_stop_outcome = outcome
+                command_ids = list(dict.fromkeys((*self._stop_command_ids, *command_ids)))
+                self._stop_command_ids.clear()
+
+        for command_id in command_ids:
+            if not outcome["session_success"]:
+                self.emit_status(
+                    StatusEventType.ERROR,
+                    correlation_id=command_id,
+                    payload={**outcome, "session_terminal": True,
+                             "error": outcome["stop_error"] or "Session stop failed"},
+                )
+            self.emit_status(
+                StatusEventType.SESSION_STOPPED,
+                correlation_id=command_id,
+                payload=self.build_telemetry_payload(**outcome),
+            )
+        with self._stop_lock:
+            self._session_stopping = False
+
+    def _begin_stop(self, cmd: ControlCommand) -> None:
+        requested_session = str(cmd.payload.get("session_id") or self._session_id or "")
+        if self._session_id and requested_session != self._session_id:
+            self.emit_status(
+                StatusEventType.ERROR,
+                correlation_id=cmd.command_id,
+                payload={"session_id": requested_session, "session_terminal": True,
+                         "error": "STOP_SESSION does not match the active session"},
+            )
+            return
+        with self._stop_lock:
+            if self._session_stopping and self._last_stop_outcome is not None:
+                command_ids = []
+                recorder = None
+            elif self._session_stopping:
+                self._stop_command_ids.append(cmd.command_id)
+                command_ids = list(self._stop_command_ids)
+                recorder = None
+            elif not self._session_active:
+                command_ids = []
+                recorder = None
+            else:
+                self._session_stopping = True
+                self._session_active = False
+                self._stop_command_ids = [cmd.command_id]
+                command_ids = list(self._stop_command_ids)
+                recorder = self._video_recorder
+                self._stopping_recorder = recorder
+                self._video_recorder = None
+                if not self._preview_enabled and self._source.is_streaming:
+                    self._source.stop_session()
+        if not command_ids:
+            self.emit_status(
+                StatusEventType.SESSION_STOPPED,
+                correlation_id=cmd.command_id,
+                payload=self.build_telemetry_payload(
+                    **(self._last_stop_outcome or {
+                        "session_id": requested_session, "session_success": True,
+                        "stop_state": "completed", "backfill_required": False,
+                        "backfill_results_dir": None,
+                    }),
+                ),
+            )
+            return
+        for command_id in command_ids:
+            self.emit_status(
+                StatusEventType.SESSION_STOPPING,
+                correlation_id=command_id,
+                payload={"session_id": requested_session, "stop_state": "draining"},
+            )
+        with self._stop_lock:
+            if self._stop_thread is not None and self._stop_thread.is_alive():
+                return
+            self._stop_thread = threading.Thread(
+                target=self._complete_stop,
+                args=(cmd, recorder),
+                name=f"P3-SessionStop-{requested_session}",
+                daemon=False,
+            )
+            self._stop_thread.start()
 
     def _prepare_session(self, payload: dict[str, Any]) -> int:
         config_payload = payload.get("config")
@@ -454,6 +639,10 @@ class P3VisionRuntime:
         self._last_backfill_summary = None
         self._last_backfilled_frames = []
         self._backfill_frames_path = None
+        self._backfill_results_dir = None
+        self._last_stop_outcome = None
+        if not self._shutdown_after_stop:
+            self._stop_cancel.clear()
         self._stream_backfill = config_payload is not None
         self._capture_timestamps_s.clear()
         self._capture_fps = 0.0
@@ -568,38 +757,6 @@ class P3VisionRuntime:
         self._last_backfill_summary = summary
         self._last_backfilled_frames = frames
         return summary, frames
-
-    def _backfill_recording(
-        self, recording: VideoRecordingSummary, output_csv_path: str | Path | None,
-    ) -> None:
-        if not self._stream_backfill or self._collection_mode != "continuous":
-            self.run_offline_backfill(
-                recording_summary=recording,
-                output_csv_path=output_csv_path,
-                collect_frames=False if self._stream_backfill else None,
-            )
-            return
-
-        assert recording.video_path is not None
-        output_path = Path(recording.video_path).with_name(
-            f"{recording.camera_id}_hand_landmarks.jsonl"
-        )
-        temp_path = output_path.with_suffix(".jsonl.partial")
-        try:
-            with temp_path.open("w", encoding="utf-8") as stream:
-                def append_frame(frame: HandLandmarkFrame) -> None:
-                    stream.write(json.dumps(frame.to_dict(), separators=(",", ":")) + "\n")
-
-                self.run_offline_backfill(
-                    recording_summary=recording,
-                    output_csv_path=output_csv_path,
-                    collect_frames=False,
-                    on_frame=append_frame,
-                )
-            temp_path.replace(output_path)
-        finally:
-            temp_path.unlink(missing_ok=True)
-        self._backfill_frames_path = output_path
 
     def _on_landmark_result(self, frame: HandLandmarkFrame) -> None:
         diagnostic = None
@@ -807,10 +964,12 @@ class P3VisionRuntime:
                 rec_summary.write_errors if rec_summary is not None else 0
             ),
             offline_backfilled_frames=(
-                bf_summary.inferred_frames if bf_summary is not None else 0
+                (bf_summary.get("inferred_frames", 0) if isinstance(bf_summary, dict)
+                 else bf_summary.inferred_frames) if bf_summary is not None else 0
             ),
             offline_backfilled_tracked_frames=(
-                bf_summary.tracked_hand_frames if bf_summary is not None else 0
+                (bf_summary.get("tracked_hand_frames", 0) if isinstance(bf_summary, dict)
+                 else bf_summary.tracked_hand_frames) if bf_summary is not None else 0
             ),
         )
 
@@ -841,6 +1000,7 @@ class P3VisionRuntime:
         payload: dict[str, Any] = {
             "platform": self._bundle.platform.value,
             "session_active": self._session_active,
+            "session_stopping": self._session_stopping,
             "preview_enabled": self._preview_enabled,
             "idle_preview_frames": self._idle_preview_frames,
             "session_id": self._session_id,
@@ -864,6 +1024,9 @@ class P3VisionRuntime:
             "backfill_frames_path": (
                 str(self._backfill_frames_path) if self._backfill_frames_path else None
             ),
+            "backfill_results_dir": (
+                str(self._backfill_results_dir) if self._backfill_results_dir else None
+            ),
             "video_recording_enabled": bool(self._config.vision.record_raw_video),
             "offline_backfill_enabled": bool(
                 self._config.vision.offline_full_frame_backfill
@@ -872,7 +1035,8 @@ class P3VisionRuntime:
                 rec_summary.to_dict() if rec_summary is not None else None
             ),
             "offline_backfill": (
-                bf_summary.to_dict() if bf_summary is not None else None
+                (dict(bf_summary) if isinstance(bf_summary, dict) else bf_summary.to_dict())
+                if bf_summary is not None else None
             ),
         }
         payload.update(extra)
@@ -886,6 +1050,13 @@ class P3VisionRuntime:
         payload: dict[str, Any] | None = None,
     ) -> StatusEvent:
         """Emit a StatusEvent to P1 while maintaining strict status_accounting conservation."""
+        with self._status_lock:
+            return self._emit_status(event_type, correlation_id=correlation_id, payload=payload)
+
+    def _emit_status(
+        self, event_type: StatusEventType, *, correlation_id: str | None,
+        payload: dict[str, Any] | None,
+    ) -> StatusEvent:
         self.status_accounting.record_put_success(1)
         snapshot = QueueAccounting(
             queue_name=self.status_accounting.queue_name,
@@ -968,12 +1139,13 @@ class P3VisionRuntime:
         cfg = self._config.vision
         self._runner.inference_max_width = cfg.inference_max_width
         self._runner.inference_max_height = cfg.inference_max_height
-        if self._async_inference:
-            self._runner.submit_frame(packet)
-        else:
-            self._runner.infer_frame(self._sync_inference_transform.convert(
-                packet, cfg.inference_max_width, cfg.inference_max_height,
-            ))
+        if not self._session_stopping:
+            if self._async_inference:
+                self._runner.submit_frame(packet)
+            else:
+                self._runner.infer_frame(self._sync_inference_transform.convert(
+                    packet, cfg.inference_max_width, cfg.inference_max_height,
+                ))
 
         return packet
 
@@ -1040,7 +1212,7 @@ class P3VisionRuntime:
             return True
 
         if cmd.command_type == ControlCommandType.PREPARE_CAMERA:
-            if self._session_active:
+            if self._session_active or self._session_stopping:
                 self.emit_status(StatusEventType.ERROR, correlation_id=cmd.command_id,
                                  payload={"error": "Stop collection before changing the camera"})
                 return True
@@ -1058,7 +1230,9 @@ class P3VisionRuntime:
             return True
 
         if cmd.command_type == ControlCommandType.START_SESSION:
-            if self._session_active:
+            if (self._session_active or self._session_stopping
+                    or self._stopping_recorder is not None
+                    or (self._stop_thread is not None and self._stop_thread.is_alive())):
                 self.emit_status(
                     StatusEventType.ERROR,
                     correlation_id=cmd.command_id,
@@ -1111,59 +1285,17 @@ class P3VisionRuntime:
             return True
 
         if cmd.command_type == ControlCommandType.STOP_SESSION:
-            # Stop session streaming while keeping camera handle open (cross-session keep-alive)
-            try:
-                if self._source.is_streaming:
-                    self._source.stop_session()
-                if self._async_inference and not self._runner.wait_until_idle(timeout_s=2.0):
-                    raise RuntimeError("Vision inference did not finish before stopping")
-                if self._discrete_state_machine.is_active:
-                    self._discrete_state_machine.reset_to_idle(time.monotonic_ns())
-                if self._video_recorder is not None:
-                    rec_summary = self._video_recorder.stop_and_finalize()
-                    self._last_recording_summary = rec_summary
-                    self._video_recorder = None
-                    run_backfill = bool(
-                        cmd.payload.get(
-                            "offline_full_frame_backfill",
-                            self._config.vision.offline_full_frame_backfill,
-                        )
-                    )
-                    if (
-                        run_backfill
-                        and rec_summary.written_frames > 0
-                        and rec_summary.video_path
-                        and rec_summary.frames_csv_path
-                    ):
-                        custom_csv = cmd.payload.get("backfill_output_csv_path")
-                        self._backfill_recording(rec_summary, custom_csv)
-            except Exception as exc:
-                self.emit_status(
-                    StatusEventType.ERROR,
-                    correlation_id=cmd.command_id,
-                    payload={"error": f"Error stopping P3 vision session: {exc}"},
-                )
-            self._session_active = False
-            self.emit_status(
-                StatusEventType.SESSION_STOPPED,
-                correlation_id=cmd.command_id,
-                payload=self.build_telemetry_payload(),
-            )
-            if self._preview_enabled:
-                try:
-                    self._prepare_camera({"vision_config": asdict(self._config.vision)})
-                    self.emit_status(StatusEventType.CAMERA_PREPARED,
-                                     payload=self.build_telemetry_payload())
-                except Exception as exc:
-                    self._preview_enabled = False
-                    self._source.close()
-                    self.emit_status(StatusEventType.ERROR,
-                                     payload={"error": f"Camera preview failed: {exc}",
-                                              "preview_enabled": False})
+            self._begin_stop(cmd)
             return True
 
         if cmd.command_type == ControlCommandType.UPDATE_CONFIG:
             try:
+                if self._session_stopping and any(
+                    key in cmd.payload for key in (
+                        "config", "vision_config", "discrete_config", "motion_settings",
+                    )
+                ):
+                    raise ValueError("Configuration cannot change while session data is draining")
                 if "motion_settings" in cmd.payload:
                     self._update_motion_settings(cmd.payload)
                 elif "config" in cmd.payload:
@@ -1206,7 +1338,18 @@ class P3VisionRuntime:
             return True
 
         if cmd.command_type == ControlCommandType.SHUTDOWN:
-            self._session_active = False
+            if self._session_active or self._session_stopping:
+                self._shutdown_after_stop = True
+                self._stop_shutdown_id = cmd.command_id
+                self._stop_cancel.set()
+                if self._backfill_pool is not None:
+                    self._backfill_pool.cancel()
+                if self._session_active:
+                    self._begin_stop(ControlCommand(
+                        ControlCommandType.STOP_SESSION, ProcessRole.P3_VISION,
+                        f"{cmd.command_id}:session-stop", {"session_id": self._session_id},
+                    ))
+                return True
             self.close_resources()
             self.emit_status(
                 StatusEventType.SHUTTING_DOWN,
@@ -1249,43 +1392,39 @@ class P3VisionRuntime:
         return False
 
     def close_resources(self) -> None:
-        """Idempotently stop recorder, inference runner, camera handle, and shared_memory."""
+        """Release resources only after every owner has confirmed it stopped."""
         if self._closed:
             return
-        self._closed = True
+        self._preview_enabled = False
+        self._stop_cancel.set()
+        if self._backfill_pool is not None:
+            self._backfill_pool.cancel()
+        if self._stop_thread is not None:
+            self._stop_thread.join(timeout=3.0)
+            if self._stop_thread.is_alive():
+                raise TimeoutError("Session stop coordinator still owns recording resources")
+            self._stop_thread = None
+        if self._stopping_recorder is not None:
+            self._last_recording_summary = self._stopping_recorder.stop_and_finalize(timeout_s=1.0)
+            self._stopping_recorder = None
         if self._video_recorder is not None:
-            try:
-                self._last_recording_summary = self._video_recorder.stop_and_finalize()
-            except Exception:
-                pass
+            self._last_recording_summary = self._video_recorder.stop_and_finalize(timeout_s=1.0)
             self._video_recorder = None
-        try:
-            if self._source.is_streaming:
-                self._source.stop_session()
-        except Exception:
-            pass
-        try:
-            self._runner.close()
-        except Exception:
-            pass
-        if (
-            self._offline_backfill_backend is not None
-            and self._offline_backfill_backend is not self._runner.backend
-        ):
-            try:
-                self._offline_backfill_backend.close()
-            except Exception:
-                pass
-        try:
-            self._source.close()
-        except Exception:
-            pass
+        if self._source.is_streaming:
+            self._source.stop_session()
+        if self._backfill_pool is not None:
+            self._backfill_pool.close()
+            self._backfill_pool = None
+        self._runner.close()
+        if (self._offline_backfill_backend is not None
+                and self._offline_backfill_backend is not self._runner.backend):
+            self._offline_backfill_backend.close()
+            self._offline_backfill_backend = None
+        self._source.close()
         if self._shm_writer is not None:
-            try:
-                self._shm_writer.close(unlink=True)
-            except Exception:
-                pass
+            self._shm_writer.close(unlink=True)
             self._shm_writer = None
+        self._closed = True
 
     def run_forever(self) -> None:
         """Execute the main P3 vision worker event loop until SHUTDOWN command."""
@@ -1306,6 +1445,14 @@ class P3VisionRuntime:
                 self._last_heartbeat_mono = time.monotonic()
 
                 while True:
+                    if self._shutdown_after_stop and not self._session_stopping:
+                        self.close_resources()
+                        self.emit_status(
+                            StatusEventType.SHUTTING_DOWN,
+                            correlation_id=self._stop_shutdown_id,
+                            payload=self.build_telemetry_payload(**(self._last_stop_outcome or {})),
+                        )
+                        break
                     self.maybe_emit_heartbeat()
 
                     if (self._session_active or self._preview_enabled) and (
