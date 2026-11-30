@@ -18,6 +18,7 @@ import zipfile
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from itertools import chain, repeat
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
@@ -64,6 +65,11 @@ EMG_CSV_COLUMNS: tuple[str, ...] = (
     "timestamp",
     *(f"emg_ch{idx}" for idx in range(EMG_CHANNEL_COUNT)),
 )
+_CSV_BLOCK_ROWS = 256
+_CSV_BUFFER_BYTES = 128 * 1024
+_EMG_ROW_FORMAT = ",".join(["%.6f"] * len(EMG_CSV_COLUMNS)) + "\n"
+_EMG_BLOCK_FORMAT = _EMG_ROW_FORMAT * _CSV_BLOCK_ROWS
+_TIMING_ROW_FORMAT = "%d,%d,%s,%d,%s,%.9f,%.9f\n"
 
 VALID_COLLECTION_MODES = {"continuous", "discrete"}
 FORBIDDEN_VIDEO_EXTENSIONS = {".avi", ".mp4", ".mkv", ".mov", ".rawframes"}
@@ -288,7 +294,7 @@ class SessionBundleWriter:
 
     On `finalize()`:
     - Uses complete disk-backed EMG anchors to finalize vision/event CSVs and timing sidecars;
-    - Flushes and `os.fsync`s all CSV files;
+    - Flushes the staging CSV files;
     - Writes `quality.json` and real-configuration `manifest.json`;
     - Packages a flat-root ZIP (`<zip_name>.zip.partial`) containing no nested directory and no
       raw video files;
@@ -387,10 +393,12 @@ class SessionBundleWriter:
         self._alignment: FinalAlignmentSpool | None = None
         self._final_alignment_quality: dict[str, Any] = {}
 
-        # Bounded pre-allocated staging matrices for O(1) memory EMG flushing
-        self._filtered_pending_chunks: list[np.ndarray] = []
-        self._raw_pending_chunks: list[np.ndarray] = []
+        self._raw_rows = np.empty((self._buffer_rows, len(EMG_CSV_COLUMNS)), dtype=np.float64)
+        self._filtered_rows = np.empty_like(self._raw_rows)
         self._pending_emg_rows = 0
+        self._filtered_pending = False
+        self._pending_timing_blocks: list[str] = []
+        self._emg_write_incomplete = False
 
         self._pending_hand_rows: list[str] = []
         self._pending_event_rows: list[str] = []
@@ -481,16 +489,16 @@ class SessionBundleWriter:
 
         emg_header = ",".join(EMG_CSV_COLUMNS) + "\n"
         self._emg_filtered_fh = (self._partial_dir / PRIMARY_FILTERED_EMG_FILENAME).open(
-            "w", encoding="utf-8", buffering=131072
+            "w", encoding="utf-8", buffering=_CSV_BUFFER_BYTES,
         )
         self._emg_filtered_fh.write(emg_header)
 
         self._emg_raw_fh = (self._partial_dir / SIDECAR_RAW_EMG_FILENAME).open(
-            "w", encoding="utf-8", buffering=131072
+            "w", encoding="utf-8", buffering=_CSV_BUFFER_BYTES,
         )
         self._emg_raw_fh.write(emg_header)
         self._emg_timing_fh = (self._partial_dir / EMG_TIMING_FILENAME).open(
-            "w", encoding="utf-8", buffering=131072
+            "w", encoding="utf-8", buffering=_CSV_BUFFER_BYTES,
         )
         self._emg_timing_fh.write(",".join(EMG_TIMING_COLUMNS) + "\n")
 
@@ -525,6 +533,8 @@ class SessionBundleWriter:
     def write_emg_batch(self, batch: EmgBatch) -> int:
         """Buffer an `EmgBatch` into both `emg.csv` (filtered) and `emg_raw.csv` (raw µV)."""
         self._ensure_started()
+        if self._emg_write_incomplete:
+            raise OSError("An incomplete EMG write requires session recovery")
         n = batch.sample_count
         if n == 0:
             return 0
@@ -535,13 +545,6 @@ class SessionBundleWriter:
 
         t_dev = batch.t_stream_s
         t_host = batch.t_host_mono_ns
-        assert self._emg_timing_fh is not None
-        self._emg_timing_fh.writelines(
-            f"{batch.seq_start + i},{int(t_host[i])},{batch.clock_epoch_id},"
-            f"{int(batch.tick_raw[i])},{batch.tick_unit},"
-            f"{batch.t_device_s[i]:.9f},{t_dev[i]:.9f}\n"
-            for i in range(n)
-        )
         if self._first_emg_ts is None:
             self._first_emg_ts = float(t_dev[0])
             self._first_emg_host_ns = int(t_host[0])
@@ -559,25 +562,58 @@ class SessionBundleWriter:
         if n > 1 and int(t_host[-1]) != int(t_host[0]):
             self._time_aligner.record_anchor(int(t_host[-1]), float(t_dev[-1]))
 
-        raw_mat = np.empty((n, 1 + EMG_CHANNEL_COUNT), dtype=np.float64)
-        raw_mat[:, 0] = t_dev
-        raw_mat[:, 1:] = batch.raw_uv
-        self._raw_pending_chunks.append(raw_mat)
+        try:
+            self._buffer_emg_batch(batch)
+        except OSError:
+            # An ingest failure can occur after committing only part of the incoming batch.
+            self._emg_write_incomplete = True
+            raise
+        return n
 
-        if batch.filtered_uv is not None:
-            filt_mat = np.empty((n, 1 + EMG_CHANNEL_COUNT), dtype=np.float64)
-            filt_mat[:, 0] = t_dev
-            filt_mat[:, 1:] = batch.filtered_uv
-            self._filtered_pending_chunks.append(filt_mat)
-        else:
-            self._filtered_pending_chunks.append(raw_mat)
-
-        self._pending_emg_rows += n
-        if self._pending_emg_rows >= self._buffer_rows:
+    def _buffer_emg_batch(self, batch: EmgBatch) -> None:
+        assert self._alignment is not None
+        n = batch.sample_count
+        filtered_uv = batch.filtered_uv if batch.filtered_uv is not None else batch.raw_uv
+        consumed = 0
+        flushed = False
+        while consumed < n:
+            start = self._pending_emg_rows
+            count = min(n - consumed, self._buffer_rows - start)
+            end = start + count
+            source = slice(consumed, consumed + count)
+            self._raw_rows[start:end, 0] = batch.t_stream_s[source]
+            self._raw_rows[start:end, 1:] = batch.raw_uv[source]
+            self._filtered_rows[start:end, 0] = batch.t_stream_s[source]
+            self._filtered_rows[start:end, 1:] = filtered_uv[source]
+            self._stage_emg_timing(batch, consumed, consumed + count)
+            self._filtered_pending |= batch.filtered_uv is not None
+            self._pending_emg_rows = end
+            consumed += count
+            if end == self._buffer_rows:
+                self._flush_emg_buffers()
+                flushed = True
+        if flushed:
             self._flush_emg_buffers()
+            self._alignment.flush()
         else:
             self.maybe_flush()
-        return n
+
+    def _stage_emg_timing(self, batch: EmgBatch, start: int, end: int) -> None:
+        epoch = str(batch.clock_epoch_id)
+        # Keep nanoseconds and ticks as integers throughout serialization.
+        for first in range(start, end, _CSV_BLOCK_ROWS):
+            last = min(first + _CSV_BLOCK_ROWS, end)
+            values = zip(
+                range(batch.seq_start + first, batch.seq_start + last),
+                batch.t_host_mono_ns[first:last].tolist(),
+                repeat(epoch),
+                batch.tick_raw[first:last].tolist(),
+                repeat(batch.tick_unit),
+                batch.t_device_s[first:last].tolist(),
+                batch.t_stream_s[first:last].tolist(),
+            )
+            block_format = _TIMING_ROW_FORMAT * (last - first)
+            self._pending_timing_blocks.append(block_format % tuple(chain.from_iterable(values)))
 
     def _record_landmark_stats(self, frame: HandLandmarkFrame) -> None:
         q_state = frame.quality.state.value
@@ -740,46 +776,53 @@ class SessionBundleWriter:
         return self._hand_rows_written
 
     def _flush_emg_buffers(self) -> None:
-        if self._pending_emg_rows <= 0:
+        if not self._pending_emg_rows or self._emg_write_incomplete:
             return
-        if self._emg_filtered_fh is not None and self._filtered_pending_chunks:
-            filt_all = (
-                self._filtered_pending_chunks[0]
-                if len(self._filtered_pending_chunks) == 1
-                else np.vstack(self._filtered_pending_chunks)
-            )
-            np.savetxt(
-                self._emg_filtered_fh,
-                filt_all,
-                fmt="%.6f",
-                delimiter=",",
-                newline="\n",
-            )
-            self._emg_filtered_fh.flush()
-            self._emg_rows_written += int(filt_all.shape[0])
+        filtered, raw, timing = self._emg_filtered_fh, self._emg_raw_fh, self._emg_timing_fh
+        assert filtered is not None and raw is not None and timing is not None
+        streams = (filtered, raw, timing)
+        offsets = [stream.tell() for stream in streams]
+        try:
+            self._write_waveform_blocks(filtered, raw)
+            timing.write("".join(self._pending_timing_blocks))
+            for stream in streams:
+                stream.flush()
+        except OSError as error:
+            # Retrying a flush is safe only if all three files return to the same checkpoint.
+            for stream, offset in zip(streams, offsets, strict=True):
+                try:
+                    stream.seek(offset)
+                    stream.truncate()
+                except OSError as rollback_error:
+                    self._emg_write_incomplete = True
+                    error.add_note(f"Cannot restore EMG staging offset: {rollback_error}")
+            raise
 
-        if self._emg_raw_fh is not None and self._raw_pending_chunks:
-            raw_all = (
-                self._raw_pending_chunks[0]
-                if len(self._raw_pending_chunks) == 1
-                else np.vstack(self._raw_pending_chunks)
-            )
-            np.savetxt(
-                self._emg_raw_fh,
-                raw_all,
-                fmt="%.6f",
-                delimiter=",",
-                newline="\n",
-            )
-            self._emg_raw_fh.flush()
-            self._emg_raw_rows_written += int(raw_all.shape[0])
-
-        self._filtered_pending_chunks.clear()
-        self._raw_pending_chunks.clear()
-        self._pending_emg_rows = 0
-        if self._alignment is not None:
-            self._alignment.flush()
+        self._emg_rows_written += self._pending_emg_rows
+        self._emg_raw_rows_written += self._pending_emg_rows
+        self._discard_emg_buffers()
         self._last_flush_mono = time.monotonic()
+
+    def _discard_emg_buffers(self) -> None:
+        self._pending_emg_rows = 0
+        self._filtered_pending = False
+        self._pending_timing_blocks.clear()
+
+    def _write_waveform_blocks(self, filtered: TextIO, raw: TextIO) -> None:
+        for start in range(0, self._pending_emg_rows, _CSV_BLOCK_ROWS):
+            end = min(start + _CSV_BLOCK_ROWS, self._pending_emg_rows)
+            block_format = (
+                _EMG_BLOCK_FORMAT if end - start == _CSV_BLOCK_ROWS
+                else _EMG_ROW_FORMAT * (end - start)
+            )
+            raw_block = block_format % tuple(self._raw_rows[start:end].ravel().tolist())
+            filtered_block = raw_block
+            if self._filtered_pending:
+                filtered_block = block_format % tuple(
+                    self._filtered_rows[start:end].ravel().tolist()
+                )
+            filtered.write(filtered_block)
+            raw.write(raw_block)
 
     def _flush_hand_buffer(self) -> None:
         if not self._pending_hand_rows or self._hand_fh is None:
@@ -824,16 +867,12 @@ class SessionBundleWriter:
                 return best_side
         return self._default_hand_side
 
-    def _close_and_fsync_csv_streams(self) -> None:
+    def _close_staging_streams(self) -> None:
         self.flush()
         for fh in (self._emg_filtered_fh, self._emg_raw_fh, self._emg_timing_fh,
                    self._hand_fh, self._events_fh, self._motion_fh):
             if fh is not None:
-                _fsync_file_safely(fh)
-                try:
-                    fh.close()
-                except Exception:
-                    pass
+                fh.close()
         self._emg_filtered_fh = None
         self._emg_raw_fh = None
         self._emg_timing_fh = None
@@ -888,18 +927,13 @@ class SessionBundleWriter:
 
         t0 = time.perf_counter()
         self._ensure_started()
-        self._close_and_fsync_csv_streams()
+        if self._emg_write_incomplete:
+            raise OSError("An incomplete EMG write requires session recovery")
+        self._close_staging_streams()
         if self._alignment is not None:
             self._final_alignment_quality = self._alignment.finalize(self._partial_dir, self._mode)
             self._alignment.close(remove=True)
             self._alignment = None
-            for name in (*TIMING_COLUMNS, HAND_LANDMARKS_FILENAME, EVENTS_FILENAME):
-                _fsync_path_safely(self._partial_dir / name)
-
-        emg_path = self._partial_dir / PRIMARY_FILTERED_EMG_FILENAME
-        emg_raw_path = self._partial_dir / SIDECAR_RAW_EMG_FILENAME
-        emg_size, emg_sha = compute_file_sha256(emg_path)
-        emg_raw_size, emg_raw_sha = compute_file_sha256(emg_raw_path)
 
         video_dict: dict[str, Any] | None = None
         if isinstance(video_recording, VideoRecordingSummary):
@@ -949,11 +983,9 @@ class SessionBundleWriter:
         )
         quality_path = self._partial_dir / QUALITY_FILENAME
         quality_dict = quality_report.to_dict()
-        with quality_path.open("w", encoding="utf-8") as q_fh:
-            json.dump(quality_dict, q_fh, ensure_ascii=False, indent=2)
-            q_fh.write("\n")
-            _fsync_file_safely(q_fh)
-        quality_size, quality_sha = compute_file_sha256(quality_path)
+        quality_path.write_text(
+            json.dumps(quality_dict, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+        )
 
         hand_side = self.resolve_hand_side()
         avg_hand_score = (
@@ -971,8 +1003,6 @@ class SessionBundleWriter:
                 signal_stage="filtered",
                 columns=list(EMG_CSV_COLUMNS),
                 rows=self._emg_rows_written,
-                size_bytes=emg_size,
-                sha256=emg_sha,
             ),
             BundleFileDescriptor(
                 stream="emg_raw",
@@ -982,20 +1012,15 @@ class SessionBundleWriter:
                 signal_stage="raw_unfiltered",
                 columns=list(EMG_CSV_COLUMNS),
                 rows=self._emg_raw_rows_written,
-                size_bytes=emg_raw_size,
-                sha256=emg_raw_sha,
             ),
         ]
 
-        timing_size, timing_sha = compute_file_sha256(self._partial_dir / EMG_TIMING_FILENAME)
         descriptors.append(BundleFileDescriptor(
             stream="emg_timing", path=EMG_TIMING_FILENAME, columns=list(EMG_TIMING_COLUMNS),
-            rows=self._emg_rows_written, size_bytes=timing_size, sha256=timing_sha,
+            rows=self._emg_rows_written,
         ))
 
         if self._mode == "continuous":
-            hand_path = self._partial_dir / HAND_LANDMARKS_FILENAME
-            hand_size, hand_sha = compute_file_sha256(hand_path)
             descriptors.append(
                 BundleFileDescriptor(
                     stream="hand_landmarks",
@@ -1010,13 +1035,9 @@ class SessionBundleWriter:
                     has_confidence=False,
                     columns=list(HAND_LANDMARK_CSV_COLUMNS),
                     rows=self._hand_rows_written,
-                    size_bytes=hand_size,
-                    sha256=hand_sha,
                 )
             )
         else:
-            events_path = self._partial_dir / EVENTS_FILENAME
-            events_size, events_sha = compute_file_sha256(events_path)
             descriptors.append(
                 BundleFileDescriptor(
                     stream="events",
@@ -1024,31 +1045,25 @@ class SessionBundleWriter:
                     kinds=[DEFAULT_EVENT_KIND],
                     columns=list(EVENT_CSV_COLUMNS),
                     rows=self._event_rows_written,
-                    size_bytes=events_size,
-                    sha256=events_sha,
                 )
             )
 
         if (self._partial_dir / "motion_diagnostics.jsonl").exists():
-            size, sha = compute_file_sha256(self._partial_dir / "motion_diagnostics.jsonl")
             descriptors.append(BundleFileDescriptor(
                 stream="motion_diagnostics", path="motion_diagnostics.jsonl",
-                rows=self._motion_rows, size_bytes=size, sha256=sha,
+                rows=self._motion_rows,
             ))
 
         for name, rows in self._final_alignment_quality.get("sidecar_rows", {}).items():
-            size, sha = compute_file_sha256(self._partial_dir / name)
             descriptors.append(BundleFileDescriptor(
                 stream=name.removesuffix(".csv"), path=name, columns=list(TIMING_COLUMNS[name]),
-                rows=rows, size_bytes=size, sha256=sha,
+                rows=rows,
             ))
 
         descriptors.append(
             BundleFileDescriptor(
                 stream="quality",
                 path=QUALITY_FILENAME,
-                size_bytes=quality_size,
-                sha256=quality_sha,
             )
         )
 
@@ -1074,39 +1089,9 @@ class SessionBundleWriter:
             files=descriptors,
             notes=self._notes if self._notes is not None else default_notes,
         )
-        manifest_path = self._partial_dir / MANIFEST_FILENAME
-        manifest_dict = manifest.to_dict()
-        with manifest_path.open("w", encoding="utf-8") as m_fh:
-            json.dump(manifest_dict, m_fh, ensure_ascii=False, indent=2)
-            m_fh.write("\n")
-            _fsync_file_safely(m_fh)
-
-        # Package flat-root ZIP into `<zip_name>.zip.partial`
-        if self._temp_zip_path.exists():
-            self._temp_zip_path.unlink()
-
-        files_to_pack = sorted(
-            (p for p in self._partial_dir.iterdir() if p.is_file()),
-            key=lambda p: p.name,
-        )
-        with zipfile.ZipFile(
-            self._temp_zip_path,
-            mode="w",
-            compression=zipfile.ZIP_DEFLATED,
-            compresslevel=self._zip_compresslevel,
-        ) as zf:
-            for file_path in files_to_pack:
-                if file_path.suffix.lower() in FORBIDDEN_VIDEO_EXTENSIONS:
-                    raise ValueError(
-                        f"Refusing to embed raw video file {file_path.name!r} "
-                        "inside session bundle ZIP"
-                    )
-                arcname = file_path.name
-                if "/" in arcname or "\\" in arcname:
-                    raise ValueError(f"Flat ZIP contract violation: nested entry {arcname!r}")
-                zf.write(file_path, arcname=arcname)
-
-        _fsync_path_safely(self._temp_zip_path)
+        manifest_dict = self._pack_zip(manifest)
+        # The seekable ZIP writer backpatches local headers and writes the central directory at
+        # close. Hash those final bytes in one sequential read.
         zip_size, zip_sha256 = compute_file_sha256(self._temp_zip_path)
         os.replace(self._temp_zip_path, self._final_zip_path)
         _fsync_path_safely(self._data_root_dir)
@@ -1138,6 +1123,56 @@ class SessionBundleWriter:
         )
         return self._last_summary
 
+    def _pack_zip(self, manifest: BundleManifest) -> dict[str, Any]:
+        descriptors = {descriptor.path: descriptor for descriptor in manifest.files}
+        files_to_pack = sorted(
+            (path for path in self._partial_dir.iterdir() if path.is_file()
+             and path.name != MANIFEST_FILENAME),
+            key=lambda path: path.name,
+        )
+        for path in files_to_pack:
+            if path.suffix.lower() in FORBIDDEN_VIDEO_EXTENSIONS:
+                raise ValueError(
+                    f"Refusing to embed raw video file {path.name!r} inside session ZIP"
+                )
+            if "\\" in path.name:
+                raise ValueError(f"Flat ZIP contract violation: nested entry {path.name!r}")
+        missing = descriptors.keys() - {path.name for path in files_to_pack}
+        if missing:
+            raise FileNotFoundError(f"Missing bundle members: {', '.join(sorted(missing))}")
+
+        self._temp_zip_path.unlink(missing_ok=True)
+        with self._temp_zip_path.open("x+b") as archive:
+            with zipfile.ZipFile(
+                archive, "w", compression=zipfile.ZIP_DEFLATED,
+                compresslevel=self._zip_compresslevel,
+            ) as bundle:
+                for path in files_to_pack:
+                    info = zipfile.ZipInfo.from_file(path, arcname=path.name)
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    # ZipInfo.compress_level became public in Python 3.13. ZipFile.write()
+                    # uses the same field in 3.12, our minimum supported version.
+                    info._compresslevel = self._zip_compresslevel
+                    digest = hashlib.sha256()
+                    with path.open("rb") as source, bundle.open(info, "w") as entry:
+                        while chunk := source.read(_CSV_BUFFER_BYTES):
+                            entry.write(chunk)
+                            digest.update(chunk)
+                    if descriptor := descriptors.get(path.name):
+                        descriptor.size_bytes = info.file_size
+                        descriptor.sha256 = digest.hexdigest()
+
+                manifest_dict = manifest.to_dict()
+                manifest_path = self._partial_dir / MANIFEST_FILENAME
+                manifest_path.write_text(
+                    json.dumps(manifest_dict, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                bundle.write(manifest_path, arcname=MANIFEST_FILENAME)
+            archive.flush()
+            os.fsync(archive.fileno())
+        return manifest_dict
+
     def abort(self, *, clean_partial: bool = False) -> None:
         """Close open file handles without finalizing into a `.zip`."""
         if self._alignment is not None:
@@ -1157,9 +1192,7 @@ class SessionBundleWriter:
         self._hand_fh = None
         self._events_fh = None
         self._motion_fh = None
-        self._filtered_pending_chunks.clear()
-        self._raw_pending_chunks.clear()
-        self._pending_emg_rows = 0
+        self._discard_emg_buffers()
         self._pending_hand_rows.clear()
         self._pending_event_rows.clear()
         if clean_partial and self._partial_dir.exists():
@@ -1170,11 +1203,21 @@ class SessionBundleWriter:
         if self._finalized:
             raise RuntimeError("A finalized bundle cannot become recovery material")
         self._ensure_started()
-        self._close_and_fsync_csv_streams()
+        if self._emg_write_incomplete:
+            self._discard_emg_buffers()
+        self._close_staging_streams()
         if self._alignment is not None:
             self._alignment.flush()
             self._alignment.close(remove=False)
             self._alignment = None
+        # Also sync files whose streams were already closed by a failed finalize attempt.
+        for path in self._partial_dir.iterdir():
+            if path.is_file():
+                try:
+                    with path.open("r+b") as source:
+                        _fsync_file_safely(source)
+                except OSError:
+                    _fsync_path_safely(path)
         return self._partial_dir
 
 
