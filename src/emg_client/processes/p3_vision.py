@@ -14,6 +14,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import cv2
+
 from emg_client.config.models import (
     AppConfig,
     ConfigValidationError,
@@ -153,7 +155,9 @@ class P3VisionRuntime:
         self._async_inference = bool(async_inference)
         self._heartbeat_interval_sec = float(heartbeat_interval_sec)
         self._idle_cmd_timeout_sec = float(idle_cmd_timeout_sec)
-        self._preview_transform = RgbFrameTransform()
+        # Display interpolation is independent of AREA inference preprocessing.
+        # Fractional AREA downscaling of 2K frames can consume the capture period.
+        self._preview_transform = RgbFrameTransform(cv2.INTER_LINEAR)
         self._sync_inference_transform = RgbFrameTransform()
         self._last_idle_preview_ns = 0
         self._recorder_frame_pool: VideoFramePool | None = None

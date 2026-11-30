@@ -94,6 +94,8 @@ def test_full_queue_is_nonblocking_and_timeout_keeps_writer_owned(tmp_path):
         assert rec.frame_pool.in_use
         assert not rec.is_finalized and rec.partial_dir.is_dir()
         assert not rec.final_dir.exists()
+        with pytest.raises(RuntimeError, match="still draining"):
+            rec.start()
         with pytest.raises(RuntimeError, match="still held"):
             recorder(tmp_path, Writer(), frame_pool=rec.frame_pool)
         writer.allow.set()
@@ -110,8 +112,8 @@ def test_full_queue_is_nonblocking_and_timeout_keeps_writer_owned(tmp_path):
 def test_pool_hard_byte_limit(width, height):
     budget = 192 * 1024 * 1024
     pool = VideoFramePool(width, height, budget)
-    assert pool.allocated_bytes <= budget
-    assert len(pool.frames) == min(64, budget // (width * height * 3))
+    assert pool.allocated_bytes + pool.encoded_budget_bytes <= budget
+    assert len(pool.frames) == min(64, (budget - pool.encoded_budget_bytes) // (width * height * 3))
     with pytest.raises(ValueError, match="at least two"):
         VideoFramePool(width, height, width * height * 3)
 
@@ -357,7 +359,8 @@ def test_jpeg_packets_are_muxed_without_reencoding_or_global_thread_changes(tmp_
         rec.close()
 
 
-def test_parallel_jpeg_keeps_order_and_held_pixels_until_mux(tmp_path, monkeypatch):
+@pytest.mark.parametrize("budget", [192 * 1024 * 1024, 2 * 16 * 12 * 3 + 640])
+def test_parallel_jpeg_keeps_order_and_held_pixels_until_mux(tmp_path, monkeypatch, budget):
     from emg_client.vision.video_recorder import _EncodedMjpegWriter
 
     entered, allow = threading.Event(), threading.Event()
@@ -373,7 +376,7 @@ def test_parallel_jpeg_keeps_order_and_held_pixels_until_mux(tmp_path, monkeypat
 
     monkeypatch.setattr(_EncodedMjpegWriter, "encode", staticmethod(slow_first))
     rec = StreamingVideoRecorder(data_root_dir=tmp_path, session_id="ordered", width=16, height=12,
-                                 queue_capacity=2)
+                                 queue_capacity=2, buffer_budget_bytes=budget)
     rec.start()
     first, second = packet(1), packet(2)
     second.pixels[:] = (80, 90, 100)
@@ -423,4 +426,138 @@ def test_parallel_jpeg_error_counts_and_next_frame_can_finish(tmp_path, monkeypa
     assert summary.submitted_frames == 2 and summary.write_errors == summary.written_frames == 1
     restored = next(iter_recorded_video_frames(summary.video_path, summary.frames_csv_path))
     assert restored.seq_num == 2 and restored.t_host_mono_ns == 2_000_000
+    assert not any(t.name.startswith("P3-Jpeg") for t in threading.enumerate())
+
+
+def test_tiny_jpeg_metadata_backlog_is_bounded_and_mux_errors_conserve(tmp_path, monkeypatch):
+    writer = Writer(blocked=True, fail=True)
+    monkeypatch.setattr(cv2, "VideoWriter", lambda *_: writer)
+    rec = StreamingVideoRecorder(data_root_dir=tmp_path, session_id="bounded-count", width=16,
+                                 height=12, queue_capacity=2)
+    rec.start()
+    accepted = 0
+    try:
+        for seq in range(1, 101):
+            accepted += rec.submit_frame(packet(seq))
+            if seq == 1:
+                assert writer.entered.wait(1)
+            time.sleep(.003)
+        assert 2 <= accepted <= 66
+        assert rec._encoded_frames <= 64
+        assert rec._write_queue.qsize() <= 65
+    finally:
+        writer.allow.set()
+        summary = rec.close()
+    assert summary.submitted_frames == summary.write_errors + summary.dropped_frames == 100
+    assert summary.write_errors == accepted and summary.written_frames == 0
+    assert rec._encoded_bytes == rec._encoded_frames == 0
+    assert rec._free_slots.qsize() == 2
+
+
+def test_jpeg_second_encoder_starts_while_mux_waits_for_first_frame(tmp_path, monkeypatch):
+    """Normal paced arrival must not serialize both encoders behind a slow first frame."""
+    from emg_client.vision.video_recorder import _EncodedMjpegWriter
+
+    allow_first = threading.Event()
+    waiting_first = threading.Event()
+    second_encoding = threading.Event()
+    original_encode = _EncodedMjpegWriter.encode
+
+    def encode(pixels):
+        if pixels[0, 0, 0] == 10:
+            assert allow_first.wait(3)
+        else:
+            second_encoding.set()
+        return original_encode(pixels)
+
+    monkeypatch.setattr(_EncodedMjpegWriter, "encode", staticmethod(encode))
+    rec = StreamingVideoRecorder(data_root_dir=tmp_path, session_id="paced", width=16,
+                                 height=12, queue_capacity=2)
+    original_write = rec._write_slot
+
+    def write(slot_idx, encoded=None):
+        waiting_first.set()
+        return original_write(slot_idx, encoded)
+
+    monkeypatch.setattr(rec, "_write_slot", write)
+    rec.start()
+    try:
+        assert rec.submit_frame(packet())
+        assert waiting_first.wait(1)
+        second = packet(2)
+        second.pixels.fill(80)
+        assert rec.submit_frame(second)
+        assert second_encoding.wait(.5), "idle second encoder is blocked by ordered mux"
+        assert rec.written_frames == 0
+    finally:
+        allow_first.set()
+        summary = rec.close()
+    assert summary.written_frames == 2 and summary.dropped_frames == 0
+
+
+def test_blocked_mux_reuses_native_slots_and_preserves_order(tmp_path, monkeypatch):
+    """A 200ms disk pause must not require 24 full-size pixel slots at 120Hz."""
+    writer = Writer(blocked=True)
+    monkeypatch.setattr(cv2, "VideoWriter", lambda *_: writer)
+    rec = StreamingVideoRecorder(data_root_dir=tmp_path, session_id="slow-disk", width=16,
+                                 height=12, queue_capacity=2)
+    rec.start()
+    try:
+        for seq in range(1, 25):
+            frame = packet(seq)
+            frame.pixels.fill(seq * 5)
+            assert rec.submit_frame(frame)
+            frame.pixels.fill(255)
+            if seq == 1:
+                assert writer.entered.wait(1)
+            time.sleep(1 / 120)
+        with pytest.raises(TimeoutError):
+            rec.stop_and_finalize(.01)
+        assert rec.frame_pool.in_use and not writer.released
+        assert not rec.is_finalized
+        with pytest.raises(RuntimeError, match="still draining"):
+            rec.start()
+    finally:
+        writer.allow.set()
+        summary = rec.close()
+    assert summary.written_frames == summary.submitted_frames == 24
+    assert summary.dropped_frames == summary.write_errors == 0
+    assert summary.peak_encoded_buffer_frames > 2
+    assert summary.buffer_bytes <= summary.buffer_budget_bytes
+    assert summary.peak_encoded_buffer_bytes <= summary.encoded_buffer_budget_bytes
+    assert not rec.frame_pool.in_use and rec._free_slots.qsize() == 2
+    for seq, encoded in enumerate(writer.pixels, 1):
+        pixels = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+        np.testing.assert_allclose(pixels[0, 0], seq * 5, atol=2)
+
+
+@pytest.mark.parametrize("reserve", [0, 640, 1280])
+def test_jpeg_byte_backpressure_timeout_and_oversized_handoff(tmp_path, monkeypatch, reserve):
+    """Small byte credits cannot deadlock ordered publication or free active pixels."""
+    writer = Writer(blocked=True)
+    monkeypatch.setattr(cv2, "VideoWriter", lambda *_: writer)
+    budget = 2 * 16 * 12 * 3 + reserve
+    rec = StreamingVideoRecorder(data_root_dir=tmp_path, session_id="bounded", width=16,
+                                 height=12, buffer_budget_bytes=budget)
+    rec.start()
+    accepted = 0
+    try:
+        for seq in range(1, 21):
+            accepted += rec.submit_frame(packet(seq))
+            if seq == 1:
+                assert writer.entered.wait(1)
+            time.sleep(.005)
+        assert 2 <= accepted < 20
+        assert rec._encoded_bytes <= reserve
+        assert rec.snapshot_summary().peak_encoded_buffer_bytes <= reserve
+        with pytest.raises(TimeoutError):
+            rec.stop_and_finalize(.01)
+        assert rec.frame_pool.in_use and not writer.released
+    finally:
+        writer.allow.set()
+        summary = rec.close()
+    assert summary.submitted_frames == summary.written_frames + summary.dropped_frames
+    assert summary.written_frames == accepted
+    assert rec._encoded_bytes == rec._encoded_frames == 0
+    assert rec._free_slots.qsize() == 2
     assert not any(t.name.startswith("P3-Jpeg") for t in threading.enumerate())

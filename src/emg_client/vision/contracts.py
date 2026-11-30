@@ -192,6 +192,10 @@ class VideoRecordingSummary:
     buffer_bytes: int = 0
     buffer_capacity: int = 0
     buffer_budget_bytes: int = 0
+    native_buffer_bytes: int = 0
+    encoded_buffer_budget_bytes: int = 0
+    peak_encoded_buffer_bytes: int = 0
+    peak_encoded_buffer_frames: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
