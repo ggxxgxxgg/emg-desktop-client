@@ -29,6 +29,7 @@ from emg_client.vision.motion_detector import (
     MotionSampleResult,
     MotionState,
 )
+from emg_client.vision.quality import CaptureQuality
 from emg_client.vision.time_alignment import EmgTimeAnchorBuffer
 
 
@@ -79,6 +80,24 @@ class DiscreteUiSnapshot:
             self.current_trial.to_dict() if self.current_trial is not None else None
         )
         return payload
+
+
+@dataclass(frozen=True, slots=True)
+class MotionFrameDiagnostics:
+    """Owned observation captured with state; serialize after releasing the runtime lock."""
+
+    payload: dict[str, Any]
+    feature: np.ndarray | None
+    sample: MotionSampleResult | None
+    quality: CaptureQuality
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **self.payload,
+            "capture_quality": self.quality.to_dict(),
+            "feature": self.feature.tolist() if self.feature is not None else None,
+            "sample": self.sample.to_dict() if self.sample is not None else None,
+        }
 
 
 class DiscreteGestureStateMachine:
@@ -470,6 +489,11 @@ class DiscreteGestureStateMachine:
         now_host_mono_ns: int,
     ) -> tuple[DiscreteUiSnapshot, MotionSampleResult | None, DiscreteGestureEvent | None]:
         """Process one timestamped 3D landmark point and update phase & motion detection."""
+        return self._update(point_m, now_host_mono_ns)
+
+    def _update(
+        self, point_m, now_host_mono_ns: int, *, features_validated: bool = False,
+    ) -> tuple[DiscreteUiSnapshot, MotionSampleResult | None, DiscreteGestureEvent | None]:
         now_ns = int(now_host_mono_ns)
         self._last_emitted_event = None
         if now_ns < self._last_update_ns or now_ns <= self._motion_update_cutoff_ns:
@@ -493,7 +517,10 @@ class DiscreteGestureStateMachine:
             self._handle_action_window_timeout_or_completion(deadline_ns)
             return (self.snapshot(now_ns), None, self._last_emitted_event)
 
-        sample_result = self._motion_detector.update(point_m, now_ns)
+        sample_result = (
+            self._motion_detector._update_validated_point(point_m, now_ns)
+            if features_validated else self._motion_detector.update(point_m, now_ns)
+        )
         win_res = self._motion_detector.get_window_result()
 
         if (
@@ -529,24 +556,33 @@ class DiscreteGestureStateMachine:
         frame: HandLandmarkFrame,
     ) -> tuple[DiscreteUiSnapshot, MotionSampleResult | None, DiscreteGestureEvent | None]:
         """Process a MediaPipe HandLandmarkFrame using its capture timestamp `t_host_mono_ns`."""
+        result, diagnostic = self.process_landmark_frame_deferred(frame)
+        frame.motion_diagnostics = diagnostic.to_dict()
+        return result
+
+    def process_landmark_frame_deferred(
+        self, frame: HandLandmarkFrame,
+    ) -> tuple[
+        tuple[DiscreteUiSnapshot, MotionSampleResult | None, DiscreteGestureEvent | None],
+        MotionFrameDiagnostics,
+    ]:
+        """Process once and return a serialization-free, owned diagnostic observation."""
         point = self._motion_detector.extract_point_from_frame(frame)
         phase = self._phase.value
         trial = self.get_current_trial()
-        result = self.update(point, int(frame.t_host_mono_ns))
-        frame.motion_diagnostics = {
-            **self._motion_detector.settings(), "phase_before": phase,
+        result = self._update(point, int(frame.t_host_mono_ns), features_validated=True)
+        settings = self._motion_detector.settings()
+        payload = {
+            **settings, "phase_before": phase,
             "config_revision": self._motion_revision,
             "parameters_changed_in_window": self._window_settings_changed,
             "phase_after": result[0].phase.value,
             "trial_no": trial.trial_no if trial else None,
-            "feature_kind": self._motion_detector.settings()["feature"],
-            "capture_quality": frame.quality.to_dict(),
+            "feature_kind": settings["feature"],
             "handedness": frame.handedness,
             "inference_latency_ms": frame.inference_latency_ms,
-            "feature": point.tolist() if point is not None else None,
-            "sample": result[1].to_dict() if result[1] else None,
         }
-        return result
+        return result, MotionFrameDiagnostics(payload, point, result[1], frame.quality)
 
     def _compute_remaining_and_progress(self, now_ns: int) -> tuple[int, float, float]:
         if self._phase == DiscretePhase.START_PAUSE:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
@@ -50,7 +50,7 @@ class MotionSampleResult:
     net_velocity_m_s: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
-        payload = asdict(self)
+        payload = {name: getattr(self, name) for name in self.__dataclass_fields__}
         payload["state"] = self.state.value
         return payload
 
@@ -71,8 +71,10 @@ class MotionWindowResult:
     ambiguous_candidates: int = 0
     invalid_samples: int = 0
     valid_observation_ms: float = 0.0
+
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        # All fields are immutable scalars; recursive dataclass copying is unnecessary.
+        return {name: getattr(self, name) for name in self.__dataclass_fields__}
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,16 +252,28 @@ class DtNormalizedMotionDetector:
             points = frame.norm_landmarks_xy
             if points is None or points.shape != (21, 2) or not np.isfinite(points).all():
                 return None
-            palm = points[[0, 5, 9, 13, 17]]
-            center = palm.mean(axis=0)
-            scale = float(np.sqrt(np.mean(np.sum((palm - center)**2, axis=1))))
+            if points.dtype != np.float64:
+                # Keep the public frame API's original source-dtype rounding. The
+                # MediaPipe backend produces float64 and uses the scalar hot path.
+                palm = points[[0, 5, 9, 13, 17]]
+                center = palm.mean(axis=0)
+                scale = float(np.sqrt(np.mean(np.sum((palm - center)**2, axis=1))))
+                if scale <= 1e-6:
+                    return None
+                return np.array([[center[0], center[1], math.log(scale)]])
+            palm = [(float(points[i, 0]), float(points[i, 1])) for i in (0, 5, 9, 13, 17)]
+            cx = sum(p[0] for p in palm) / 5
+            cy = sum(p[1] for p in palm) / 5
+            scale = math.sqrt(sum((x - cx)**2 + (y - cy)**2 for x, y in palm) / 5)
             if scale <= 1e-6:
                 return None
-            return np.array([[center[0], center[1], math.log(scale)]])
+            return np.array([[cx, cy, math.log(scale)]])
         points = frame.world_landmarks_m
         if points is None or points.shape != (21, 3) or not np.isfinite(points).all():
             return None
-        return points[[4, 8, 12, 16, 20]] - points[0]
+        features = points[[4, 8, 12, 16, 20]]
+        np.subtract(features, points[0], out=features)
+        return features.astype(np.float64, copy=False)
 
     def settings(self) -> dict[str, Any]:
         return {
@@ -283,7 +297,7 @@ class DtNormalizedMotionDetector:
     def update_from_landmark_frame(self, frame: HandLandmarkFrame) -> MotionSampleResult:
         """Update detector directly from a MediaPipe HandLandmarkFrame using frame capture clock."""
         point = self.extract_point_from_frame(frame)
-        return self.update(point, int(frame.t_host_mono_ns))
+        return self._update_validated_point(point, int(frame.t_host_mono_ns))
 
     def update(
         self,
@@ -291,8 +305,17 @@ class DtNormalizedMotionDetector:
         t_host_mono_ns: int,
     ) -> MotionSampleResult:
         """Process one timestamped feature in the selected metric; confirm temporal evidence."""
+        return self._update_validated_point(self._coerce_point_3d(point_m), t_host_mono_ns)
+
+    def _update_validated_point(
+        self, pt: np.ndarray | None, t_host_mono_ns: int,
+    ) -> MotionSampleResult:
+        """Consume an owned, finite feature array from coercion or frame extraction.
+
+        The state machine shares this path after extracting frame features once.
+        Public update() still validates and copies caller-owned mutable arrays.
+        """
         t_ns = int(t_host_mono_ns)
-        pt = self._coerce_point_3d(point_m)
         if self._last_sample_t_ns is not None and t_ns <= self._last_sample_t_ns:
             return MotionSampleResult(
                 state=self._current_state, raw_velocity_m_s=0,
@@ -336,7 +359,7 @@ class DtNormalizedMotionDetector:
         if self._first_valid_host_ns is None:
             self._first_valid_host_ns = t_ns
         raw_velocity_m_s = 0.0
-        velocity = np.zeros_like(pt)
+        velocity = None
         effective_dt_s = sample_dt_s
         if pt is not None:
             if self._prev_point_m is not None and self._prev_point_t_ns is not None:
@@ -344,27 +367,46 @@ class DtNormalizedMotionDetector:
                 if point_dt_ns > 1_000:  # > 1 microsecond
                     point_dt_s = point_dt_ns / 1_000_000_000.0
                     effective_dt_s = point_dt_s
-                    delta = pt - self._prev_point_m
-                    z_weight = (self._image_z_weight
-                                if self.motion_mode == "whole_hand" else self._z_weight)
-                    disp_m = float(np.sqrt(np.mean(
-                        delta[:, 0]**2 + delta[:, 1]**2 + z_weight * delta[:, 2]**2
-                    )))
-                    raw_velocity_m_s = disp_m / point_dt_s
-                    velocity = delta / point_dt_s
+                    velocity = (self._prev_point_m, point_dt_s)
                     self._valid_observation_ns += point_dt_ns
-            self._prev_point_m = pt
-            self._prev_point_t_ns = t_ns
 
         # Filter signed components before taking the norm: alternating tracking jitter
         # must not accumulate as a positive movement score.
         alpha_dt = self.compute_alpha_for_dt(effective_dt_s)
         if self._vector_velocity is None:
-            self._vector_velocity = np.zeros_like(velocity)
-        self._vector_velocity = (
-            alpha_dt * velocity + (1.0 - alpha_dt) * self._vector_velocity
-        )
-        self._smoothed_velocity_m_s = self._feature_norm(self._vector_velocity)
+            self._vector_velocity = np.zeros_like(pt, dtype=np.float64)
+        weight = self._image_z_weight if self.motion_mode == "whole_hand" else self._z_weight
+        if ((velocity is not None and velocity[0].shape != pt.shape)
+                or self._vector_velocity.shape != pt.shape):
+            # Preserve the generic update API's NumPy broadcasting on unusual shape changes.
+            delta = pt - velocity[0] if velocity is not None else np.zeros_like(pt)
+            raw_velocity_m_s = (
+                self._feature_norm(delta) / velocity[1] if velocity is not None else 0.0
+            )
+            speeds = delta / velocity[1] if velocity is not None else delta
+            self._vector_velocity = alpha_dt * speeds + (1 - alpha_dt) * self._vector_velocity
+            self._smoothed_velocity_m_s = self._feature_norm(self._vector_velocity)
+        else:
+            raw_squared = smooth_squared = 0.0
+            for i in range(len(pt)):
+                dx = dy = dz = 0.0
+                if velocity is not None:
+                    prev, dt_s = velocity
+                    dx = float(pt[i, 0]) - float(prev[i, 0])
+                    dy = float(pt[i, 1]) - float(prev[i, 1])
+                    dz = float(pt[i, 2]) - float(prev[i, 2])
+                    raw_squared += dx * dx + dy * dy + weight * dz * dz
+                    dx, dy, dz = dx / dt_s, dy / dt_s, dz / dt_s
+                vx = alpha_dt * dx + (1 - alpha_dt) * float(self._vector_velocity[i, 0])
+                vy = alpha_dt * dy + (1 - alpha_dt) * float(self._vector_velocity[i, 1])
+                vz = alpha_dt * dz + (1 - alpha_dt) * float(self._vector_velocity[i, 2])
+                self._vector_velocity[i] = vx, vy, vz
+                smooth_squared += vx * vx + vy * vy + weight * vz * vz
+            if velocity is not None:
+                raw_velocity_m_s = math.sqrt(raw_squared / len(pt)) / velocity[1]
+            self._smoothed_velocity_m_s = math.sqrt(smooth_squared / len(pt))
+        self._prev_point_m = pt
+        self._prev_point_t_ns = t_ns
 
         self._history.append(
             _HistoryEntry(
@@ -397,7 +439,7 @@ class DtNormalizedMotionDetector:
                     elapsed = t_ns - self._candidate_start_ns
                     self._candidate_duration_ms = elapsed / 1e6
                     self._net_velocity_m_s = (
-                        self._feature_norm(pt - self._candidate_point) / (elapsed / 1e9)
+                        self._feature_distance(pt, self._candidate_point) / (elapsed / 1e9)
                         if elapsed > 0 else 0.0
                     )
                     if (elapsed >= self._min_motion_duration_ns
@@ -464,6 +506,18 @@ class DtNormalizedMotionDetector:
         return float(np.sqrt(np.mean(
             values[:, 0]**2 + values[:, 1]**2 + weight * values[:, 2]**2
         )))
+
+    def _feature_distance(self, point: np.ndarray, origin: np.ndarray) -> float:
+        if point.shape != origin.shape:
+            return self._feature_norm(point - origin)
+        weight = self._image_z_weight if self.motion_mode == "whole_hand" else self._z_weight
+        squared = 0.0
+        for i in range(len(point)):
+            dx = float(point[i, 0]) - float(origin[i, 0])
+            dy = float(point[i, 1]) - float(origin[i, 1])
+            dz = float(point[i, 2]) - float(origin[i, 2])
+            squared += dx * dx + dy * dy + weight * dz * dz
+        return math.sqrt(squared / len(point))
 
     def _clear_candidate(self) -> None:
         self._candidate_start_ns = None

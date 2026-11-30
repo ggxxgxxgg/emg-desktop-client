@@ -9,7 +9,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -231,6 +231,9 @@ class P3VisionRuntime:
         self._motion_feedback: dict[str, Any] = {}
         self._motion_applied_after_ns = 0
         self._motion_last_frame_ns = -1
+        self._motion_diagnostics_enabled = False
+        self._last_gui_publish_ns = 0
+        self._last_gui_state = None
 
         self._runner = MediaPipeHandRunner(
             backend=backend,
@@ -444,6 +447,9 @@ class P3VisionRuntime:
         self._motion_feedback = {}
         self._motion_applied_after_ns = 0
         self._motion_last_frame_ns = -1
+        self._motion_diagnostics_enabled = False
+        self._last_gui_publish_ns = 0
+        self._last_gui_state = None
         self._last_recording_summary = None
         self._last_backfill_summary = None
         self._last_backfilled_frames = []
@@ -596,62 +602,107 @@ class P3VisionRuntime:
         self._backfill_frames_path = output_path
 
     def _on_landmark_result(self, frame: HandLandmarkFrame) -> None:
+        diagnostic = None
+        snapshot = None
+        event = None
+        sample = None
+        feedback = None
+        continuous_feature = None
         with self._queue_lock:
             if self._collection_mode == "discrete" and self._discrete_state_machine.is_active:
-                _snap, _sample, emitted_event = (
-                    self._discrete_state_machine.process_landmark_frame(frame)
+                (snapshot, sample, event), diagnostic = (
+                    self._discrete_state_machine.process_landmark_frame_deferred(frame)
                 )
-                if emitted_event is not None:
-                    self._enqueue_discrete_event(emitted_event)
-
-            # Never seed a freshly reset detector with a late inference result.
-            if frame.t_host_mono_ns > self._motion_last_frame_ns:
-                if self._motion_monitor.latched:
-                    self._motion_monitor.reset()
-                point = self._motion_monitor.extract_point_from_frame(frame)
-                sample = self._motion_monitor.update(point, frame.t_host_mono_ns)
-                if sample.latched:
+                if sample is not None and sample.offset_host_mono_ns is not None:
                     self._motion_completed += 1
+            elif self._collection_mode == "discrete":
+                snapshot = self._discrete_state_machine.snapshot()
+
+            fresh = frame.t_host_mono_ns > self._motion_last_frame_ns
+            if self._collection_mode == "continuous" and self._motion_diagnostics_enabled:
+                if fresh:
+                    if self._motion_monitor.latched:
+                        self._motion_monitor.reset()
+                    continuous_feature = self._motion_monitor.extract_point_from_frame(frame)
+                    sample = self._motion_monitor._update_validated_point(
+                        continuous_feature, frame.t_host_mono_ns,
+                    )
+                    if sample.latched:
+                        self._motion_completed += 1
+                else:
+                    frame.motion_diagnostics = {
+                        "config_revision": self._motion_revision,
+                        "input_status": "stale_ignored", "sample": None,
+                        "purpose": "live_tuning",
+                    }
+            if fresh:
                 self._motion_last_frame_ns = frame.t_host_mono_ns
-                self._motion_feedback = {
-                    **self._motion_monitor.settings(), "config_revision": self._motion_revision,
+            if sample is not None and fresh:
+                detector = (self._discrete_state_machine.motion_detector
+                            if diagnostic is not None else self._motion_monitor)
+                feedback = {
+                    **detector.settings(), "config_revision": self._motion_revision,
                     "applied_after_host_mono_ns": self._motion_applied_after_ns,
-                    "sample": sample.to_dict(), "completed_count": self._motion_completed,
+                    "completed_count": self._motion_completed,
                     "host_mono_ns": frame.t_host_mono_ns,
                 }
-                diagnostic = {**self._motion_feedback,
-                              "feature": point.tolist() if point is not None else None}
-            else:
-                diagnostic = {"config_revision": self._motion_revision,
-                              "input_status": "stale_ignored", "sample": None}
-            if self._collection_mode == "continuous":
-                frame.motion_diagnostics = {
-                    **diagnostic, "purpose": "live_tuning",
-                }
-            elif frame.motion_diagnostics is not None:
-                frame.motion_diagnostics["live_tuning"] = diagnostic
 
-            if self._vision_data_queue is not None:
-                try:
-                    self._vision_data_queue.put_nowait(frame)
-                    self.data_accounting.record_put_success(1)
-                    if frame.should_write_csv_row():
-                        self.tracked_frame_accounting.record_put_success(1)
-                except queue.Full:
-                    self.data_accounting.record_put_drop(1)
-                    if frame.should_write_csv_row():
-                        self.tracked_frame_accounting.record_put_drop(1)
-            else:
+            gui_state = (
+                snapshot.phase, snapshot.current_trial_index, snapshot.action_completed_check,
+                snapshot.session_completed, self._motion_revision,
+            ) if snapshot is not None else (self._motion_revision, self._motion_completed)
+            now_ns = time.monotonic_ns()
+            publish_gui = self._vision_gui_queue is not None and (
+                gui_state != self._last_gui_state
+                or now_ns - self._last_gui_publish_ns >= 1_000_000_000 // 30
+            )
+            if publish_gui:
+                self._last_gui_publish_ns = now_ns
+                self._last_gui_state = gui_state
+
+        # State is consistent now. Serialize owned observations and publish without
+        # holding the control/config lock (queues can trigger arbitrary consumer work).
+        if diagnostic is not None:
+            frame.motion_diagnostics = diagnostic.to_dict()
+        if feedback is not None:
+            feedback["sample"] = (
+                frame.motion_diagnostics["sample"] if diagnostic is not None else sample.to_dict()
+            )
+            if diagnostic is None:
+                frame.motion_diagnostics = {
+                    **feedback, "purpose": "live_tuning",
+                    "feature": (continuous_feature.tolist()
+                                if continuous_feature is not None else None),
+                }
+            with self._queue_lock:
+                if (feedback["config_revision"] == self._motion_revision
+                        and feedback["host_mono_ns"] == self._motion_last_frame_ns):
+                    self._motion_feedback = feedback
+
+        if event is not None:
+            self._enqueue_discrete_event(event)
+        enqueued = True
+        if self._vision_data_queue is not None:
+            try:
+                self._vision_data_queue.put_nowait(frame)
+            except queue.Full:
+                enqueued = False
+        with self._queue_lock:
+            if enqueued:
                 self.data_accounting.record_put_success(1)
                 if frame.should_write_csv_row():
                     self.tracked_frame_accounting.record_put_success(1)
-
-            if self._vision_gui_queue is not None:
-                self._enqueue_latest_gui_update({
-                    "landmark_frame": frame,
-                    "motion_feedback": self._motion_feedback,
-                    "discrete_snapshot": self._discrete_state_machine.snapshot().to_dict(),
-                })
+            else:
+                self.data_accounting.record_put_drop(1)
+                if frame.should_write_csv_row():
+                    self.tracked_frame_accounting.record_put_drop(1)
+            motion_feedback = self._motion_feedback
+        if publish_gui:
+            self._enqueue_latest_gui_update({
+                "landmark_frame": frame,
+                "motion_feedback": motion_feedback,
+                "discrete_snapshot": snapshot.to_dict() if snapshot is not None else None,
+            })
 
     def _enqueue_discrete_event(self, event: DiscreteGestureEvent) -> None:
         target = (self._discrete_event_queue if self._discrete_event_queue is not None
@@ -659,9 +710,14 @@ class P3VisionRuntime:
         try:
             if target is not None:
                 target.put_nowait(event)
-            self.discrete_event_accounting.record_put_success(1)
+            enqueued = True
         except queue.Full:
-            self.discrete_event_accounting.record_put_drop(1)
+            enqueued = False
+        with self._queue_lock:
+            if enqueued:
+                self.discrete_event_accounting.record_put_success(1)
+            else:
+                self.discrete_event_accounting.record_put_drop(1)
 
     def _update_motion_settings(self, payload: dict[str, Any]) -> None:
         if not self._session_active or payload.get("session_id") != self._session_id:
@@ -674,13 +730,14 @@ class P3VisionRuntime:
             event = self._discrete_state_machine.update_motion_settings(
                 config.motion_settings(), after_ns, revision=revision,
             )
-            if event is not None:
-                self._enqueue_discrete_event(event)
             self._config.discrete = config
             self._motion_monitor = monitor
             self._motion_revision = revision
             self._motion_applied_after_ns = after_ns
             self._motion_feedback = {}
+            self._motion_diagnostics_enabled = True
+        if event is not None:
+            self._enqueue_discrete_event(event)
 
     def _enqueue_latest_gui_update(self, update: dict[str, Any]) -> None:
         """Replace stale render results when the GUI briefly falls behind inference."""
@@ -695,13 +752,16 @@ class P3VisionRuntime:
                     break
                 dropped += 1
             if dropped:
-                self.gui_accounting.record_put_drop(dropped)
+                with self._queue_lock:
+                    self.gui_accounting.record_put_drop(dropped)
             try:
                 self._vision_gui_queue.put_nowait(update)
             except queue.Full:
-                self.gui_accounting.record_put_drop(1)
+                with self._queue_lock:
+                    self.gui_accounting.record_put_drop(1)
                 return
-        self.gui_accounting.record_put_success(1)
+        with self._queue_lock:
+            self.gui_accounting.record_put_success(1)
 
     def build_diagnostics(self) -> VisionStreamDiagnostics:
         p50_ms, p95_ms = self._runner.latency_percentiles_ms()
@@ -764,16 +824,19 @@ class P3VisionRuntime:
         )
         bf_summary = self._last_backfill_summary
         with self._queue_lock:
-            data_acc = asdict(self.data_accounting)
-            tracked_acc = asdict(self.tracked_frame_accounting)
-            gui_acc = asdict(self.gui_accounting)
-            disc_acc = asdict(self.discrete_event_accounting)
+            accounts = [replace(account) for account in (
+                self.data_accounting, self.tracked_frame_accounting,
+                self.gui_accounting, self.discrete_event_accounting,
+            )]
             motion_feedback = dict(self._motion_feedback)
             motion_config = {
                 "revision": self._motion_revision,
                 "settings": self._config.discrete.motion_settings(),
                 "applied_after_host_mono_ns": self._motion_applied_after_ns,
             }
+
+            discrete_snapshot = self._discrete_state_machine.snapshot()
+        data_acc, tracked_acc, gui_acc, disc_acc = (asdict(account) for account in accounts)
 
         payload: dict[str, Any] = {
             "platform": self._bundle.platform.value,
@@ -797,7 +860,7 @@ class P3VisionRuntime:
             "discrete_event_accounting": disc_acc,
             "motion_config": motion_config,
             "motion_feedback": motion_feedback,
-            "discrete_snapshot": self._discrete_state_machine.snapshot().to_dict(),
+            "discrete_snapshot": discrete_snapshot.to_dict(),
             "backfill_frames_path": (
                 str(self._backfill_frames_path) if self._backfill_frames_path else None
             ),
@@ -865,6 +928,7 @@ class P3VisionRuntime:
         if packet is None:
             if self._session_active:
                 self._capture_errors += 1
+                time.sleep(0.002)
             else:
                 self._preview_read_failures += 1
                 if self._preview_read_failures >= 10:

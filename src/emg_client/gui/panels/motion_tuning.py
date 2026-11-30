@@ -45,7 +45,8 @@ class MotionTuningPanel(CollapsibleSectionCard):
         fb_header.addStretch(1)
         fb_header.addWidget(self.state_badge)
         fb_layout.addLayout(fb_header)
-        self.feedback = QLabel("启动采集后显示实时生效版本、速度与判定状态。")
+        self._idle_feedback_text = "离散采集自动检测；连续采集中点击“应用参数”开启实时调参反馈。"
+        self.feedback = QLabel(self._idle_feedback_text)
         self.feedback.setWordWrap(True)
         fb_layout.addWidget(self.feedback)
         self.body_layout.addWidget(feedback_card)
@@ -177,6 +178,8 @@ class MotionTuningPanel(CollapsibleSectionCard):
 
     def show_feedback(self, data: dict | None) -> None:
         if not data or not data.get("sample"):
+            self.feedback.setText(self._idle_feedback_text)
+            self.state_badge.set_status("未运行", "neutral")
             return
         sample = data["sample"]
         raw_state = sample["evidence_state"]

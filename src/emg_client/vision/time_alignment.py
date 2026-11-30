@@ -51,6 +51,7 @@ class EmgTimeAnchorBuffer:
         self._lock = threading.Lock()
         self._host_ns: list[int] = []
         self._emg_s: list[float] = []
+        self._start_index = 0
 
     @property
     def max_anchors(self) -> int:
@@ -70,13 +71,14 @@ class EmgTimeAnchorBuffer:
     @property
     def anchor_count(self) -> int:
         with self._lock:
-            return len(self._host_ns)
+            return len(self._host_ns) - self._start_index
 
     def clear(self, *, session_start_host_mono_ns: int | None = None) -> None:
         """Clear all recorded anchors and optionally reset session start reference."""
         with self._lock:
             self._host_ns.clear()
             self._emg_s.clear()
+            self._start_index = 0
             if session_start_host_mono_ns is not None:
                 self._session_start_host_mono_ns = int(session_start_host_mono_ns)
 
@@ -101,17 +103,22 @@ class EmgTimeAnchorBuffer:
             elif t_ns == self._host_ns[-1]:
                 self._emg_s[-1] = emg_s
             else:
-                idx = bisect.bisect_left(self._host_ns, t_ns)
+                idx = bisect.bisect_left(self._host_ns, t_ns, lo=self._start_index)
                 if idx < len(self._host_ns) and self._host_ns[idx] == t_ns:
                     self._emg_s[idx] = emg_s
                 else:
                     self._host_ns.insert(idx, t_ns)
                     self._emg_s.insert(idx, emg_s)
 
-            overflow = len(self._host_ns) - self._max_anchors
+            overflow = len(self._host_ns) - self._start_index - self._max_anchors
             if overflow > 0:
-                del self._host_ns[:overflow]
-                del self._emg_s[:overflow]
+                self._start_index += overflow
+            # Binary search stays O(log A); retire the prefix once per A evictions,
+            # instead of shifting both 8192-entry lists on every incoming anchor.
+            if self._start_index >= self._max_anchors:
+                del self._host_ns[:self._start_index]
+                del self._emg_s[:self._start_index]
+                self._start_index = 0
 
         return anchor
 
@@ -133,16 +140,17 @@ class EmgTimeAnchorBuffer:
         t_ns = int(t_host_mono_ns)
         with self._lock:
             n = len(self._host_ns)
-            if n == 0:
+            first = self._start_index
+            if n == first:
                 return (None, None)
-            if n == 1:
-                only = EmgTimeAnchor(self._host_ns[0], self._emg_s[0])
+            if n - first == 1:
+                only = EmgTimeAnchor(self._host_ns[first], self._emg_s[first])
                 return (only, only)
-            pos = bisect.bisect_right(self._host_ns, t_ns)
-            if pos <= 0:
-                first = EmgTimeAnchor(self._host_ns[0], self._emg_s[0])
-                second = EmgTimeAnchor(self._host_ns[1], self._emg_s[1])
-                return (first, second)
+            pos = bisect.bisect_right(self._host_ns, t_ns, lo=first)
+            if pos <= first:
+                left = EmgTimeAnchor(self._host_ns[first], self._emg_s[first])
+                right = EmgTimeAnchor(self._host_ns[first + 1], self._emg_s[first + 1])
+                return (left, right)
             if pos >= n:
                 prev_a = EmgTimeAnchor(self._host_ns[n - 2], self._emg_s[n - 2])
                 last_a = EmgTimeAnchor(self._host_ns[n - 1], self._emg_s[n - 1])
@@ -156,7 +164,8 @@ class EmgTimeAnchorBuffer:
         t_ns = int(t_host_mono_ns)
         with self._lock:
             n = len(self._host_ns)
-            if n == 0:
+            first = self._start_index
+            if n == first:
                 base_ns = (
                     self._session_start_host_mono_ns
                     if self._session_start_host_mono_ns is not None
@@ -164,16 +173,16 @@ class EmgTimeAnchorBuffer:
                 )
                 return max(0.0, (t_ns - base_ns) * NOMINAL_NS_TO_S_SLOPE)
 
-            if n == 1:
-                t0_ns = self._host_ns[0]
-                emg0_s = self._emg_s[0]
+            if n - first == 1:
+                t0_ns = self._host_ns[first]
+                emg0_s = self._emg_s[first]
                 return max(0.0, emg0_s + (t_ns - t0_ns) * NOMINAL_NS_TO_S_SLOPE)
 
-            pos = bisect.bisect_right(self._host_ns, t_ns)
-            if pos <= 0:
+            pos = bisect.bisect_right(self._host_ns, t_ns, lo=first)
+            if pos <= first:
                 # Left boundary linear extrapolation using first two anchors
-                t0_ns, t1_ns = self._host_ns[0], self._host_ns[1]
-                emg0_s, emg1_s = self._emg_s[0], self._emg_s[1]
+                t0_ns, t1_ns = self._host_ns[first], self._host_ns[first + 1]
+                emg0_s, emg1_s = self._emg_s[first], self._emg_s[first + 1]
                 slope = self._compute_safe_slope(t0_ns, emg0_s, t1_ns, emg1_s)
                 return max(0.0, emg0_s + (t_ns - t0_ns) * slope)
 
@@ -210,8 +219,8 @@ class EmgTimeAnchorBuffer:
     def snapshot_anchors(self) -> list[EmgTimeAnchor]:
         with self._lock:
             return [
-                EmgTimeAnchor(t_host_mono_ns=t_ns, emg_timestamp_s=emg_s)
-                for t_ns, emg_s in zip(self._host_ns, self._emg_s, strict=True)
+                EmgTimeAnchor(t_host_mono_ns=self._host_ns[i], emg_timestamp_s=self._emg_s[i])
+                for i in range(self._start_index, len(self._host_ns))
             ]
 
 

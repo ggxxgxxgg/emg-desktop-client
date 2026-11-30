@@ -795,8 +795,8 @@ def test_spawn_p2_p3_p4_end_to_end_pipeline_session_bundle_creation(
         zip_path = Path(bundle_summary["zip_path"])
         assert zip_path.is_file()
         with zipfile.ZipFile(zip_path, "r") as zf:
+            # Standard continuous capture has no unrequested per-frame tuning trace.
             assert set(zf.namelist()) == {
-                "motion_diagnostics.jsonl",
                 "emg_timing.csv",
                 "alignment_anchors.csv",
                 "vision_timing.csv",
