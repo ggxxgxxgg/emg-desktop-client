@@ -1,0 +1,299 @@
+"""Bounded, DPR-aware waveform raster layers; no history ownership or Qt callbacks."""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING
+
+import numpy as np
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
+
+if TYPE_CHECKING:
+    from emg_client.gui.waveform import EmgWaveformMonitor
+
+
+class WaveformRenderer:
+    """One frame per view. Hover reuses layers beneath the trace, preserving colors."""
+
+    cache_limit_bytes = 64 * 1024 * 1024
+
+    def __init__(self, monitor: EmgWaveformMonitor) -> None:
+        self.monitor = monitor
+        self._frame_key = None
+        self._static_key = None
+        self._layers: dict[str, QPixmap] = {}
+        self._bounds = {}
+        self._style_key = None
+        self.colors: dict[str, QColor] = {}
+        self._fonts: dict[tuple[int, bool | None], QFont] = {}
+        self.font = QFont()
+        self.frame_builds = self.static_builds = self.trace_builds = 0
+        self.cache_hits = 0
+
+    def clear(self) -> None:
+        self._layers.clear()
+        self._frame_key = self._static_key = None
+
+    def stats(self) -> dict[str, int]:
+        return dict(frame_builds=self.frame_builds, static_builds=self.static_builds,
+                    trace_builds=self.trace_builds, cache_hits=self.cache_hits,
+                    cache_bytes=sum(p.width() * p.height() * p.depth() // 8
+                                    for p in self._layers.values()))
+
+    def _style(self) -> None:
+        m = self.monitor
+        # QFont.toString omits hinting preferences; retain the full value snapshot.
+        key = (m._theme, m.font())
+        if key != self._style_key:
+            self.colors = {k: QColor(v) for k, v in m._theme_tokens().items()}
+            self.font = QFont(m.font())
+            self.font.setPointSize(9)
+            self._fonts.clear()
+            self._style_key = key
+
+    def text_font(self, points: int, bold: bool | None = None) -> QFont:
+        self._style()
+        key = (points, bold)
+        if key not in self._fonts:
+            font = QFont(self.monitor.font())
+            font.setPointSize(points)
+            if bold is not None:
+                font.setBold(bold)
+            self._fonts[key] = font
+        return self._fonts[key]
+
+    def _new_layer(self, width: int, height: int, dpr: float) -> QPixmap:
+        result = QPixmap(math.ceil(width * dpr), math.ceil(height * dpr))
+        result.setDevicePixelRatio(dpr)
+        result.fill(Qt.GlobalColor.transparent)
+        return result
+
+    def _painter(self, layer: QPixmap) -> QPainter:
+        p = QPainter(layer)
+        p.setFont(self.font)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        return p
+
+    def draw(self, painter: QPainter, width: int, height: int) -> None:
+        m = self.monitor
+        self._style()
+        painter.setFont(self.font)
+        dpr = painter.device().devicePixelRatioF()
+        view = (width, height, dpr, self._style_key, m.current_unit,
+                m.sample_rate_hz, m._display_mode, m._rectify_mode, m._fixed_scale,
+                tuple(m._channels_to_draw()), m._visible_channels, m._compare_layout,
+                m._per_channel_scale, m._visible_count(), m.pan_offset_samples)
+        key = (id(m.model), m.model.generation, view)
+        # Five surfaces at most. Very large exports use the same drawing path directly.
+        fits = math.ceil(width*dpr) * math.ceil(height*dpr) * 4 * 5 <= self.cache_limit_bytes
+        if not fits:
+            self.clear()
+            self._render(painter, width, height, view, None)
+            self._interaction(painter, width, height, layered=False)
+            return
+        if key != self._frame_key:
+            self._render(painter, width, height, view, dpr)
+            self._frame_key = key
+        else:
+            self.cache_hits += 1
+        painter.drawPixmap(0, 0, self._layers["frame"])
+        self._interaction(painter, width, height, layered=True)
+
+    def _render(self, target, width, height, view, dpr) -> None:
+        m, c = self.monitor, self.colors
+        x, y, w, h = m._plot_geometry(width, height)
+        channels = m._channels_to_draw()
+        minima, maxima, gaps, warmup = m.envelope(int(w), channels=channels)
+        finite = np.isfinite(minima).any() or np.isfinite(maxima).any()
+        bounds, scale = m._compute_layout_bounds(minima, maxima, channels) if finite else ({}, 0)
+        self._bounds = bounds
+        m._last_y_bounds = {ch: (b[0], b[1]) for ch, b in bounds.items()}
+        m._last_bounds_symmetric = all(b[3] for b in bounds.values())
+        m._last_scale_value = scale
+        message = self._message_state() if not finite else None
+        static_key = (view, tuple(bounds.items()), finite, message)
+        cached = dpr is not None
+        static_dirty = not cached or static_key != self._static_key
+        self.frame_builds += 1
+        if cached:
+            # Drop old-size surfaces before allocation so resizing cannot accumulate caches.
+            if static_dirty:
+                self.clear()
+                for name in ("background", "guides", "labels"):
+                    self._layers[name] = self._new_layer(width, height, dpr)
+            for name in ("trace", "frame"):
+                self._layers.pop(name, None)
+                self._layers[name] = self._new_layer(width, height, dpr)
+            bg = self._painter(self._layers["background"]) if static_dirty else None
+            guides = self._painter(self._layers["guides"]) if static_dirty else None
+            labels = self._painter(self._layers["labels"]) if static_dirty else None
+            trace = self._painter(self._layers["trace"])
+        else:
+            bg = guides = labels = trace = target
+        try:
+            if static_dirty:
+                self.static_builds += 1
+                bg.fillRect(0, 0, width, height, c["surface"])
+            if not finite:
+                if static_dirty:
+                    self._message(bg, width, height, message)
+            else:
+                self.trace_builds += 1
+                compare = len(channels) > 1 and (
+                    m._visible_channels is not None or m._compare_layout == "overlay")
+                if static_dirty:
+                    bg.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    bg.setPen(QPen(c["border_subtle"], 1))
+                    bg.setBrush(c["surface_subtle"])
+                    bg.drawRoundedRect(QRectF(x, y, w, h), 10, 10)
+                    bg.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                    m._draw_y_axis_header(labels, x, y, c["text"], c["muted"])
+                inner_y, inner_h = y + 3, max(24., h - 6)
+                if compare and m._compare_layout == "overlay":
+                    self._overlay(guides, trace, labels, x, w, inner_y, inner_h,
+                                  minima, maxima, gaps, warmup, channels, bounds, static_dirty)
+                else:
+                    row_h = max(12., inner_h / len(channels))
+                    for i, ch in enumerate(channels):
+                        top = inner_y + i * row_h
+                        bottom, center = top + row_h, top + row_h/2
+                        half = max(2., row_h * (.42 if len(channels) == 1 else .39))
+                        lo, hi, mid, sym = bounds[ch]
+                        color = m._channel_trace_color(ch, compare, c["signal"])
+                        if static_dirty:
+                            if not cached and m._hovered_channel == ch and len(channels) > 1:
+                                hover = QColor(c["accent_soft"])
+                                hover.setAlpha(145)
+                                bg.fillRect(QRectF(x+2, top, max(1., w-4), row_h), hover)
+                            elif not cached and i % 2 == 1 and len(channels) > 1:
+                                bg.fillRect(QRectF(x+2, top, max(1., w-4), row_h), c["surface"])
+                            self._guides(guides, x, w, center, half, lo, hi, mid, sym,
+                                         len(channels) == 1 or (compare and row_h >= 54),
+                                         len(channels) == 1, len(channels) == 1 or compare)
+                            if i < len(channels)-1:
+                                # The next alternating fill may cover this fractional edge,
+                                # as in the original per-row painter order.
+                                bg.setPen(QPen(c["border_subtle"], 1))
+                                bg.drawLine(QPointF(4, bottom), QPointF(x+w-2, bottom))
+                            if cached:
+                                self._gutter(labels, x, top, bottom, center, len(channels),
+                                             row_h, ch, False, compare, lo, hi, color)
+                        m._draw_markers(trace, x, w, top, bottom, len(minima), gaps,
+                                        warmup, c["warning"])
+                        m._draw_channel_trace(trace, x, w, len(minima), minima[:, ch],
+                            maxima[:, ch], gaps, center, half, lo, hi, color,
+                            smooth=len(channels) == 1 or (compare and row_h >= 40),
+                            fill_alpha=46 if len(channels) == 1 else 36)
+                        if not cached:
+                            self._gutter(labels, x, top, bottom, center, len(channels),
+                                         row_h, ch, m._hovered_channel == ch,
+                                         compare, lo, hi, color)
+                if static_dirty:
+                    m._draw_time_axis(labels, x, y+h, w, m._visible_count(),
+                                      c["muted"], c["text"])
+        finally:
+            if cached:
+                for p in (bg, guides, labels, trace):
+                    if p is not None:
+                        p.end()
+        if cached:
+            p = self._painter(self._layers["frame"])
+            p.drawPixmap(0, 0, self._layers["background"])
+            if len(channels) > 1 and m._compare_layout != "overlay" and finite:
+                row_h = max(12., max(24., h-6) / len(channels))
+                for i in range(1, len(channels), 2):
+                    p.fillRect(QRectF(x+2, y+3+i*row_h, max(1., w-4), row_h), c["surface"])
+                    if i < len(channels)-1:
+                        p.setPen(QPen(c["border_subtle"], 1))
+                        bottom = y+3+(i+1)*row_h
+                        p.drawLine(QPointF(4, bottom), QPointF(x+w-2, bottom))
+            for name in ("guides", "trace", "labels"):
+                p.drawPixmap(0, 0, self._layers[name])
+            p.end()
+            self._static_key = static_key
+
+    def _guides(self, p, x, w, center, half, lo, hi, mid, sym, quarters, badge, strong):
+        c = self.colors
+        self.monitor._draw_guides(p, x, w, center, half, lo, hi, mid, sym,
+            show_quarters=quarters, show_mid_badge=badge, strong_zero=strong,
+            grid_color=c["border_subtle"], surface_color=c["surface"],
+            text_color=c["text"], muted_color=c["muted"])
+
+    def _gutter(self, p, x, top, bottom, center, rows, row_h, ch, hover, compare, lo, hi, color):
+        c = self.colors
+        self.monitor._draw_gutter_labels(p, x, top, bottom, center, rows, row_h,
+            ch, hover, compare, lo, hi, color, c["accent"], c["accent_soft"],
+            c["border_subtle"], c["surface"], c["text"], c["muted"])
+
+    def _overlay(self, guides, trace, labels, x, w, y, h, minima, maxima, gaps,
+                 warmup, channels, bounds, static_dirty):
+        m, c = self.monitor, self.colors
+        lo, hi, mid, sym = bounds[channels[0]]
+        center, half = y + h/2, max(2., h*.42)
+        if static_dirty:
+            self._guides(guides, x, w, center, half, lo, hi, mid, sym, True, False, True)
+        m._draw_markers(trace, x, w, y, y+h, len(minima), gaps, warmup, c["warning"])
+        for ch in channels:
+            m._draw_channel_trace(trace, x, w, len(minima), minima[:, ch], maxima[:, ch],
+                gaps, center, half, lo, hi, m._channel_trace_color(ch, True, c["text"]),
+                smooth=True, fill_alpha=24)
+        if static_dirty:
+            m._draw_overlay_labels(labels, x, w, y, h, channels,
+                lo, hi, c["surface"], c["text"], c["muted"], c["accent"], c["accent_soft"])
+
+    def _message_state(self):
+        m = self.monitor
+        if not m.sample_count:
+            return "empty"
+        end = m.sample_count - m.pan_offset_samples
+        start = max(0, end - m._visible_count())
+        missing = m.display_mode == "filtered" and not any(
+            np.isfinite(m._filtered[span]).any() for span, _ in m.model.spans(start, end))
+        return "missing" if missing else "warmup"
+
+    def _message(self, p, width, height, state):
+        m, c = self.monitor, self.colors
+        if state == "empty":
+            title, subtitle, color = ("等待 EMG 波形数据",
+                "连接 Mock 或蓝牙腕带并点击“开始采集”后，在此展示 16 通道实时信号。", c["text"])
+        else:
+            missing = state == "missing"
+            title = "滤波数据等待中" if missing else "滤波预热中（暂不绘制伪平线）"
+            subtitle = ("当前仅收到原始通道样本；可切换上方“显示 -> 原始波形”查看。" if missing else
+                        "可切换“原始波形”核对未滤波信号，预热完成后自动恢复滤波曲线。")
+            color = c["text"] if missing else c["warning"]
+        m._draw_message(p, width, height, c["border"], c["surface_subtle"], color,
+                        c["muted"], title, subtitle)
+
+    def _interaction(self, p, width, height, *, layered):
+        m, c = self.monitor, self.colors
+        if not self._bounds:
+            return
+        x, y, w, h = m._plot_geometry(width, height)
+        channels = m._channels_to_draw()
+        ch = m._hovered_channel
+        p.setFont(self.font)
+        if layered and ch in channels and len(channels) > 1 and m._compare_layout != "overlay":
+            row_h = max(12., max(24., h-6) / len(channels))
+            top = y + 3 + channels.index(ch)*row_h
+            p.save()
+            p.setClipRect(QRectF(0, top, width, row_h))
+            p.drawPixmap(0, 0, self._layers["background"])
+            color = QColor(c["accent_soft"])
+            color.setAlpha(145)
+            p.fillRect(QRectF(x+2, top, max(1., w-4), row_h), color)
+            if channels.index(ch) < len(channels)-1:
+                p.setPen(QPen(c["border_subtle"], 1))
+                p.drawLine(QPointF(4, top+row_h), QPointF(x+w-2, top+row_h))
+            for name in ("guides", "trace"):
+                p.drawPixmap(0, 0, self._layers[name])
+            compare = m._visible_channels is not None
+            lo, hi, _, _ = self._bounds[ch]
+            self._gutter(p, x, top, top+row_h, top+row_h/2, len(channels), row_h,
+                         ch, True, compare, lo, hi,
+                         m._channel_trace_color(ch, compare, c["signal"]))
+            p.restore()
+        if m.is_scrubbing:
+            m._draw_scrub_hud(p, x, y, w, h, m._visible_count(),
+                              c["accent"], c["surface"], c["text"])

@@ -5,10 +5,11 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Sequence
+from functools import lru_cache
 
 import numpy as np
 from PySide6.QtCore import QLineF, QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen, QPolygonF, QWheelEvent
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPolygonF, QWheelEvent
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
 from emg_client.emg.contracts import BleConstants, EmgBatch
 from emg_client.gui.theme import get_theme_tokens
 from emg_client.gui.waveform_model import EmgRingBufferModel
+from emg_client.gui.waveform_render import WaveformRenderer
 
 _LEFT_GUTTER_PX = 86
 _RIGHT_PAD_PX = 12
@@ -128,6 +130,15 @@ def _format_scale(value: float, unit: str) -> str:
     return f"±{value:.2f} {unit}"
 
 
+@lru_cache(maxsize=128)
+def _pen_for(rgba: int, width: float, style: Qt.PenStyle) -> QPen:
+    return QPen(QColor.fromRgba(rgba), width, style)
+
+
+def _pen(color: QColor, width: float, style: Qt.PenStyle = Qt.PenStyle.SolidLine) -> QPen:
+    return _pen_for(color.rgba(), width, style)
+
+
 class EmgWaveformMonitor(QWidget):
     """Display a rolling raw or filtered waveform without dropping narrow peaks."""
 
@@ -189,6 +200,9 @@ class EmgWaveformMonitor(QWidget):
         self.last_paint_duration_ms = 0.0
         self.last_paint_sample_count = 0
         self._dirty = True
+        self._render_enabled = True
+        self._meta_dirty = True
+        self._renderer = WaveformRenderer(self)
 
         self.mode_combo = QComboBox(self)
         self.mode_combo.setAccessibleName("波形信号类型")
@@ -342,8 +356,12 @@ class EmgWaveformMonitor(QWidget):
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.setInterval(max(1, round(1000 / self.refresh_hz)))
+        self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._paint_if_needed)
-        self._timer.start()
+        self._meta_timer = QTimer(self)
+        self._meta_timer.setSingleShot(True)
+        self._meta_timer.setInterval(80)
+        self._meta_timer.timeout.connect(self._refresh_meta_if_needed)
         self._refresh_processing_label()
         self._attach_history()
 
@@ -419,6 +437,7 @@ class EmgWaveformMonitor(QWidget):
         ):
             signal.disconnect(slot)
         self.stop()
+        self._renderer.clear()
 
     @property
     def display_mode(self) -> str:
@@ -467,7 +486,7 @@ class EmgWaveformMonitor(QWidget):
         if normalized != self._signal_normalized:
             self._signal_normalized = normalized
             self._last_y_bounds.clear()
-            self._dirty = True
+            self._request_repaint()
             self._refresh_meta_labels()
             self._refresh_processing_label()
             self.processing_changed.emit(self._rectify_mode, self._signal_normalized)
@@ -479,6 +498,7 @@ class EmgWaveformMonitor(QWidget):
         self._last_y_bounds.clear()
         self._refresh_processing_label()
         self._refresh_meta_labels()
+        self._request_repaint()
         self.processing_changed.emit(self._rectify_mode, self._signal_normalized)
 
     def _refresh_processing_label(self) -> None:
@@ -506,16 +526,40 @@ class EmgWaveformMonitor(QWidget):
             self._acquisition_active = active
             self.acquisition_active_changed.emit(active)
             self._refresh_meta_labels()
-            self._dirty = True
+            self._request_repaint()
 
     def start(self) -> None:
-        """Start the paint timer after a host pauses or hides the monitor."""
-        if not self._timer.isActive():
-            self._timer.start()
+        """Resume demand-driven rendering, independently of history production."""
+        self._render_enabled = True
+        self._request_repaint()
 
     def stop(self) -> None:
-        """Stop the GUI timer without affecting sample acquisition."""
+        """Stop both view timers without affecting the shared model or acquisition."""
+        self._render_enabled = False
         self._timer.stop()
+        self._meta_timer.stop()
+
+    def _request_repaint(self) -> None:
+        self._dirty = True
+        if self._render_enabled and self.isVisible():
+            if not self._timer.isActive():
+                self._timer.start()
+            if self._meta_dirty and not self._meta_timer.isActive():
+                self._meta_timer.start()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._request_repaint()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._timer.stop()
+        self._meta_timer.stop()
+        super().hideEvent(event)
+
+    @Slot()
+    def _refresh_meta_if_needed(self) -> None:
+        if self._meta_dirty and self.isVisible() and self._render_enabled:
+            self._refresh_meta_labels()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -596,8 +640,7 @@ class EmgWaveformMonitor(QWidget):
         was_active = self._scrub_active
         self._scrub_active = True
         self._refresh_meta_labels()
-        self._dirty = True
-        self.canvas.update()
+        self._request_repaint()
         if not was_active:
             self.scrub_state_changed.emit(True)
 
@@ -605,8 +648,7 @@ class EmgWaveformMonitor(QWidget):
         new_val = None if cursor_frac is None else min(1.0, max(0.0, float(cursor_frac)))
         if new_val != self._scrub_cursor_frac:
             self._scrub_cursor_frac = new_val
-            self._dirty = True
-            self.canvas.update()
+            self._request_repaint()
 
     def set_pan_offset(self, offset_samples: int) -> int:
         """Shift the displayed history window backward by `offset_samples` from latest."""
@@ -614,8 +656,7 @@ class EmgWaveformMonitor(QWidget):
         if clamped != self._pan_offset_samples:
             self._pan_offset_samples = clamped
             self._refresh_meta_labels()
-            self._dirty = True
-            self.canvas.update()
+            self._request_repaint()
         return self._pan_offset_samples
 
     def end_scrub(self, *, emit_signal: bool = True) -> None:
@@ -632,8 +673,7 @@ class EmgWaveformMonitor(QWidget):
         self._scrub_cursor_frac = None
         if changed:
             self._refresh_meta_labels()
-            self._dirty = True
-            self.canvas.update()
+            self._request_repaint()
         if emit_signal and was_active:
             self.scrub_state_changed.emit(False)
 
@@ -678,8 +718,7 @@ class EmgWaveformMonitor(QWidget):
     @Slot(int)
     def _history_sample_rate_changed(self, _sample_rate_hz: int) -> None:
         self._refresh_meta_labels()
-        self._dirty = True
-        self.canvas.update()
+        self._request_repaint()
         self.sample_rate_changed.emit(self.sample_rate_hz)
 
     def set_display_mode(self, mode: str) -> None:
@@ -694,8 +733,7 @@ class EmgWaveformMonitor(QWidget):
         if self._count > 0:
             self.display_y_bounds()
         self._refresh_meta_labels()
-        self._dirty = True
-        self.canvas.update()
+        self._request_repaint()
 
     def set_view_seconds(self, seconds: float | None) -> None:
         if seconds is None or float(seconds) >= self.history_seconds - 1e-6:
@@ -716,9 +754,8 @@ class EmgWaveformMonitor(QWidget):
             with QSignalBlocker(self.window_combo):
                 self.window_combo.setCurrentIndex(idx)
         self._refresh_meta_labels()
-        self._dirty = True
+        self._request_repaint()
         self.view_seconds_changed.emit(self._view_seconds)
-        self.canvas.update()
 
     def set_fixed_scale(self, scale: float | None) -> None:
         self._fixed_scale = None if scale is None else max(1e-6, float(scale))
@@ -731,7 +768,7 @@ class EmgWaveformMonitor(QWidget):
                 if idx >= 0:
                     self.scale_combo.setCurrentIndex(idx)
         self._refresh_meta_labels()
-        self._dirty = True
+        self._request_repaint()
 
     def set_focused_channel(self, channel: int | None) -> None:
         if channel is not None and not (0 <= channel < self.channels):
@@ -751,8 +788,7 @@ class EmgWaveformMonitor(QWidget):
         self._refresh_hint_visibility()
         self._refresh_meta_labels()
         self.channel_focus_changed.emit(channel)
-        self._dirty = True
-        self.canvas.update()
+        self._request_repaint()
 
     def set_visible_channels(self, channels: Sequence[int] | None) -> None:
         """Display a custom channel subset (for comparison) or None for default view."""
@@ -777,8 +813,7 @@ class EmgWaveformMonitor(QWidget):
         self._refresh_hint_visibility()
         self._refresh_meta_labels()
         self.visible_channels_changed.emit(self._visible_channels)
-        self._dirty = True
-        self.canvas.update()
+        self._request_repaint()
 
     def set_compare_layout(self, layout: str) -> None:
         """Switch multi-channel comparison layout between 'stacked' and 'overlay'."""
@@ -788,8 +823,7 @@ class EmgWaveformMonitor(QWidget):
             self._compare_layout = layout
             self._refresh_meta_labels()
             self.compare_layout_changed.emit(layout)
-            self._dirty = True
-            self.canvas.update()
+            self._request_repaint()
 
     def set_per_channel_scale(self, enabled: bool) -> None:
         """Toggle independent per-lane vertical scaling in stacked comparison mode."""
@@ -798,8 +832,7 @@ class EmgWaveformMonitor(QWidget):
             self._per_channel_scale = enabled
             self._refresh_meta_labels()
             self.per_channel_scale_changed.emit(enabled)
-            self._dirty = True
-            self.canvas.update()
+            self._request_repaint()
 
     def _channels_to_draw(self) -> list[int]:
         if self._focused_channel is not None:
@@ -831,8 +864,7 @@ class EmgWaveformMonitor(QWidget):
         self.set_visible_channels(source._visible_channels)
         self.set_focused_channel(source._focused_channel)
         self._refresh_meta_labels()
-        self._dirty = True
-        self.canvas.update()
+        self._request_repaint()
 
     def _mode_changed(self, index: int) -> None:
         self._display_mode = str(self.mode_combo.itemData(index))
@@ -841,8 +873,7 @@ class EmgWaveformMonitor(QWidget):
             self.display_y_bounds()
         self._refresh_processing_label()
         self._refresh_meta_labels()
-        self._dirty = True
-        self.canvas.update()
+        self._request_repaint()
 
     def _window_changed(self, index: int) -> None:
         self.set_view_seconds(self.window_combo.itemData(index))
@@ -867,8 +898,8 @@ class EmgWaveformMonitor(QWidget):
             self._pan_offset_samples = min(
                 self._max_pan_offset(), self._pan_offset_samples + size
             )
-        self._refresh_meta_labels()
-        self._dirty = True
+        self._meta_dirty = True
+        self._request_repaint()
         self.batch_appended.emit(batch, int(warmup_samples))
 
     def clear(self) -> None:
@@ -885,14 +916,17 @@ class EmgWaveformMonitor(QWidget):
         self._pan_offset_samples = 0
         self._scrub_window_samples = None
         self._scrub_cursor_frac = None
-        self._dirty = True
+        self._request_repaint()
         self._refresh_meta_labels()
-        self.canvas.update()
         if was_scrubbing:
             self.scrub_state_changed.emit(False)
         self.cleared.emit()
 
     def _refresh_meta_labels(self) -> None:
+        # Never called from paint: explicit controls refresh immediately, batches at 12.5Hz.
+        self._meta_dirty = False
+        if self._count:
+            self.display_y_bounds()
         if not self._count:
             self.sample_label.setText("等待 EMG 数据")
             self.scale_label.setText(f"单位 {self.current_unit}")
@@ -1093,228 +1127,21 @@ class EmgWaveformMonitor(QWidget):
         start = max(0, end - keep)
         return self.model.decimator.envelope(start, end, width, self._display_mode, channels)
 
+    @Slot()
     def _paint_if_needed(self) -> None:
-        if self._dirty:
+        if self._dirty and self.isVisible() and self._render_enabled:
             self._dirty = False
             self.canvas.update()
 
     def set_theme(self, theme: str) -> None:
         self._theme = "dark" if theme == "dark" else "light"
-        self._dirty = True
-        self.canvas.update()
+        self._request_repaint()
 
     def _theme_tokens(self) -> dict[str, str]:
         return get_theme_tokens(self._theme)
 
     def _draw(self, painter: QPainter, width: int, height: int) -> None:
-        tokens = self._theme_tokens()
-        bg = QColor(tokens["surface_subtle"])
-        surface = QColor(tokens["surface"])
-        border = QColor(tokens["border"])
-        grid_color = QColor(tokens["border_subtle"])
-        text_color = QColor(tokens["text"])
-        muted_color = QColor(tokens["muted"])
-        wave = QColor(tokens["signal"])
-        warning_color = QColor(tokens["warning"])
-        accent_color = QColor(tokens["accent"])
-        accent_soft = QColor(tokens["accent_soft"])
-
-        painter.fillRect(0, 0, width, height, surface)
-
-        if not self._count:
-            self._draw_message(
-                painter,
-                width,
-                height,
-                border,
-                bg,
-                text_color,
-                muted_color,
-                "等待 EMG 波形数据",
-                "连接 Mock 或蓝牙腕带并点击“开始采集”后，在此展示 16 通道实时信号。",
-            )
-            return
-
-        plot_x0, plot_y0, plot_w, plot_h = self._plot_geometry(width, height)
-        channels_to_draw = self._channels_to_draw()
-        minima, maxima, gaps, warmup_bins = self.envelope(int(plot_w), channels=channels_to_draw)
-        bins = minima.shape[0]
-        if not np.isfinite(minima).any() and not np.isfinite(maxima).any():
-            end = self._count - self._clamped_pan_offset(self._visible_count())
-            start = max(0, end - self._visible_count())
-            missing_filtered = self._display_mode == "filtered" and not any(
-                np.isfinite(self._filtered[span]).any()
-                for span, _offset in self.model.spans(start, end)
-            )
-            self._draw_message(
-                painter,
-                width,
-                height,
-                border,
-                bg,
-                text_color if missing_filtered else warning_color,
-                muted_color,
-                "滤波数据等待中" if missing_filtered else "滤波预热中（暂不绘制伪平线）",
-                "当前仅收到原始通道样本；可切换上方“显示 -> 原始波形”查看。"
-                if missing_filtered else
-                "可切换“原始波形”核对未滤波信号，预热完成后自动恢复滤波曲线。",
-            )
-            return
-
-        channels_to_draw = self._channels_to_draw()
-        is_compare_multi = len(channels_to_draw) > 1 and (
-            self._visible_channels is not None or self._compare_layout == "overlay"
-        )
-        bounds_map, rep_scale = self._compute_layout_bounds(minima, maxima, channels_to_draw)
-        self._last_y_bounds = {k: (v[0], v[1]) for k, v in bounds_map.items()}
-        self._last_bounds_symmetric = all(v[3] for v in bounds_map.values())
-        if abs(rep_scale - self._last_scale_value) > 1e-6 or not self._scrub_active:
-            self._last_scale_value = rep_scale
-            self._refresh_meta_labels()
-
-        # Draw dedicated gutter and rounded plot container so channel labels stay legible.
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(QPen(grid_color, 1))
-        painter.setBrush(bg)
-        painter.drawRoundedRect(QRectF(plot_x0, plot_y0, plot_w, plot_h), 10, 10)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-
-        inner_y0 = plot_y0 + 3.0
-        inner_h = max(24.0, plot_h - 6.0)
-        font = QFont(self.font())
-        font.setPointSize(9)
-        painter.setFont(font)
-        self._draw_y_axis_header(painter, plot_x0, plot_y0, text_color, muted_color)
-
-        if is_compare_multi and self._compare_layout == "overlay":
-            self._draw_overlay_compare(
-                painter,
-                plot_x0,
-                plot_w,
-                inner_y0,
-                inner_h,
-                minima,
-                maxima,
-                gaps,
-                warmup_bins,
-                channels_to_draw,
-                bounds_map,
-                grid_color,
-                surface,
-                text_color,
-                muted_color,
-                warning_color,
-                accent_color,
-                accent_soft,
-            )
-        else:
-            row_count = len(channels_to_draw)
-            row_height = max(12.0, inner_h / row_count)
-            for idx, channel in enumerate(channels_to_draw):
-                top = inner_y0 + idx * row_height
-                bottom = top + row_height
-                center = (top + bottom) / 2.0
-                half_height = max(2.0, row_height * (0.42 if row_count == 1 else 0.39))
-                y_low, y_high, y_mid_val, is_sym = bounds_map[channel]
-                hovered = row_count > 1 and self._hovered_channel == channel
-                trace_color = self._channel_trace_color(channel, is_compare_multi, wave)
-
-                if hovered:
-                    hover_bg = QColor(accent_soft)
-                    hover_bg.setAlpha(145)
-                    painter.fillRect(
-                        QRectF(plot_x0 + 2, top, max(1.0, plot_w - 4), row_height), hover_bg
-                    )
-                elif idx % 2 == 1 and row_count > 1:
-                    painter.fillRect(
-                        QRectF(plot_x0 + 2, top, max(1.0, plot_w - 4), row_height), surface
-                    )
-
-                self._draw_guides(
-                    painter,
-                    plot_x0,
-                    plot_w,
-                    center,
-                    half_height,
-                    y_low,
-                    y_high,
-                    y_mid_val,
-                    is_sym,
-                    show_quarters=(row_count == 1 or (is_compare_multi and row_height >= 54)),
-                    show_mid_badge=(row_count == 1),
-                    strong_zero=(row_count == 1 or is_compare_multi),
-                    grid_color=grid_color,
-                    surface_color=surface,
-                    text_color=text_color,
-                    muted_color=muted_color,
-                )
-
-                if idx < row_count - 1:
-                    painter.setPen(QPen(grid_color, 1))
-                    painter.drawLine(QPointF(4, bottom), QPointF(plot_x0 + plot_w - 2, bottom))
-
-                self._draw_markers(
-                    painter, plot_x0, plot_w, top, bottom, bins, gaps, warmup_bins, warning_color
-                )
-
-                smooth = row_count == 1 or (is_compare_multi and row_height >= 40)
-                self._draw_channel_trace(
-                    painter,
-                    plot_x0,
-                    plot_w,
-                    bins,
-                    minima[:, channel],
-                    maxima[:, channel],
-                    gaps,
-                    center,
-                    half_height,
-                    y_low,
-                    y_high,
-                    trace_color,
-                    smooth=smooth,
-                    fill_alpha=46 if row_count == 1 else 36,
-                )
-
-                self._draw_gutter_labels(
-                    painter,
-                    plot_x0,
-                    top,
-                    bottom,
-                    center,
-                    row_count,
-                    row_height,
-                    channel,
-                    hovered,
-                    is_compare_multi,
-                    y_low,
-                    y_high,
-                    trace_color,
-                    accent_color,
-                    accent_soft,
-                    grid_color,
-                    surface,
-                    text_color,
-                    muted_color,
-                )
-
-        if self._scrub_active:
-            self._draw_scrub_hud(
-                painter,
-                plot_x0,
-                plot_y0,
-                plot_w,
-                plot_h,
-                self._visible_count(),
-                accent_color,
-                surface,
-                text_color,
-            )
-
-        # Bottom time axis
-        self._draw_time_axis(
-            painter, plot_x0, plot_y0 + plot_h, plot_w, self._visible_count(),
-            muted_color, text_color,
-        )
+        self._renderer.draw(painter, width, height)
 
     def _channel_trace_color(
         self, channel: int, is_compare_multi: bool, default_wave: QColor
@@ -1360,7 +1187,7 @@ class EmgWaveformMonitor(QWidget):
         text_color: QColor,
         muted_color: QColor,
     ) -> None:
-        painter.setPen(QPen(grid_color, 1, Qt.PenStyle.DotLine))
+        painter.setPen(_pen(grid_color, 1, Qt.PenStyle.DotLine))
         painter.drawLine(QPointF(plot_x0 + 2, center), QPointF(plot_x0 + plot_w - 2, center))
         if show_quarters:
             for factor in (-0.5, 0.5):
@@ -1376,7 +1203,7 @@ class EmgWaveformMonitor(QWidget):
             y_zero = center - zero_norm * half_height
             zero_color = QColor(text_color if strong_zero else muted_color)
             zero_color.setAlpha(140 if strong_zero else 105)
-            painter.setPen(QPen(zero_color, 1.15 if strong_zero else 1.0, Qt.PenStyle.DashLine))
+            painter.setPen(_pen(zero_color, 1.15 if strong_zero else 1.0, Qt.PenStyle.DashLine))
             painter.drawLine(
                 QPointF(plot_x0 + 2, y_zero), QPointF(plot_x0 + plot_w - 2, y_zero)
             )
@@ -1386,7 +1213,7 @@ class EmgWaveformMonitor(QWidget):
             badge_bg = QColor(surface_color)
             badge_bg.setAlpha(224)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setPen(QPen(grid_color, 1))
+            painter.setPen(_pen(grid_color, 1))
             painter.setBrush(badge_bg)
             painter.drawRoundedRect(badge_rect, 4, 4)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -1409,13 +1236,13 @@ class EmgWaveformMonitor(QWidget):
         if self._display_mode == "filtered" and warmup_bins.any():
             marker = QColor(warning_color)
             marker.setAlpha(150)
-            painter.setPen(QPen(marker, 2.5))
+            painter.setPen(_pen(marker, 2.5))
             for bin_index in np.flatnonzero(warmup_bins):
                 x0 = plot_x0 + bin_index * plot_w / bins
                 x1 = plot_x0 + (bin_index + 1) * plot_w / bins
                 painter.drawLine(QPointF(x0, top + 3), QPointF(max(x0 + 1.0, x1), top + 3))
         if gaps.any():
-            painter.setPen(QPen(warning_color, 1.0, Qt.PenStyle.DashLine))
+            painter.setPen(_pen(warning_color, 1.0, Qt.PenStyle.DashLine))
             for bin_index in np.flatnonzero(gaps):
                 gx = plot_x0 + bin_index * plot_w / bins
                 painter.drawLine(QPointF(gx, top + 1), QPointF(gx, bottom - 1))
@@ -1470,7 +1297,7 @@ class EmgWaveformMonitor(QWidget):
                     painter.drawPolygon(QPolygonF(top_pts + bot_pts[::-1]))
                 if px_per_bin >= 2.0:
                     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                painter.setPen(QPen(wave, 1.45 if px_per_bin >= 2.0 else 1.15))
+                painter.setPen(_pen(wave, 1.45 if px_per_bin >= 2.0 else 1.15))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 if len(top_pts) == 1:
                     if is_single_sample_bins:
@@ -1496,7 +1323,7 @@ class EmgWaveformMonitor(QWidget):
                     hi[1:] = np.minimum(hi[1:], y_min[:-1])
                     lo[1:] = np.maximum(lo[1:], y_max[:-1])
                 lo = np.maximum(lo, hi + 0.6)
-                painter.setPen(QPen(wave, 1))
+                painter.setPen(_pen(wave, 1))
                 painter.drawLines(
                     [
                         QLineF(float(x), float(ya), float(x), float(yb))
@@ -1528,7 +1355,7 @@ class EmgWaveformMonitor(QWidget):
             y_half_val = max(1e-9, 0.5 * (y_high - y_low))
             y_zero = center - ((0.0 - y_mid_val) / y_half_val) * half_height
 
-        painter.setPen(QPen(muted_color, 1))
+        painter.setPen(_pen(muted_color, 1))
         painter.drawLine(QPointF(plot_x0 - 4, y_top_tick), QPointF(plot_x0, y_top_tick))
         painter.setPen(muted_color)
         painter.drawText(
@@ -1538,7 +1365,7 @@ class EmgWaveformMonitor(QWidget):
         )
         show_bot_label = y_zero is None or abs(y_zero - y_bot_tick) >= 13.0
         if show_bot_label:
-            painter.setPen(QPen(muted_color, 1))
+            painter.setPen(_pen(muted_color, 1))
             painter.drawLine(QPointF(plot_x0 - 4, y_bot_tick), QPointF(plot_x0, y_bot_tick))
             painter.drawText(
                 QRectF(tick_x0, min(bottom - 16, y_bot_tick - 8), tick_w, 16),
@@ -1546,7 +1373,7 @@ class EmgWaveformMonitor(QWidget):
                 _format_axis_value(y_low, unit),
             )
         if y_zero is not None and abs(y_zero - y_top_tick) >= 13.0:
-            painter.setPen(QPen(text_color, 1))
+            painter.setPen(_pen(text_color, 1))
             painter.drawLine(QPointF(plot_x0 - 4, y_zero), QPointF(plot_x0, y_zero))
             painter.drawText(
                 QRectF(tick_x0, min(bottom - 16, y_zero - 8), tick_w, 16),
@@ -1600,7 +1427,7 @@ class EmgWaveformMonitor(QWidget):
         if is_compare_multi:
             chip_fill.setAlpha(32)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(QPen(chip_border, 1))
+        painter.setPen(_pen(chip_border, 1))
         painter.setBrush(chip_fill)
         painter.drawRoundedRect(chip_rect, 5, 5)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -1622,81 +1449,16 @@ class EmgWaveformMonitor(QWidget):
                 muted_color,
             )
 
-    def _draw_overlay_compare(
-        self,
-        painter: QPainter,
-        plot_x0: float,
-        plot_w: float,
-        inner_y0: float,
-        inner_h: float,
-        minima: np.ndarray,
-        maxima: np.ndarray,
-        gaps: np.ndarray,
-        warmup_bins: np.ndarray,
-        channels_to_draw: list[int],
-        bounds_map: dict[int, tuple[float, float, float, bool]],
-        grid_color: QColor,
-        surface: QColor,
-        text_color: QColor,
-        muted_color: QColor,
-        warning_color: QColor,
-        accent_color: QColor,
-        accent_soft: QColor,
+    def _draw_overlay_labels(
+        self, painter: QPainter, plot_x0: float, plot_w: float, inner_y0: float,
+        inner_h: float, channels_to_draw: list[int], y_low: float, y_high: float,
+        surface: QColor, text_color: QColor, muted_color: QColor,
+        accent_color: QColor, accent_soft: QColor,
     ) -> None:
         top = inner_y0
         bottom = top + inner_h
         center = (top + bottom) / 2.0
         half_height = max(2.0, inner_h * 0.42)
-        y_low, y_high, y_mid_val, is_sym = bounds_map[channels_to_draw[0]]
-
-        self._draw_guides(
-            painter,
-            plot_x0,
-            plot_w,
-            center,
-            half_height,
-            y_low,
-            y_high,
-            y_mid_val,
-            is_sym,
-            show_quarters=True,
-            show_mid_badge=False,
-            strong_zero=True,
-            grid_color=grid_color,
-            surface_color=surface,
-            text_color=text_color,
-            muted_color=muted_color,
-        )
-        self._draw_markers(
-            painter,
-            plot_x0,
-            plot_w,
-            top,
-            bottom,
-            minima.shape[0],
-            gaps,
-            warmup_bins,
-            warning_color,
-        )
-
-        for ch in channels_to_draw:
-            trace_color = self._channel_trace_color(ch, True, text_color)
-            self._draw_channel_trace(
-                painter,
-                plot_x0,
-                plot_w,
-                minima.shape[0],
-                minima[:, ch],
-                maxima[:, ch],
-                gaps,
-                center,
-                half_height,
-                y_low,
-                y_high,
-                trace_color,
-                smooth=True,
-                fill_alpha=24,
-            )
 
         # Gutter summary pill + shared numeric bounds & zero tick
         chip_w = min(40.0, max(28.0, plot_x0 - 46.0)) if plot_x0 >= 76.0 else (
@@ -1704,7 +1466,7 @@ class EmgWaveformMonitor(QWidget):
         )
         chip_rect = QRectF(3.0, center - 12.0, chip_w, 24.0)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(QPen(accent_color, 1))
+        painter.setPen(_pen(accent_color, 1))
         painter.setBrush(accent_soft)
         painter.drawRoundedRect(chip_rect, 5, 5)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -1740,7 +1502,7 @@ class EmgWaveformMonitor(QWidget):
             pill_bg = QColor(surface)
             pill_bg.setAlpha(220)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setPen(QPen(trace_color, 1))
+            painter.setPen(_pen(trace_color, 1))
             painter.setBrush(pill_bg)
             painter.drawRoundedRect(pill, 4, 4)
             painter.setPen(Qt.PenStyle.NoPen)
@@ -1771,7 +1533,7 @@ class EmgWaveformMonitor(QWidget):
             cx = plot_x0 + self._scrub_cursor_frac * plot_w
             guide = QColor(accent_color)
             guide.setAlpha(155)
-            painter.setPen(QPen(guide, 1.2, Qt.PenStyle.DashLine))
+            painter.setPen(_pen(guide, 1.2, Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(cx, plot_y0 + 3), QPointF(cx, plot_y0 + plot_h - 3))
 
         offset = self._clamped_pan_offset(visible_samples)
@@ -1788,7 +1550,7 @@ class EmgWaveformMonitor(QWidget):
         bg = QColor(surface)
         bg.setAlpha(232)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(QPen(accent_color, 1))
+        painter.setPen(_pen(accent_color, 1))
         painter.setBrush(bg)
         painter.drawRoundedRect(hud_rect, 6, 6)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -1809,14 +1571,13 @@ class EmgWaveformMonitor(QWidget):
         offset_samples = self._clamped_pan_offset(visible_samples)
         offset_s = offset_samples / max(1, self.sample_rate_hz)
         sub_second = span_s < 1.0 - 1e-6 and offset_s < 1.0 - 1e-6
-        font = QFont(self.font())
-        font.setPointSize(9)
+        font = self._renderer.text_font(9)
         painter.setFont(font)
         ticks = 4 if plot_w >= 260 else 2
         for i in range(ticks + 1):
             frac = i / ticks
             tx = x0 + frac * plot_w
-            painter.setPen(QPen(muted_color, 1))
+            painter.setPen(_pen(muted_color, 1))
             painter.drawLine(QPointF(tx, axis_y), QPointF(tx, axis_y + 4))
             rel_s = -(1.0 - frac) * span_s - offset_s
             if sub_second:
@@ -1861,13 +1622,11 @@ class EmgWaveformMonitor(QWidget):
         subtitle: str,
     ) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(QPen(border_color, 1))
+        painter.setPen(_pen(border_color, 1))
         painter.setBrush(card_bg)
         painter.drawRoundedRect(QRectF(4, 4, max(20, width - 8), max(20, height - 8)), 12, 12)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        title_font = QFont(self.font())
-        title_font.setPointSize(11)
-        title_font.setBold(True)
+        title_font = self._renderer.text_font(11, True)
         painter.setFont(title_font)
         painter.setPen(title_color)
         painter.drawText(
@@ -1875,8 +1634,7 @@ class EmgWaveformMonitor(QWidget):
             Qt.AlignmentFlag.AlignCenter,
             title,
         )
-        sub_font = QFont(self.font())
-        sub_font.setPointSize(9)
+        sub_font = self._renderer.text_font(9)
         painter.setFont(sub_font)
         painter.setPen(muted_color)
         painter.drawText(
@@ -1894,6 +1652,7 @@ class _WaveformCanvas(QWidget):
         self._scrub_drag_active = False
         self._drag_start_x = 0.0
         self._drag_start_offset = 0
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.setMinimumHeight(200)
         self.setMouseTracking(True)
         self.setToolTip(
@@ -1952,7 +1711,7 @@ class _WaveformCanvas(QWidget):
             new_hover = row if (row is not None and can_row_hover) else None
             if new_hover != self.monitor._hovered_channel:
                 self.monitor._hovered_channel = new_hover
-                self.update()
+                self.monitor._request_repaint()
             if in_gutter and row is not None:
                 self.setCursor(Qt.CursorShape.PointingHandCursor)
             elif not in_gutter and y >= _TOP_PAD_PX and y <= self.height() - _BOTTOM_AXIS_PX:
@@ -1964,7 +1723,7 @@ class _WaveformCanvas(QWidget):
     def leaveEvent(self, event) -> None:  # noqa: N802
         if self.monitor._hovered_channel is not None:
             self.monitor._hovered_channel = None
-            self.update()
+            self.monitor._request_repaint()
         if not self._scrub_drag_active:
             self.unsetCursor()
         super().leaveEvent(event)

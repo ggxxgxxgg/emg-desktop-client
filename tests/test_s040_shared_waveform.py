@@ -286,7 +286,8 @@ def test_sync_shares_cache_but_theme_resize_and_views_stay_independent(app):
     source.append_batch(batch(0, 12000))
     try:
         target.sync_from(source)
-        assert source.model is target.model and target._timer.isActive()
+        assert source.model is target.model
+        assert not target._timer.isActive()  # Hidden views retain data without periodic wakeups.
         expected = source.envelope(720)
         assert target.envelope(720) is expected
         target.set_theme("dark")
