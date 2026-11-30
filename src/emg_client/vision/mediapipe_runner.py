@@ -570,10 +570,16 @@ class MediaPipeHandRunner:
         frame: VisionFramePacket,
         *,
         notify_listener: bool = True,
+        video_timestamp_ms: int | None = None,
     ) -> HandLandmarkFrame:
         """Synchronously infer a single VisionFramePacket and evaluate CaptureQuality."""
         t0 = time.perf_counter()
-        timestamp_ms = max(1, int(frame.t_host_mono_ns // 1_000_000))
+        # Offline workers retain their VIDEO graph across recordings. Its private
+        # clock must advance independently of the original capture clock in output.
+        timestamp_ms = max(1, int(
+            frame.t_host_mono_ns // 1_000_000
+            if video_timestamp_ms is None else video_timestamp_ms
+        ))
         detection = self._backend.detect(frame, timestamp_ms)
         latency_ms = (time.perf_counter() - t0) * 1000.0
         now_mono_s = time.monotonic()

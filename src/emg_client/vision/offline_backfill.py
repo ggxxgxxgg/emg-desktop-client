@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from collections.abc import Callable, Iterator
@@ -31,11 +32,42 @@ from emg_client.vision.video_recorder import (
 )
 
 
+def validate_frame_index(
+    path: str | Path, *, camera_id: str | None = None,
+) -> int:
+    """Validate the complete index before emitting results; gaps in capture seq are legal."""
+    previous_seq = previous_host = -1
+    previous_time = -math.inf
+    count = 0
+    for rec in iter_frame_timestamp_records(path):
+        if camera_id is None:
+            camera_id = rec.camera_id
+        if (
+            not rec.camera_id or rec.camera_id != camera_id
+            or rec.seq_num <= previous_seq or rec.t_host_mono_ns <= previous_host
+            or not math.isfinite(rec.timestamp_s) or rec.timestamp_s < previous_time
+            or rec.width < 0 or rec.height < 0
+        ):
+            raise ValueError(f"Invalid frame index at record {count}: {path}")
+        previous_seq, previous_host = rec.seq_num, rec.t_host_mono_ns
+        previous_time = rec.timestamp_s
+        count += 1
+    return count
+
+
 def iter_recorded_video_frames(
     video_path: str | Path,
     frames_csv_path: str | Path,
+    *,
+    start_index: int = 0,
+    stop_index: int | None = None,
 ) -> Iterator[VisionFramePacket]:
-    """Stream VisionFramePacket items from recorded video + frame timestamp CSV with O(1) memory."""
+    """Borrow consecutive decoded frames, failing closed on index/decode mismatches.
+
+    Ranges use original index ordinals (not capture seq). Compressed prefixes are
+    grabbed sequentially rather than relying on codec-dependent approximate seeks.
+    The last range checks EOF, including extra frames absent from the index.
+    """
     v_path = Path(video_path)
     c_path = Path(frames_csv_path)
     if not v_path.is_file():
@@ -43,6 +75,10 @@ def iter_recorded_video_frames(
     if not c_path.is_file():
         raise FileNotFoundError(f"Recorded frame timestamp index CSV not found: {c_path}")
 
+    count = validate_frame_index(c_path)
+    end = count if stop_index is None else stop_index
+    if not 0 <= start_index <= end <= count:
+        raise ValueError(f"Invalid frame range [{start_index}, {end}) for {count} frames")
     record_iter = iter_frame_timestamp_records(c_path)
 
     if v_path.suffix == ".rawframes":
@@ -51,14 +87,27 @@ def iter_recorded_video_frames(
             if len(header_bytes) != RAW_FALLBACK_HEADER_STRUCT.size:
                 raise ValueError(f"Truncated rawframes header in {v_path}")
             magic, width, height, channels = RAW_FALLBACK_HEADER_STRUCT.unpack(header_bytes)
-            if magic not in (RAW_FALLBACK_MAGIC, RAW_BGR_MAGIC) or channels != 3:
+            if (
+                magic not in (RAW_FALLBACK_MAGIC, RAW_BGR_MAGIC)
+                or channels != 3 or width <= 0 or height <= 0
+            ):
                 raise ValueError(f"Invalid rawframes header in {v_path}: {magic!r}, ch={channels}")
             frame_nbytes = int(width) * int(height) * 3
+            expected_size = RAW_FALLBACK_HEADER_STRUCT.size + frame_nbytes * count
+            if v_path.stat().st_size != expected_size:
+                raise ValueError(f"Raw video/index frame count mismatch: {v_path}")
+            raw_fh.seek(RAW_FALLBACK_HEADER_STRUCT.size + start_index * frame_nbytes)
             reusable_rgb = np.empty((int(height), int(width), 3), dtype=np.uint8)
-            for rec in record_iter:
-                chunk = raw_fh.read(frame_nbytes)
-                if len(chunk) < frame_nbytes:
+            for ordinal, rec in enumerate(record_iter):
+                if ordinal < start_index:
+                    continue
+                if ordinal >= end:
                     break
+                if (rec.width not in (0, width)) or (rec.height not in (0, height)):
+                    raise ValueError(f"Raw video/index dimensions mismatch at {ordinal}")
+                chunk = raw_fh.read(frame_nbytes)
+                if len(chunk) != frame_nbytes:
+                    raise ValueError(f"Truncated raw video at frame {ordinal}: {v_path}")
                 flat_src = np.frombuffer(chunk, dtype=np.uint8).reshape(
                     (int(height), int(width), 3)
                 )
@@ -82,11 +131,19 @@ def iter_recorded_video_frames(
 
     reusable_rgb_buf: np.ndarray | None = None
     try:
-        for rec in record_iter:
+        for ordinal, rec in enumerate(record_iter):
+            if ordinal >= end:
+                break
+            if ordinal < start_index:
+                if not cap.grab():
+                    raise ValueError(f"Truncated video before frame {ordinal}: {v_path}")
+                continue
             ok, frame_bgr = cap.read()
             if not ok or frame_bgr is None:
-                break
+                raise ValueError(f"Truncated video at frame {ordinal}: {v_path}")
             h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+            if (rec.width not in (0, w)) or (rec.height not in (0, h)):
+                raise ValueError(f"Video/index dimensions mismatch at frame {ordinal}")
             if (
                 reusable_rgb_buf is None
                 or reusable_rgb_buf.shape[0] != h
@@ -109,6 +166,8 @@ def iter_recorded_video_frames(
                 height=h,
                 synthetic_hand_present=rec.synthetic_hand_present,
             )
+        if end == count and cap.grab():
+            raise ValueError(f"Video contains unindexed extra frames: {v_path}")
     finally:
         cap.release()
 
@@ -202,17 +261,26 @@ class OfflineLandmarkBackfiller:
 
                 if on_frame is not None:
                     on_frame(lm_frame)
+            if csv_fh is not None:
+                csv_fh.flush()
+                os.fsync(csv_fh.fileno())
+        except BaseException:
+            if csv_fh is not None:
+                csv_fh.close()
+                csv_fh = None
+            if partial_csv_path is not None:
+                partial_csv_path.unlink(missing_ok=True)
+            raise
         finally:
             if csv_fh is not None:
-                try:
-                    csv_fh.flush()
-                    os.fsync(csv_fh.fileno())
-                except OSError:
-                    pass
                 csv_fh.close()
 
         if out_path is not None and partial_csv_path is not None and partial_csv_path.exists():
-            os.replace(partial_csv_path, out_path)
+            try:
+                os.replace(partial_csv_path, out_path)
+            except BaseException:
+                partial_csv_path.unlink(missing_ok=True)
+                raise
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         summary = OfflineBackfillSummary(
