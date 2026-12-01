@@ -177,6 +177,9 @@ class WaveformRenderer:
         self._blit_frame(painter, dpr)
         self._interaction(painter, width, height, layered=True)
 
+    def has_cached_view(self, width: int, height: int, dpr: float) -> bool:
+        return self._frame_key is not None and self._frame_key[2][:3] == (width, height, dpr)
+
     def _blit_frame(self, painter: QPainter, dpr: float) -> None:
         frame = self._layers["frame"]
         raster = painter.paintEngine().paintDevice()
@@ -192,6 +195,16 @@ class WaveformRenderer:
                 # allocating another full-size layer or converting the colors.
                 if frame.format() != fmt:
                     frame.reinterpretAsFormat(fmt)
+                if fmt == _ARGB32 and dpr > 1.:
+                    # Give Qt equal physical source and target rectangles so straight
+                    # ARGB32 uses a copy instead of high-DPI transformed sampling.
+                    pixels = QRectF(frame.rect())
+                    painter.save()
+                    painter.scale(1/dpr, 1/dpr)
+                    painter.setCompositionMode(_SOURCE)
+                    painter.drawImage(pixels, frame, pixels)
+                    painter.restore()
+                    return
                 painter.setCompositionMode(_SOURCE)
                 painter.drawImage(0, 0, frame)
                 painter.setCompositionMode(_SOURCE_OVER)
@@ -496,7 +509,7 @@ class WaveformRenderer:
         different_dpi = (device.logicalDpiX(), device.logicalDpiY()) != (
             frame.logicalDpiX(), frame.logicalDpiY(),
         )
-        crosses = cursor is not None and rect.left()-3 <= x+cursor*w <= rect.right()+3
+        crosses = cursor is not None and m._scrub_cursor_crosses_hud(rect, x+cursor*w)
         dpr = device.devicePixelRatioF()
         # Align the tile's origin to physical pixels so fractional DPR does not
         # move glyphs, rounded edges, or underlying trace pixels when copying.

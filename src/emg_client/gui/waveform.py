@@ -20,7 +20,7 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPolygonF, QWheelEvent
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPolygonF, QRegion, QWheelEvent
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -255,6 +255,7 @@ class EmgWaveformMonitor(QWidget):
         self.last_paint_duration_ms = 0.0
         self.last_paint_sample_count = 0
         self._dirty = True
+        self._dirty_region: QRegion | None = None
         self._render_enabled = True
         self._meta_dirty = True
         self._renderer = WaveformRenderer(self)
@@ -594,7 +595,12 @@ class EmgWaveformMonitor(QWidget):
         self._timer.stop()
         self._meta_timer.stop()
 
-    def _request_repaint(self) -> None:
+    def _request_repaint(self, region: QRegion | None = None) -> None:
+        # A full invalidation supersedes queued cursor damage.
+        if not self._dirty or region is None:
+            self._dirty_region = region
+        elif self._dirty_region is not None:
+            self._dirty_region |= region
         self._dirty = True
         if self._render_enabled and self.isVisible():
             if not self._timer.isActive():
@@ -702,8 +708,17 @@ class EmgWaveformMonitor(QWidget):
     def set_scrub_cursor_frac(self, cursor_frac: float | None) -> None:
         new_val = None if cursor_frac is None else min(1.0, max(0.0, float(cursor_frac)))
         if new_val != self._scrub_cursor_frac:
+            previous = self._scrub_cursor_frac
             self._scrub_cursor_frac = new_val
-            self._request_repaint()
+            canvas = self.canvas
+            if (self.is_scrubbing and self._render_enabled and self.isVisible()
+                    and (not self._dirty or self._dirty_region is not None)
+                    and self._renderer.has_cached_view(
+                        canvas.width(), canvas.height(), canvas.devicePixelRatioF(),
+                    )):
+                self._request_repaint(canvas.scrub_cursor_damage(previous, new_val))
+            else:
+                self._request_repaint()
 
     def set_pan_offset(self, offset_samples: int) -> int:
         """Shift the displayed history window backward by `offset_samples` from latest."""
@@ -1186,7 +1201,11 @@ class EmgWaveformMonitor(QWidget):
     def _paint_if_needed(self) -> None:
         if self._dirty and self.isVisible() and self._render_enabled:
             self._dirty = False
-            self.canvas.update()
+            region, self._dirty_region = self._dirty_region, None
+            if region is None:
+                self.canvas.update()
+            else:
+                self.canvas.update(region)
 
     def set_theme(self, theme: str) -> None:
         self._theme = "dark" if theme == "dark" else "light"
@@ -1615,6 +1634,10 @@ class EmgWaveformMonitor(QWidget):
             return None
         return QRectF(plot_x0 + plot_w - hud_w - 8.0, plot_y0 + 6.0, hud_w, 20.0)
 
+    @staticmethod
+    def _scrub_cursor_crosses_hud(rect: QRectF, cursor_x: float) -> bool:
+        return rect.left() - 3 <= cursor_x <= rect.right() + 3
+
     def _draw_scrub_label(
         self, painter, hud_rect, visible_samples, accent_color, surface, text_color,
     ):
@@ -1762,6 +1785,24 @@ class _WaveformCanvas(QWidget):
             self.width(), self.height()
         )
         return min(1.0, max(0.0, (x - plot_x0) / max(1.0, plot_w)))
+
+    def scrub_cursor_damage(self, previous: float | None, current: float | None) -> QRegion:
+        m = self.monitor
+        x, y, w, h = m._plot_geometry(self.width(), self.height())
+        hud = m._scrub_hud_rect(x, y, w)
+        damage = QRegion()
+        for fraction in (previous, current):
+            if fraction is not None:
+                cursor_x = x + fraction * w
+                damage |= QRegion(QRectF(cursor_x - 3, y, 6, h).toAlignedRect())
+                if hud is not None and m._scrub_cursor_crosses_hud(hud, cursor_x):
+                    # Restore both label rendering paths, including the padded readback tile.
+                    damage |= QRegion(hud.adjusted(-3, -3, 3, 3).toAlignedRect())
+        return damage
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        self.monitor._request_repaint()
+        super().resizeEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         x = event.position().x()
