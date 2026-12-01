@@ -5,13 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 import stat
-import tempfile
 import threading
 import time
 import zipfile
+import zlib
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -19,11 +18,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from emg_client.storage.metadata_sync import MetadataSyncRepository
+from emg_client.storage.metadata_zip import bundle_lock
+
 if TYPE_CHECKING:
     from emg_client.storage.bundle_writer import BundleFinalizeSummary
 
 DB_FILENAME = "sessions.sqlite3"
-_UNSET = object()
 
 
 def _utc_now() -> str:
@@ -84,6 +85,13 @@ class LocalSessionRecord:
     tags: dict[str, str] = field(default_factory=dict)
     notes: str | None = None
     file_mtime_ns: int | None = None
+    metadata_revision: int = 0
+    metadata_synced_revision: int = 0
+    metadata_error: str | None = None
+
+    @property
+    def metadata_pending(self) -> bool:
+        return self.metadata_revision > self.metadata_synced_revision
 
     @property
     def quality_state(self) -> str:
@@ -91,7 +99,7 @@ class LocalSessionRecord:
         return emg or vision or "unknown"
 
 
-class SessionLedger:
+class SessionLedger(MetadataSyncRepository):
     """SQLite-backed session, tag, upload and cloud-mirror repository."""
 
     def __init__(self, data_root_dir: str | Path) -> None:
@@ -100,6 +108,9 @@ class SessionLedger:
         self._lock = threading.RLock()
         self._db: sqlite3.Connection | None = None
         self._closed = False
+        self._closing = threading.Event()
+        self._sync_requested: set[str] = set()
+        self._sync_thread: threading.Thread | None = None
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -126,12 +137,23 @@ class SessionLedger:
                 db.execute("PRAGMA temp_store = MEMORY")
                 if db.execute("PRAGMA user_version").fetchone()[0] < 1:
                     self._migrate(db)
+                if db.execute("PRAGMA user_version").fetchone()[0] < 2:
+                    self._migrate_metadata(db)
             except BaseException:
                 db.close()
                 raise
             self._db = db
+            for row in db.execute("SELECT session_id FROM sessions "
+                                  "WHERE metadata_revision > metadata_synced_revision "
+                                  "AND deleted_at IS NULL AND bundle_missing = 0").fetchall():
+                self._queue_metadata_sync(row[0])
 
     def close(self) -> None:
+        self._closing.set()
+        with self._lock:
+            worker = self._sync_thread
+        if worker is not None and worker is not threading.current_thread():
+            worker.join()
         with self._lock:
             self._closed = True
             if self._db is not None:
@@ -255,9 +277,34 @@ class SessionLedger:
                     payload = {}
                 if isinstance(payload, dict):
                     target.update(payload)
+            for info in bundle.infolist():
+                if info.filename not in {"manifest.json", "quality.json"}:
+                    with bundle.open(info) as member:
+                        while member.read(1024 * 1024):
+                            pass
         return manifest, quality
 
     def register_bundle(
+        self, bundle_path: str | Path, *, uploaded: bool | None = None,
+        finalized_utc: str | None = None, expected_session_id: str | None = None,
+    ) -> LocalSessionRecord:
+        path = Path(bundle_path).expanduser().resolve()
+        # Discovery/import must never replace the authoritative committed editor values.
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT * FROM sessions WHERE bundle_path = ? "
+                "AND metadata_revision > metadata_synced_revision", (str(path),)
+            ).fetchone()
+            if row is not None:
+                if expected_session_id is not None and row["session_id"] != expected_session_id:
+                    raise ValueError(f"Bundle session changed: {path}")
+                return self._records_with_tags(db, [row])[0]
+        with bundle_lock(path, self._closing):
+            return self._register_bundle_locked(path, uploaded=uploaded,
+                                                finalized_utc=finalized_utc,
+                                                expected_session_id=expected_session_id)
+
+    def _register_bundle_locked(
         self,
         bundle_path: str | Path,
         *,
@@ -295,7 +342,8 @@ class SessionLedger:
         record = self._bundle_record(
             path, summary.manifest, summary.quality, current, summary.zip_sha256
         )
-        return self._store_bundle(record, None, current)
+        with bundle_lock(path, self._closing):
+            return self._store_bundle(record, None, current)
 
     @staticmethod
     def _bundle_record(
@@ -337,6 +385,16 @@ class SessionLedger:
         emg, vision = _quality_states(record.quality)
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            pending = db.execute("SELECT * FROM sessions WHERE "
+                                 "(session_id = ? OR bundle_path = ?) "
+                                 "AND metadata_revision > metadata_synced_revision",
+                                 (record.session_id, record.bundle_path)).fetchone()
+            if pending is not None:
+                if (pending["session_id"], pending["bundle_path"]) != (
+                    record.session_id, record.bundle_path
+                ):
+                    raise OSError("Cannot replace a bundle with committed metadata pending")
+                return self._records_with_tags(db, [pending])[0]
             if not _same_file(verified_stat, Path(record.bundle_path).stat()):
                 raise OSError(f"Bundle changed during registration: {record.bundle_path}")
             # A different verified session can take over this path. The old row retains its
@@ -391,6 +449,8 @@ class SessionLedger:
                     emg or vision, vision, record.file_mtime_ns, now, now, uploaded,
                 ),
             )
+            db.execute("UPDATE sessions SET zip_crc_verified = 1, metadata_json = NULL "
+                       "WHERE session_id = ?", (record.session_id,))
             row = db.execute(
                 "SELECT * FROM sessions WHERE session_id = ?", (record.session_id,)
             ).fetchone()
@@ -436,7 +496,10 @@ class SessionLedger:
                 continue
             try:
                 updated = self.register_bundle(path)
-            except (OSError, ValueError, TypeError, OverflowError, zipfile.BadZipFile):
+            except (
+                OSError, ValueError, TypeError, OverflowError, zipfile.BadZipFile,
+                zlib.error, NotImplementedError, RuntimeError,
+            ):
                 if old is not None:
                     self._mark_unavailable(old, current)
             else:
@@ -475,7 +538,8 @@ class SessionLedger:
             db.execute(
                 """UPDATE sessions SET bundle_missing = 1
                    WHERE session_id = ? AND bundle_path = ?
-                   AND size_bytes = ? AND file_mtime_ns IS ?""",
+                   AND size_bytes = ? AND file_mtime_ns IS ?
+                   AND metadata_revision = metadata_synced_revision""",
                 (old["session_id"], str(path), old["size_bytes"], old["file_mtime_ns"]),
             )
 
@@ -502,6 +566,9 @@ class SessionLedger:
             tags=tags,
             notes=row["notes"],
             file_mtime_ns=row["file_mtime_ns"],
+            metadata_revision=row["metadata_revision"],
+            metadata_synced_revision=row["metadata_synced_revision"],
+            metadata_error=row["metadata_error"],
         )
 
     @classmethod
@@ -592,138 +659,6 @@ class SessionLedger:
                 (session_id, str(name)),
             )
 
-    def update_session_metadata(
-        self,
-        session_id: str,
-        *,
-        subject_id: Any = _UNSET,
-        hand_side: Any = _UNSET,
-        task: Any = _UNSET,
-        notes: Any = _UNSET,
-    ) -> LocalSessionRecord:
-        """Atomically update editable metadata in the local ZIP manifest and SQLite ledger."""
-        record = self.get_session(session_id)
-        if record is None:
-            raise KeyError(session_id)
-        job = self.get_upload_job_for_session(session_id, file_hash=record.sha256)
-        if job and job.get("status") in {"queued", "uploading", "ingesting"}:
-            raise RuntimeError("当前实验正在上传或入库处理中，请等待完成后再修改本地元数据")
-
-        if subject_id is _UNSET:
-            new_subject = record.subject_id
-        else:
-            cleaned_subject = "" if subject_id is None else str(subject_id).strip()
-            new_subject = cleaned_subject or None
-        if hand_side is _UNSET:
-            new_hand = record.hand_side
-        else:
-            new_hand = str(hand_side or "").strip().lower()
-            if new_hand not in {"left", "right", "unknown"}:
-                raise ValueError(f"hand_side must be left, right, or unknown, got {hand_side!r}")
-        if task is _UNSET:
-            new_task = record.task
-            manifest_task: str | None = record.task
-        else:
-            cleaned_task = "" if task is None else str(task).strip()
-            new_task = cleaned_task or "free"
-            manifest_task = cleaned_task or None
-        new_notes = (
-            record.notes
-            if notes is _UNSET
-            else (None if notes is None or not str(notes).strip() else str(notes).strip())
-        )
-
-        zip_path = Path(record.bundle_path)
-        if not zip_path.is_file():
-            raise FileNotFoundError(zip_path)
-
-        manifest = self._rewrite_zip_manifest(
-            zip_path,
-            {
-                "subject_id": new_subject,
-                "hand_side": new_hand,
-                "task": manifest_task,
-                "notes": new_notes,
-            },
-        )
-        del manifest
-        file_stat = zip_path.stat()
-        new_sha = _sha256(zip_path)
-        now = _utc_now()
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            if not _same_file(file_stat, zip_path.stat()):
-                raise OSError(f"Bundle changed during metadata registration: {zip_path}")
-            db.execute(
-                """
-                UPDATE sessions
-                SET subject_id = ?, hand_side = ?, task = ?, notes = ?,
-                    size_bytes = ?, file_mtime_ns = ?,
-                    uploaded = CASE WHEN sha256 = ? THEN uploaded ELSE 0 END,
-                    sha256 = ?, updated_at = ?
-                WHERE session_id = ? AND bundle_path = ?
-                """,
-                (new_subject, new_hand, new_task, new_notes, file_stat.st_size,
-                 file_stat.st_mtime_ns, new_sha, new_sha, now, session_id, record.bundle_path),
-            )
-        return self.get_session(session_id) or record
-
-    @staticmethod
-    def _rewrite_zip_manifest(zip_path: Path, updates: dict[str, Any]) -> dict[str, Any]:
-        with zipfile.ZipFile(zip_path, "r") as zin:
-            try:
-                manifest = json.loads(zin.read("manifest.json").decode("utf-8"))
-            except (KeyError, UnicodeDecodeError, json.JSONDecodeError):
-                manifest = {}
-            if not isinstance(manifest, dict):
-                manifest = {}
-            for key in ("subject_id", "hand_side", "task"):
-                if key in updates:
-                    manifest[key] = updates[key]
-            if "notes" in updates:
-                if updates["notes"] is not None:
-                    manifest["notes"] = updates["notes"]
-                else:
-                    manifest.pop("notes", None)
-
-            fd, tmp_name = tempfile.mkstemp(
-                dir=zip_path.parent,
-                prefix=f".{zip_path.stem}.",
-                suffix=".tmp.zip",
-            )
-            os.close(fd)
-            tmp_path = Path(tmp_name)
-            try:
-                with zipfile.ZipFile(
-                    tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
-                ) as zout:
-                    manifest_bytes = json.dumps(
-                        manifest, ensure_ascii=False, indent=2
-                    ).encode("utf-8")
-                    m_info = zipfile.ZipInfo(
-                        "manifest.json",
-                        date_time=datetime.now(UTC).timetuple()[:6],
-                    )
-                    m_info.compress_type = zipfile.ZIP_DEFLATED
-                    zout.writestr(m_info, manifest_bytes)
-                    for info in zin.infolist():
-                        if info.filename == "manifest.json":
-                            continue
-                        new_info = zipfile.ZipInfo(
-                            filename=info.filename, date_time=info.date_time
-                        )
-                        new_info.compress_type = info.compress_type
-                        new_info.external_attr = info.external_attr
-                        with zin.open(info, "r") as src, zout.open(new_info, "w") as dst:
-                            shutil.copyfileobj(src, dst, 1024 * 1024)
-                with tmp_path.open("rb") as handle:
-                    os.fsync(handle.fileno())
-                os.replace(tmp_path, zip_path)
-            except BaseException:
-                tmp_path.unlink(missing_ok=True)
-                raise
-        return manifest
-
     def is_uploaded(self, bundle_path: str | Path) -> bool:
         """Check positive upload evidence for the file currently at this exact path."""
         try:
@@ -738,6 +673,7 @@ class SessionLedger:
                 row = db.execute(
                     """SELECT 1 FROM sessions WHERE bundle_path = ? AND size_bytes = ?
                        AND file_mtime_ns = ? AND uploaded = 1 AND sha256 <> ''
+                       AND metadata_revision = metadata_synced_revision
                        AND deleted_at IS NULL AND bundle_missing = 0""",
                     (str(path), current.st_size, current.st_mtime_ns),
                 ).fetchone()
@@ -752,7 +688,8 @@ class SessionLedger:
         *,
         matching_record: LocalSessionRecord | None = None,
     ) -> bool:
-        predicate = "session_id = ? AND deleted_at IS NULL AND bundle_missing = 0"
+        predicate = ("session_id = ? AND deleted_at IS NULL AND bundle_missing = 0 "
+                     "AND metadata_revision = metadata_synced_revision")
         params: list[Any] = [int(uploaded), _utc_now(), session_id]
         with self._connect() as db:
             if matching_record is not None:
@@ -771,40 +708,73 @@ class SessionLedger:
                     return False
                 predicate += (
                     " AND bundle_path = ? AND size_bytes = ? AND file_mtime_ns = ? AND sha256 = ?"
+                    " AND metadata_revision = ?"
                 )
                 params.extend((
                     matching_record.bundle_path, matching_record.size_bytes,
                     matching_record.file_mtime_ns, matching_record.sha256,
+                    matching_record.metadata_revision,
                 ))
             return db.execute(
                 "UPDATE sessions SET uploaded = ?, updated_at = ? WHERE " + predicate, params
             ).rowcount == 1
 
+    def delete_uploaded_bundle(self, bundle_path: str | Path) -> bool:
+        """Atomically recheck metadata/upload evidence and unlink only a safe GC candidate."""
+        path = Path(bundle_path).absolute()
+        with bundle_lock(path, self._closing), self._metadata_transaction() as db:
+            if path.is_symlink() or not path.is_file():
+                return False
+            current = path.stat()
+            row = db.execute("""SELECT session_id, sha256 FROM sessions WHERE bundle_path = ?
+                AND uploaded = 1 AND sha256 <> '' AND size_bytes = ? AND file_mtime_ns = ?
+                AND metadata_revision = metadata_synced_revision
+                AND deleted_at IS NULL AND bundle_missing = 0""",
+                             (str(path), current.st_size, current.st_mtime_ns)).fetchone()
+            if row is None:
+                return False
+            if self._has_active_upload(db, row["session_id"], row["sha256"]):
+                return False
+            path.unlink()
+            db.execute("UPDATE sessions SET bundle_missing = 1 WHERE session_id = ?",
+                       (row["session_id"],))
+            return True
+
+    @staticmethod
+    def _has_active_upload(db: sqlite3.Connection, session_id: str, sha256: str) -> bool:
+        return db.execute("SELECT 1 FROM upload_jobs WHERE session_id = ? AND file_hash = ? "
+                          "AND status IN ('queued', 'uploading', 'ingesting') LIMIT 1",
+                          (session_id, sha256)).fetchone() is not None
+
     def delete_session(self, session_id: str, *, delete_bundle: bool = True) -> bool:
         record = self.get_session(session_id)
         if record is None:
             return False
-        if delete_bundle:
-            Path(record.bundle_path).unlink(missing_ok=True)
-        with self._connect() as db:
+        with (
+            bundle_lock(Path(record.bundle_path), self._closing),
+            self._metadata_transaction() as db,
+        ):
+            row = db.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            if row["metadata_revision"] != row["metadata_synced_revision"]:
+                raise RuntimeError("元数据仍在同步，请等待完成或重试同步后再删除")
+            if self._has_active_upload(db, session_id, row["sha256"]):
+                raise RuntimeError("当前实验正在上传，完成后才可删除")
+            if delete_bundle:
+                Path(row["bundle_path"]).unlink(missing_ok=True)
             db.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
         return True
 
     def export_bundle(self, session_id: str, destination: str | Path) -> Path:
-        record = self.get_session(session_id)
-        if record is None:
-            raise KeyError(session_id)
-        source = Path(record.bundle_path)
-        if not source.is_file():
-            raise FileNotFoundError(source)
-        target = Path(destination)
-        if target.is_dir():
-            target = target / source.name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
-        return target
+        return self._export_current_bundle(session_id, destination)
 
-    def save_upload_job(self, job_id: str, session_id: str, **fields: Any) -> None:
+    def save_upload_job(
+        self, job_id: str, session_id: str, *,
+        matching_record: LocalSessionRecord | None = None, **fields: Any,
+    ) -> None:
         values = {
             key: fields[key]
             for key in (
@@ -820,6 +790,17 @@ class SessionLedger:
         }
         values.setdefault("status", "queued")
         with self._connect() as db:
+            if matching_record is not None:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                if (row is None or row["metadata_revision"] != row["metadata_synced_revision"]
+                        or row["metadata_revision"] != matching_record.metadata_revision
+                        or row["sha256"] != matching_record.sha256
+                        or row["bundle_path"] != matching_record.bundle_path
+                        or row["bundle_missing"] or row["deleted_at"]):
+                    raise RuntimeError("元数据已更新，请在同步完成后重试上传")
             db.execute(
                 """INSERT INTO upload_jobs(job_id, session_id, status, upload_id, file_hash,
                     experiment_id, bytes_sent, total_bytes, error, updated_at)

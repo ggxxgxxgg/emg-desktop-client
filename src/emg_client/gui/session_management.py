@@ -81,6 +81,7 @@ class SessionManagementPanel(QWidget):
         self.ledger = SessionLedger(config.data_root_dir)
         self.gc = StorageGarbageCollector(
             config.data_root_dir, config.gc, is_uploaded_fn=self.ledger.is_uploaded,
+            delete_uploaded_fn=self.ledger.delete_uploaded_bundle,
         )
         self.upload_manager = upload_manager
         self._cloud_future: Future | None = None
@@ -735,7 +736,13 @@ class SessionManagementPanel(QWidget):
                 f"{source_text} · EMG {record.sample_rate_hz} Hz · 视觉 {record.rate_hint_fps} FPS"
             )
             self.summary_size_label.setText(_format_bytes(record.size_bytes))
-            if not same_session:
+            if record.metadata_error:
+                self.meta_status_label.setText(
+                    f"本地编辑已保存，ZIP 同步失败：{record.metadata_error}；导出或上传时会重试。"
+                )
+            elif record.metadata_pending:
+                self.meta_status_label.setText("本地编辑已保存，ZIP 正在后台同步。")
+            elif not same_session:
                 self.meta_status_label.setText(
                     "修改受试者、手别、任务或备注后将自动保存至本地 ZIP 与台账。"
                 )
@@ -1129,10 +1136,14 @@ class SessionManagementPanel(QWidget):
         mirror = self.ledger.get_cloud_mirror(session_id)
         if mirror and mirror.get("experiment_id") is not None:
             self.meta_status_label.setText(
-                "已自动保存本地 ZIP 与台账；如需同步已上传云端描述与标签，请点下方“同步到平台”。"
+                "本地编辑已保存，ZIP 将在后台同步；云端描述与标签可点下方“同步到平台”。"
             )
         else:
-            self.meta_status_label.setText("已自动保存至本地 ZIP manifest 与 SQLite 台账。")
+            self.meta_status_label.setText(
+                "本地编辑已保存，ZIP 将在后台同步；导出与上传会等待同步完成。"
+            )
+        self._render_upload_state(updated)
+        self._update_cloud_buttons()
 
     def sync_selected_metadata_cloud(self) -> None:
         self._flush_pending_metadata_save()
@@ -1200,7 +1211,11 @@ class SessionManagementPanel(QWidget):
             self, "导出实验 ZIP", record.session_id + ".zip", "ZIP (*.zip)"
         )
         if destination:
-            self.ledger.export_bundle(record.session_id, destination)
+            try:
+                self.ledger.export_bundle(record.session_id, destination)
+            except Exception as exc:
+                self.upload_status.setText(f"导出失败，本地编辑仍保留：{exc}")
+                return
             self.upload_status.setText(f"已导出本地副本至 {destination}")
 
     def delete_selected(self) -> None:
@@ -1217,7 +1232,11 @@ class SessionManagementPanel(QWidget):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        self.ledger.delete_session(record.session_id)
+        try:
+            self.ledger.delete_session(record.session_id)
+        except (RuntimeError, OSError) as exc:
+            self._set_list_feedback(str(exc))
+            return
         self.session_deleted.emit(record.session_id)
         self.refresh()
 

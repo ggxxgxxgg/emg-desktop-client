@@ -129,7 +129,7 @@ class ResumableUploadWorker:
     def upload(self, requested: LocalSessionRecord) -> UploadResult:
         self._wait_until_open()
         path = Path(requested.bundle_path).resolve()
-        record = self.ledger.get_session(requested.session_id)
+        record = self.ledger.sync_metadata(requested.session_id)
         if record is None or record.bundle_path != str(path):
             raise ValueError(f"Ledger bundle path changed before upload: {path}")
         info = path.stat()
@@ -155,6 +155,7 @@ class ResumableUploadWorker:
             bytes_sent=sent,
             total_bytes=size,
             error=None,
+            matching_record=record,
         )
         try:
             progress = None

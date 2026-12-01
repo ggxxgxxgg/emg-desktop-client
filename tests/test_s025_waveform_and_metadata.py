@@ -428,6 +428,8 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
     assert updated.hand_side == "right"
     assert updated.task == "Pinch Hold"
     assert updated.notes == "gel reapplied"
+    assert updated.metadata_pending
+    updated = ledger.sync_metadata("sess-meta-001")
     assert updated.sha256 == hashlib.sha256(zip_path.read_bytes()).hexdigest()
 
     # Verify manifest.json inside ZIP updated while preserving CSV data bytes.

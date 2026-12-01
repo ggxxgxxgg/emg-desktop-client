@@ -77,6 +77,24 @@ QT_QPA_PLATFORM=offscreen PYTHONPATH=src python -m emg_client --self-check --pla
 记录 Ubuntu、Windows、macOS 的适配器、运行时资产、已验证场景和未覆盖项目。
 配置 2000Hz 与实测到达率分列，按 P007 接受当前设备约 826Hz，不反复优化速率。
 
+## 实验元数据保存（S047，2026-12-01）
+
+编辑受试者、手别、任务和备注后，台账先提交新值，后台再同步 ZIP。
+`SessionLedger.update_session_metadata()` 返回已提交的记录；
+`metadata_pending`、`metadata_revision`、`metadata_synced_revision` 和
+`metadata_error` 区分编辑保存与文件同步。需要读取正式包的调用方使用
+`sync_metadata(session_id)`、`export_bundle()` 或上传 worker 的同步/版本检查入口。
+同步失败保留编辑和正式包，后续编辑、导出、上传或重新打开台账会重试。
+待同步包不能删除，也不会因旧上传记录被 GC 清理。
+
+普通包直接复制未改成员的压缩字节，特殊 ZIP 使用标准库回退。显式导入/变更包
+登记时校验成员 CRC；P4 摘要登记复用写盘器验证，旧库首次同步补验 CRC。
+台账迁移到 schema 2；新旧包指纹、分版本上传作业和云端实验关联保持独立。
+同包通过跨进程文件锁串行更新，候选包验证、文件同步后原子替换，恢复记录可辨认
+“尚未替换”和“已替换但未确认”。编辑沿用既定 WAL/NORMAL；发布记录与确认使用
+FULL。进程中断可恢复；突然断电前尚未进入发布事务的末尾编辑仍受 NORMAL 的持久性限制。
+实现、对照测量与故障注入见 [S047 证据](../../docs/AI%20dev%20docs/1.0.0/证据/S047/README.md)。
+
 ## 手动蓝牙验收工具（S018）
 
 2026-11-29 设备恢复后的正常产品五包和本轮八个动作/静止试次已验收通过，无需重跑。

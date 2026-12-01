@@ -153,6 +153,7 @@ class StorageGarbageCollector:
         log_dir: str | Path | None = None,
         uploaded_session_ids: Iterable[str] = (),
         is_uploaded_fn: Callable[[Path], bool] | None = None,
+        delete_uploaded_fn: Callable[[Path], bool] | None = None,
         low_disk_threshold_bytes: int = DEFAULT_LOW_DISK_THRESHOLD_BYTES,
         quota_warning_ratio: float = DEFAULT_QUOTA_WARNING_RATIO,
         free_bytes_provider: Callable[[Path], int] | None = None,
@@ -164,6 +165,7 @@ class StorageGarbageCollector:
         self._config.validate()
         self._log_dir = Path(log_dir) if log_dir is not None else (self._data_root_dir / "logs")
         self._is_uploaded_fn = is_uploaded_fn
+        self._delete_uploaded_fn = delete_uploaded_fn
         self._low_disk_threshold_bytes = max(0, int(low_disk_threshold_bytes))
         self._quota_warning_ratio = float(quota_warning_ratio)
         self._free_bytes_provider = free_bytes_provider
@@ -520,7 +522,11 @@ class StorageGarbageCollector:
                         and original.st_ctime_ns == current.st_ctime_ns
                     )
                     if uploaded:
-                        zip_path.unlink()
+                        if self._delete_uploaded_fn is not None:
+                            uploaded = self._delete_uploaded_fn(zip_path)
+                        else:
+                            zip_path.unlink()
+                    if uploaded:
                         result.removed_uploaded_zip_paths.append(str(zip_path))
                         result.removed_uploaded_zip_bytes += original.st_size
                         result.total_freed_bytes += original.st_size

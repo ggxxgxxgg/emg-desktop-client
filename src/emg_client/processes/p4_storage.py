@@ -132,6 +132,7 @@ class P4StorageRuntime:
                 data_root_dir=data_root_dir,
                 config=self._config.gc,
                 is_uploaded_fn=self._ledger.is_uploaded,
+                delete_uploaded_fn=self._ledger.delete_uploaded_bundle,
             )
         )
 
@@ -451,6 +452,7 @@ class P4StorageRuntime:
         ledger = SessionLedger(data_root_dir)
         collector = StorageGarbageCollector(
             data_root_dir, config, is_uploaded_fn=ledger.is_uploaded,
+            delete_uploaded_fn=ledger.delete_uploaded_bundle,
         )
         self._ledger.close()
         self._ledger = ledger

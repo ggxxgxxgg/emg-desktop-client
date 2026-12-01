@@ -144,7 +144,7 @@ def test_legacy_migration_preserves_existing_data_and_rechecks_fingerprints(
             assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
             assert db.execute("PRAGMA synchronous").fetchone()[0] == 1
             assert db.execute("PRAGMA temp_store").fetchone()[0] == 2
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 2
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     finally:
         peer.close()
