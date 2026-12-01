@@ -1593,12 +1593,19 @@ class EmgWaveformMonitor(QWidget):
                 painter, rect, visible_samples, accent_color, surface, text_color,
             )
 
+    _scrub_cursor_width = 1.2
+
+    @staticmethod
+    def _scrub_cursor_color(accent_color: QColor) -> QColor:
+        color = QColor(accent_color)
+        color.setAlpha(155)
+        return color
+
     def _draw_scrub_cursor(self, painter, plot_x0, plot_y0, plot_w, plot_h, accent_color):
         if self._scrub_cursor_frac is not None:
             cx = plot_x0 + self._scrub_cursor_frac * plot_w
-            guide = QColor(accent_color)
-            guide.setAlpha(155)
-            painter.setPen(_pen(guide, 1.2, Qt.PenStyle.DashLine))
+            guide = self._scrub_cursor_color(accent_color)
+            painter.setPen(_pen(guide, self._scrub_cursor_width, Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(cx, plot_y0 + 3), QPointF(cx, plot_y0 + plot_h - 3))
 
     @staticmethod

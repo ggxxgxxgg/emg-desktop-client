@@ -19,6 +19,15 @@ from PySide6.QtGui import (
     QTextOption,
 )
 
+_SOURCE = QPainter.CompositionMode.CompositionMode_Source
+_SOURCE_OVER = QPainter.CompositionMode.CompositionMode_SourceOver
+_RGB32 = QImage.Format.Format_RGB32
+_ARGB32 = QImage.Format.Format_ARGB32
+_PREMULTIPLIED = QImage.Format.Format_ARGB32_Premultiplied
+_RASTER_FORMATS = (_RGB32, _ARGB32, _PREMULTIPLIED)
+_CROSS_HUD_LAYERS = ("hud-clear", "hud-guide", "hud-mixed")
+
+
 if TYPE_CHECKING:
     from emg_client.gui.waveform import EmgWaveformMonitor
 
@@ -42,14 +51,21 @@ class WaveformRenderer:
         self.cache_hits = 0
         self._hud_text_key = None
         self._hud_text_layout = None
+        self._hud_text_rect = None
+        self._hud_text_line = None
         self._hud_key = None
+        self._cross_hud_key = None
+        self._cross_hud_seen = None
         self._hover_key = None
 
     def clear(self) -> None:
         self._layers.clear()
         self._frame_key = self._static_key = None
-        self._hud_text_key = self._hud_text_layout = None
+        self._hud_text_key = self._hud_text_layout = self._hud_text_rect = None
+        self._hud_text_line = None
         self._hud_key = None
+        self._cross_hud_key = None
+        self._cross_hud_seen = None
         self._hover_key = None
 
     def draw_hud_text(self, painter: QPainter, rect: QRectF, text: str) -> None:
@@ -58,9 +74,9 @@ class WaveformRenderer:
         key = (text, painter.font(), painter.layoutDirection(),
                device.logicalDpiX(), device.logicalDpiY())
         if key != self._hud_text_key:
-            layout = QTextLayout(text, painter.font())
+            layout = QTextLayout(text, key[1])
             option = QTextOption(Qt.AlignmentFlag.AlignLeft)
-            option.setTextDirection(painter.layoutDirection())
+            option.setTextDirection(key[2])
             layout.setTextOption(option)
             layout.setCacheEnabled(True)
             layout.beginLayout()
@@ -68,20 +84,28 @@ class WaveformRenderer:
             line.setLineWidth(0x01000000)
             line.setPosition(QPointF(0., 0.))
             layout.endLayout()
+            # Keep the owning layout alive as long as we reuse its QTextLine.
             self._hud_text_layout = layout
+            self._hud_text_line = line
             self._hud_text_key = key
-        line = self._hud_text_layout.lineAt(0)
-        # QTextLine.height() rounds up; drawText centers the unrounded ascent/descent.
-        height = line.ascent() + line.descent()
-        y = rect.y() + (rect.height() - height) / 2
-        width = line.naturalTextWidth()
-        bounds = QRectF(rect.x() + (rect.width() - width) / 2, y, width, height)
-        clipped = not rect.contains(bounds)
-        if clipped:
+            self._hud_text_rect = None
+        line = self._hud_text_line
+        if rect != self._hud_text_rect:
+            # QTextLine.height() rounds up; drawText centers the unrounded metrics.
+            height = line.ascent() + line.descent()
+            y = rect.y() + (rect.height() - height) / 2
+            width = line.naturalTextWidth()
+            bounds = QRectF(rect.x() + (rect.width() - width) / 2, y, width, height)
+            self._hud_text_clipped = not rect.contains(bounds)
+            self._hud_text_origin = QPointF(
+                rect.x() + (rect.width() - line.horizontalAdvance()) / 2, y,
+            )
+            self._hud_text_rect = QRectF(rect)
+        if self._hud_text_clipped:
             painter.save()
             painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)
-        line.draw(painter, QPointF(rect.x() + (rect.width() - line.horizontalAdvance()) / 2, y))
-        if clipped:
+        line.draw(painter, self._hud_text_origin)
+        if self._hud_text_clipped:
             painter.restore()
 
     def stats(self) -> dict[str, int]:
@@ -116,11 +140,11 @@ class WaveformRenderer:
         result = QPixmap(math.ceil(width * dpr), math.ceil(height * dpr))
         result.setDevicePixelRatio(dpr)
         # A transparent initial fill permanently adds an alpha channel to a raster
-        # pixmap. Background/frame cover every pixel: keep Qt's opaque copy path.
+        # pixmap. The background covers every pixel: keep Qt's opaque copy path.
         result.fill(self.colors["surface"] if opaque else Qt.GlobalColor.transparent)
         return result
 
-    def _painter(self, layer: QPixmap) -> QPainter:
+    def _painter(self, layer: QPixmap | QImage) -> QPainter:
         p = QPainter(layer)
         p.setFont(self.font)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -137,21 +161,56 @@ class WaveformRenderer:
                 m._per_channel_scale, m._visible_count(), m.pan_offset_samples)
         key = (id(m.model), m.model.generation, view)
         # Keep the original frame admission threshold; hover uses only spare bytes.
-        pixels = math.ceil(width*dpr) * math.ceil(height*dpr) * 5
-        pixels += (math.ceil(330*dpr)+1) * (math.ceil(24*dpr)+1)
-        fits = pixels * 4 <= self.cache_limit_bytes
+        frame_bytes = math.ceil(width*dpr) * math.ceil(height*dpr) * 5 * 4
+        fits = frame_bytes + self._hud_reserve_bytes(dpr) <= self.cache_limit_bytes
         if not fits:
             self.clear()
             self._render(painter, width, height, view, None)
             self._interaction(painter, width, height, layered=False)
             return
         if key != self._frame_key:
+            self._clear_cross_hud()
             self._render(painter, width, height, view, dpr)
             self._frame_key = key
         else:
             self.cache_hits += 1
-        painter.drawPixmap(0, 0, self._layers["frame"])
+        self._blit_frame(painter, dpr)
         self._interaction(painter, width, height, layered=True)
+
+    def _blit_frame(self, painter: QPainter, dpr: float) -> None:
+        frame = self._layers["frame"]
+        raster = painter.paintEngine().paintDevice()
+        if (isinstance(raster, QImage) and painter.opacity() == 1.
+                and painter.compositionMode() == _SOURCE_OVER
+                and self._pixel_aligned(painter.deviceTransform(), dpr)):
+            fmt = raster.format()
+            if fmt == _RGB32:
+                # Qt's 32-bit raster engine can copy premultiplied pixels to RGB32 directly.
+                fmt = _PREMULTIPLIED
+            if fmt in (_ARGB32, _PREMULTIPLIED):
+                # The frame is fully opaque. Reinterpret its bytes without
+                # allocating another full-size layer or converting the colors.
+                if frame.format() != fmt:
+                    frame.reinterpretAsFormat(fmt)
+                painter.setCompositionMode(_SOURCE)
+                painter.drawImage(0, 0, frame)
+                painter.setCompositionMode(_SOURCE_OVER)
+                return
+        frame.reinterpretAsFormat(_RGB32)
+        painter.drawImage(0, 0, frame)
+
+    @staticmethod
+    def _hud_reserve_bytes(dpr: float) -> int:
+        return (math.ceil(330*dpr)+1) * (math.ceil(24*dpr)+1) * 4
+
+    @staticmethod
+    def _pixel_aligned(transform, dpr: float) -> bool:
+        return (
+            transform.isAffine()
+            and transform.m11() == dpr and transform.m22() == dpr
+            and transform.m12() == 0. and transform.m21() == 0.
+            and transform.dx().is_integer() and transform.dy().is_integer()
+        )
 
     def _render(self, target, width, height, view, dpr) -> None:
         m, c = self.monitor, self.colors
@@ -177,13 +236,14 @@ class WaveformRenderer:
                     self._layers[name] = self._new_layer(
                         width, height, dpr, opaque=name == "background",
                     )
-            for name in ("trace", "frame"):
-                if name not in self._layers:
-                    self._layers[name] = self._new_layer(
-                        width, height, dpr, opaque=name == "frame",
-                    )
-                elif name == "trace":
-                    self._layers[name].fill(Qt.GlobalColor.transparent)
+            if "trace" in self._layers:
+                self._layers["trace"].fill(Qt.GlobalColor.transparent)
+            else:
+                self._layers["trace"] = self._new_layer(width, height, dpr)
+                frame = QImage(math.ceil(width*dpr), math.ceil(height*dpr), _RGB32)
+                frame.setDevicePixelRatio(dpr)
+                frame.fill(c["surface"])
+                self._layers["frame"] = frame
             bg = self._painter(self._layers["background"]) if static_dirty else None
             guides = self._painter(self._layers["guides"]) if static_dirty else None
             labels = self._painter(self._layers["labels"]) if static_dirty else None
@@ -257,7 +317,9 @@ class WaveformRenderer:
                     if p is not None:
                         p.end()
         if cached:
-            p = self._painter(self._layers["frame"])
+            frame = self._layers["frame"]
+            frame.reinterpretAsFormat(_RGB32)
+            p = self._painter(frame)
             p.drawPixmap(0, 0, self._layers["background"])
             if len(channels) > 1 and m._compare_layout != "overlay" and finite:
                 row_h = max(12., max(24., h-6) / len(channels))
@@ -329,14 +391,14 @@ class WaveformRenderer:
         m, c = self.monitor, self.colors
         if not self._bounds:
             return
-        p.setFont(self.font)
-        x, y, w, h = m._plot_geometry(width, height)
-        if layered:
+        if layered and m._hovered_channel is not None:
             self._hover(p, width, height)
         if m.is_scrubbing:
+            x, y, w, h = m._plot_geometry(width, height)
             if layered:
                 self._scrub(p, width, height, x, y, w, h)
             else:
+                p.setFont(self.font)
                 m._draw_scrub_hud(p, x, y, w, h, m._visible_count(),
                                   c["accent"], c["surface"], c["text"])
 
@@ -353,13 +415,10 @@ class WaveformRenderer:
         # Read back the actual target after its first draw. QWidget text may use
         # LCD glyphs that cannot be reproduced by drawing into a fresh QImage.
         if (not isinstance(raster, QImage)
-                or raster.format() not in (QImage.Format.Format_RGB32,
-                    QImage.Format.Format_ARGB32, QImage.Format.Format_ARGB32_Premultiplied)
-                or not transform.isAffine() or p.hasClipping() or p.opacity() != 1.
-                or p.compositionMode() != QPainter.CompositionMode.CompositionMode_SourceOver
-                or transform.m11() != dpr or transform.m22() != dpr
-                or transform.m12() != 0. or transform.m21() != 0.
-                or not transform.dx().is_integer() or not transform.dy().is_integer()):
+                or raster.format() not in _RASTER_FORMATS
+                or p.hasClipping() or p.opacity() != 1.
+                or p.compositionMode() != _SOURCE_OVER
+                or not self._pixel_aligned(transform, dpr)):
             self._draw_hover(p, width, height)
             return
         key = (self._frame_key, raster.format(), device.devType(),
@@ -386,12 +445,9 @@ class WaveformRenderer:
                        math.ceil(width*dpr), last-first)
         # System clips can contain just the dirty portion of a QWidget. Cache
         # only a fully rendered row; contains(rect) tests overlap, not coverage.
-        system_clip = engine.systemClip()
-        if (not raster.rect().contains(source)
-                or (not system_clip.isEmpty()
-                    and not QRegion(source).subtracted(system_clip).isEmpty())):
+        if not self._source_covered(raster, engine, source):
             return
-        reserve_hud = (math.ceil(330*dpr)+1) * (math.ceil(24*dpr)+1) * 4
+        reserve_hud = self._hud_reserve_bytes(dpr)
         required = self.stats()["cache_bytes"] + source.width()*source.height()*4 + reserve_hud
         if required > self.cache_limit_bytes:
             return
@@ -430,9 +486,9 @@ class WaveformRenderer:
 
     def _scrub(self, p, width, height, x, y, w, h):
         m, c = self.monitor, self.colors
-        m._draw_scrub_cursor(p, x, y, w, h, c["accent"])
         rect = m._scrub_hud_rect(x, y, w)
         if rect is None:
+            m._draw_scrub_cursor(p, x, y, w, h, c["accent"])
             return
         cursor = m._scrub_cursor_frac
         frame = self._layers["frame"]
@@ -440,21 +496,27 @@ class WaveformRenderer:
         different_dpi = (device.logicalDpiX(), device.logicalDpiY()) != (
             frame.logicalDpiX(), frame.logicalDpiY(),
         )
-        if different_dpi or (cursor is not None and rect.left()-3 <= x+cursor*w <= rect.right()+3):
-            # The cursor shows through the translucent HUD. Preserve the original
-            # full raster operation here: narrow clips change Qt's alpha rounding.
-            m._draw_scrub_label(p, rect, m._visible_count(), c["accent"], c["surface"], c["text"])
-            return
-        dpr = p.device().devicePixelRatioF()
+        crosses = cursor is not None and rect.left()-3 <= x+cursor*w <= rect.right()+3
+        dpr = device.devicePixelRatioF()
         # Align the tile's origin to physical pixels so fractional DPR does not
         # move glyphs, rounded edges, or underlying trace pixels when copying.
         left, top = math.floor((rect.x()-2)*dpr), math.floor((rect.y()-2)*dpr)
         right, bottom = math.ceil((rect.right()+2)*dpr), math.ceil((rect.bottom()+2)*dpr)
+        tile_rect = QRect(left, top, right-left, bottom-top)
         origin = QPointF(left/dpr, top/dpr)
+        if crosses and self._draw_cross_hud(
+                p, device, dpr, rect, origin, tile_rect, x, y, w, h):
+            return
+        m._draw_scrub_cursor(p, x, y, w, h, c["accent"])
+        if different_dpi or crosses:
+            m._draw_scrub_label(p, rect, m._visible_count(), c["accent"], c["surface"], c["text"])
+            return
         key = (self._frame_key, m._hovered_channel)
         if key != self._hud_key:
             self._layers.pop("hud", None)
-            tile = frame.copy(QRect(left, top, right-left, bottom-top))
+            pixels = frame.copy(tile_rect)
+            pixels.reinterpretAsFormat(_RGB32)
+            tile = QPixmap.fromImage(pixels)
             q = self._painter(tile)
             q.translate(-origin)
             self._draw_hover(q, width, height)
@@ -463,3 +525,96 @@ class WaveformRenderer:
             self._layers["hud"] = tile
             self._hud_key = key
         p.drawPixmap(origin, self._layers["hud"])
+
+    @staticmethod
+    def _source_covered(raster, engine, source: QRect) -> bool:
+        if not raster.rect().contains(source):
+            return False
+        clip = engine.systemClip()
+        return clip.isEmpty() or QRegion(source).subtracted(clip).isEmpty()
+
+    @staticmethod
+    def _raster_pixels(image: QImage, *, writable: bool = False) -> np.ndarray:
+        return np.ndarray(
+            (image.height(), image.width()), dtype=np.uint32,
+            buffer=image.bits() if writable else image.constBits(),
+            strides=(image.bytesPerLine(), 4),
+        )
+
+    def _clear_cross_hud(self) -> None:
+        if self._cross_hud_key is not None:
+            for name in _CROSS_HUD_LAYERS:
+                del self._layers[name]
+            self._cross_hud_key = None
+        self._cross_hud_seen = None
+
+    def _draw_cross_hud(self, p, device, dpr, rect, origin, tile, x, y, w, h):
+        m, c = self.monitor, self.colors
+        engine = p.paintEngine()
+        raster = engine.paintDevice()
+        transform = p.deviceTransform()
+        if (not isinstance(raster, QImage)
+                or raster.format() not in _RASTER_FORMATS
+                or p.hasClipping() or p.opacity() != 1.
+                or p.testRenderHint(QPainter.RenderHint.Antialiasing)
+                or p.backgroundMode() != Qt.BGMode.TransparentMode
+                or p.compositionMode() != _SOURCE_OVER
+                or not self._pixel_aligned(transform, dpr)):
+            return False
+        source = tile.translated(int(transform.dx()), int(transform.dy()))
+        if not self._source_covered(raster, engine, source):
+            return False
+        key = (self._frame_key, m._hovered_channel, raster.format(), device.devType(),
+               device.logicalDpiX(), device.logicalDpiY(), p.font(),
+               p.layoutDirection(), p.renderHints())
+        if key != self._cross_hud_key:
+            # Draw directly on the first crossing of a new frame. A moving
+            # pan builds a new frame every time and would never reuse the tiles.
+            if self._cross_hud_seen != key:
+                self._clear_cross_hud()
+                self._cross_hud_seen = key
+                return False
+            reserve_hud = self._hud_reserve_bytes(dpr)
+            if (self.stats()["cache_bytes"] + 3*source.width()*source.height()*4 + reserve_hud
+                    > self.cache_limit_bytes):
+                return False
+
+            def label():
+                m._draw_scrub_label(
+                    p, rect, m._visible_count(), c["accent"], c["surface"], c["text"],
+                )
+
+            # Build two opaque versions with the actual device's glyph rasterizer.
+            original = raster.copy(source)
+            original.setDevicePixelRatio(dpr)
+            label()
+            without_guide = raster.copy(source)
+            p.drawImage(origin, original)
+            guide = m._scrub_cursor_color(c["accent"])
+            p.fillRect(QRectF(origin.x(), origin.y(), tile.width()/dpr, tile.height()/dpr), guide)
+            label()
+            with_guide = raster.copy(source)
+            p.drawImage(origin, original)
+            self._layers.update({
+                "hud-clear": without_guide, "hud-guide": with_guide, "hud-mixed": original,
+            })
+            self._cross_hud_key = key
+
+        # The guide is an aliased dashed vertical line: each changed pixel gets
+        # the same guide blend. Use the real stroke for subpixel x and dash/cap coverage.
+        middle = (x + m._scrub_cursor_frac*w)*dpr - tile.x()
+        margin = math.ceil(m._scrub_cursor_width*dpr/2) + 2
+        first = min(tile.width(), max(0, math.floor(middle)-margin))
+        last = max(0, min(tile.width(), math.ceil(middle)+margin))
+        rows = slice(source.top(), source.bottom()+1)
+        columns = slice(source.left()+first, source.left()+last)
+        actual = self._raster_pixels(raster)[rows, columns]
+        before = actual.copy()
+        m._draw_scrub_cursor(p, x, y, w, h, c["accent"])
+        mixed = self._layers["hud-mixed"]
+        output = self._raster_pixels(mixed, writable=True)
+        np.copyto(output, self._raster_pixels(self._layers["hud-clear"]))
+        tinted = self._raster_pixels(self._layers["hud-guide"])
+        np.copyto(output[:, first:last], tinted[:, first:last], where=actual != before)
+        p.drawImage(origin, mixed)
+        return True
