@@ -379,6 +379,7 @@ class CloudUploadManager:
         with self._lock:
             if not self._closed:
                 self.gate.set_collection_active(active)
+        self.ledger.notify_changed(None)
 
     def submit_bundle(self, record: LocalSessionRecord) -> Future[UploadResult]:
         with self._lock:

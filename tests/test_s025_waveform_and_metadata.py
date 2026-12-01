@@ -22,6 +22,7 @@ from emg_client.gui.app import EmgZoomDialog
 from emg_client.gui.session_management import SessionManagementPanel
 from emg_client.gui.waveform import EmgWaveformMonitor
 from emg_client.storage.sqlite_repo import SessionLedger
+from tests.gui_wait import wait_panel, wait_until
 
 
 class _MemoryCredentials(CredentialStore):
@@ -537,13 +538,14 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
         upload_manager=upload_manager,
     )
     panel.refresh()
+    wait_panel(panel)
     panel.show()
     app.processEvents()
 
     # Verify right card uses explicit "实验摘要（可编辑）", left table is clean 7-col read-only,
     # and summary captions & fields are left-aligned (no separate edit popup).
     assert panel.summary_title_label.text() == "实验摘要（可编辑）"
-    assert panel.table.columnCount() == 7
+    assert panel.table.model().columnCount() == 7
     assert not hasattr(panel, "edit_meta_button")
     assert not hasattr(panel, "meta_editor_panel")
     assert bool(panel.summary_session_label.alignment() & Qt.AlignmentFlag.AlignLeft)
@@ -558,6 +560,8 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
     panel.meta_notes_edit.setPlainText("clean signal")
     panel.meta_notes_edit.editing_committed.emit()
     app.processEvents()
+    wait_until(lambda: not panel._metadata_tokens)
+    wait_panel(panel)
 
     saved = ledger.get_session("sess-meta-001")
     assert saved is not None
@@ -565,13 +569,15 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
     assert saved.hand_side == "left"
     assert saved.task == "Fist Flex"
     assert saved.notes == "clean signal"
-    assert panel.table.item(0, 3).text() == "S099"
+    assert panel.table.model().index(0, 3).data() == "S099"
 
     # Add & remove tag
     panel.tag_name.setText("cohort")
     panel.tag_value.setText("v2")
     panel.save_tag_button.click()
     app.processEvents()
+    wait_until(lambda: ledger.get_session("sess-meta-001").tags == {"cohort": "v2"})
+    wait_panel(panel)
     assert ledger.get_session("sess-meta-001").tags == {"cohort": "v2"}
 
     # Trigger async cloud metadata sync and wait briefly for _net_executor completion.
@@ -589,6 +595,7 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
 
     panel.remove_session_tag("cohort")
     app.processEvents()
+    wait_until(lambda: ledger.get_session("sess-meta-001").tags == {})
     assert ledger.get_session("sess-meta-001").tags == {}
 
     panel.shutdown()

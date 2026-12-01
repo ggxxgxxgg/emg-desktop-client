@@ -493,14 +493,17 @@ class EmgMainWindow(QMainWindow):
         if self._credential_restore_finished:
             self._apply_restored_session_status()
         panel.refresh()
-        _LOG.info("Management panel constructed and populated in %.1f ms", (
+        _LOG.info("Management panel constructed; background refresh queued in %.1f ms", (
             time.perf_counter() - started
         ) * 1000)
         return panel
 
-    def refresh_session_panel_if_created(self) -> None:
+    def refresh_session_panel_if_created(self, summary: dict | None = None) -> None:
         if self._session_panel is not None:
-            self._session_panel.refresh()
+            if summary is not None:
+                self._session_panel.accept_bundle_summary(summary)
+            else:
+                self._session_panel.refresh(discover=False)
 
     def shutdown_session_panel_if_created(self) -> None:
         if self._session_panel is not None:
@@ -569,7 +572,7 @@ class EmgMainWindow(QMainWindow):
             if self._session_panel is None:
                 self.ensure_session_panel()
             else:
-                self._session_panel.refresh()
+                self._session_panel.refresh(discover=False)
         self.camera_display_visibility_changed.emit(self.camera_display_visible)
 
     @property

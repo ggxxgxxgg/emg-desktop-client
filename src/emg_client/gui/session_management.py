@@ -1,34 +1,33 @@
-"""Local experiment ledger, async platform sync, and storage management page (S012/S013/S022)."""
+"""Signal-driven local experiment management with versioned editor drafts."""
 
 from __future__ import annotations
 
+import copy
 import json
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QFocusEvent
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
     QSpinBox,
     QSplitter,
-    QTableWidget,
-    QTableWidgetItem,
+    QTableView,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -36,63 +35,68 @@ from PySide6.QtWidgets import (
 
 from emg_client.cloud.auth_client import ApiError
 from emg_client.cloud.mirror_sync import MetadataConflict, MirrorSyncClient
-from emg_client.cloud.upload_worker import CloudUploadManager, UploadFrozen
+from emg_client.cloud.upload_worker import CloudUploadManager
 from emg_client.config.models import AppConfig
 from emg_client.gui.components import CollapsibleSectionCard, StatusPill
-from emg_client.storage.garbage_collector import StorageGarbageCollector
-from emg_client.storage.sqlite_repo import LocalSessionRecord, SessionLedger
-
-_HAND_LABELS = {"right": "右手", "left": "左手", "unknown": "未指定"}
-
-
-class _AutoSavePlainTextEdit(QPlainTextEdit):
-    """Compact multi-line editor that emits `editing_committed` on focus loss."""
-
-    editing_committed = Signal()
-
-    def focusOutEvent(self, event: QFocusEvent) -> None:  # noqa: N802
-        super().focusOutEvent(event)
-        self.editing_committed.emit()
-
-
-def _format_bytes(value: int) -> str:
-    units = ("B", "KiB", "MiB", "GiB")
-    amount = float(max(0, value))
-    for unit in units:
-        if amount < 1024.0 or unit == units[-1]:
-            return f"{amount:.1f} {unit}" if unit != "B" else f"{int(amount)} B"
-        amount /= 1024.0
-    return "0 B"
+from emg_client.gui.session_inspector import SessionInspector
+from emg_client.gui.session_model import SessionTableModel
+from emg_client.gui.session_model import format_bytes as _format_bytes
+from emg_client.gui.session_tasks import SessionBackend
+from emg_client.gui.task_coordinator import TaskMailbox, TaskSignals
+from emg_client.storage.sqlite_repo import LocalSessionRecord
 
 
 class SessionManagementPanel(QWidget):
-    """Manage finalized local bundles, async cloud login/upload, and storage GC."""
-
     session_deleted = Signal(str)
+    query_applied = Signal(int)
+    task_finished = Signal(str)
+    task_failed = Signal(str, str)
 
-    def __init__(
-        self,
-        config: AppConfig,
-        parent: QWidget | None = None,
-        upload_manager: CloudUploadManager | None = None,
-    ) -> None:
+    def __init__(self, config: AppConfig, parent: QWidget | None = None,
+                 upload_manager: CloudUploadManager | None = None) -> None:
         super().__init__(parent)
         self.config = config
-        self.ledger = SessionLedger(config.data_root_dir)
-        self.gc = StorageGarbageCollector(
-            config.data_root_dir, config.gc, is_uploaded_fn=self.ledger.is_uploaded,
-            delete_uploaded_fn=self.ledger.delete_uploaded_bundle,
-        )
         self.upload_manager = upload_manager
-        self._cloud_future: Future | None = None
-        self._cloud_action = ""
-        self._net_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="emg-cloud-ui")
-        self._net_future: Future | None = None
-        self._net_op = ""
         self._closed = False
+        self._signals = TaskSignals(self)
+        self._mailbox = TaskMailbox(self._signals)
+        self.backend = SessionBackend(config, self._mailbox)
+        self.ledger = self.backend.ledger
+        self._signals.completed.connect(self._task_completed, Qt.ConnectionType.QueuedConnection)
+        self._signals.failed.connect(self._task_failed, Qt.ConnectionType.QueuedConnection)
+        self._signals.changed.connect(self._ledger_changed, Qt.ConnectionType.QueuedConnection)
+        self.destroyed.connect(self.backend.shutdown)
+        if upload_manager:
+            self.backend.unsubscribers.append(
+                upload_manager.ledger.subscribe_changes(self._mailbox.changed),
+            )
         self._records: dict[str, LocalSessionRecord] = {}
-        self._active_session_id: str | None = None
-        self._populating_summary = False
+        self._cloud_state: dict[str, dict] = {}
+        self._query_version = 0
+        self._query_running = False
+        self._query_again = False
+        self._sort_column = 0
+        self._sort_order = Qt.SortOrder.DescendingOrder
+        self._metadata_tokens: dict[int, tuple[str, int]] = {}
+        self._operation_sessions: dict[tuple[str, int], str] = {}
+        self._snapshot_pending: set[str] = set()
+        self._snapshot_again: set[str] = set()
+        self._changed_ids: set[str] = set()
+        self._upload_session_id: str | None = None
+        self._cloud_future: Future | None = None
+        self._net_future: Future | None = None
+        self._net_session_id: str | None = None
+        self._storage_busy: set[str] = set()
+        self._discovery_pending = False
+        self._last_usage = None
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(200)
+        self._search_timer.timeout.connect(self._dispatch_query)
+        self._change_timer = QTimer(self)
+        self._change_timer.setSingleShot(True)
+        self._change_timer.setInterval(50)
+        self._change_timer.timeout.connect(self._drain_changes)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -204,22 +208,26 @@ class SessionManagementPanel(QWidget):
         list_header.addWidget(self.list_count_label)
         list_layout.addLayout(list_header)
 
-        self.table = QTableWidget(0, 7)
+        self.table_model = SessionTableModel(self)
+        self.table = QTableView()
+        self.table.setModel(self.table_model)
         self.table.setMinimumHeight(140)
-        self.table.setHorizontalHeaderLabels(
-            ("时间", "会话", "模式", "受试者", "质量", "大小", "上传")
-        )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
         tbl_header = self.table.horizontalHeader()
-        tbl_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        tbl_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        tbl_header.resizeSection(0, 158)
         tbl_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for col in (2, 3, 4, 5, 6):
-            tbl_header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.itemSelectionChanged.connect(self._show_selected)
+        for col, width in ((2, 50), (3, 84), (4, 84), (5, 78), (6, 66)):
+            tbl_header.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
+            tbl_header.resizeSection(col, width)
+        self.table_model.sort_requested.connect(self._sort_requested)
+        self.table.sortByColumn(0, Qt.SortOrder.DescendingOrder)
+        self.table.setSortingEnabled(True)
+        self.table.selectionModel().selectionChanged.connect(self._show_selected)
         list_layout.addWidget(self.table, 1)
 
         self.empty_label = QLabel("暂无本地实验记录；完成采集或调整上方筛选条件后显示。")
@@ -228,6 +236,10 @@ class SessionManagementPanel(QWidget):
         self.empty_label.setWordWrap(True)
         self.empty_label.hide()
         list_layout.addWidget(self.empty_label)
+        self.list_status_label = QLabel()
+        self.list_status_label.setWordWrap(True)
+        self.list_status_label.hide()
+        list_layout.addWidget(self.list_status_label)
         self.splitter.addWidget(list_card)
 
         # Right: Scrollable inspector (prevents overlap at 960x600 / 1380x840)
@@ -239,101 +251,23 @@ class SessionManagementPanel(QWidget):
         inspector_layout.setContentsMargins(0, 0, 8, 0)
         inspector_layout.setSpacing(10)
 
-        # Summary card: left-aligned inline-editable metadata with auto-save
-        summary_card = QFrame()
-        summary_card.setProperty("role", "surface")
-        summary_box = QVBoxLayout(summary_card)
-        summary_box.setContentsMargins(12, 10, 12, 10)
-        summary_box.setSpacing(8)
-        summary_hdr = QHBoxLayout()
-        self.summary_title_label = QLabel("实验摘要（可编辑）")
-        self.summary_title_label.setProperty("role", "monitorTitle")
-        self.selected_quality_pill = StatusPill("未选择")
-        summary_hdr.addWidget(self.summary_title_label)
-        summary_hdr.addStretch(1)
-        summary_hdr.addWidget(self.selected_quality_pill)
-        summary_box.addLayout(summary_hdr)
-
-        self.summary_grid_widget = QWidget()
-        self.summary_grid = QGridLayout(self.summary_grid_widget)
-        self.summary_grid.setContentsMargins(0, 0, 0, 0)
-        self.summary_grid.setHorizontalSpacing(12)
-        self.summary_grid.setVerticalSpacing(6)
-        self.summary_grid.setColumnMinimumWidth(0, 86)
-        self.summary_grid.setColumnStretch(1, 1)
-
-        def _add_summary_row(
-            row_idx: int, label_text: str, field_widget: QWidget, *, top_align: bool = False
-        ) -> None:
-            lbl = QLabel(label_text, self.summary_grid_widget)
-            lbl.setProperty("role", "caption")
-            align = Qt.AlignmentFlag.AlignLeft | (
-                Qt.AlignmentFlag.AlignTop if top_align else Qt.AlignmentFlag.AlignVCenter
-            )
-            lbl.setAlignment(align)
-            self.summary_grid.addWidget(lbl, row_idx, 0)
-            self.summary_grid.addWidget(field_widget, row_idx, 1)
-
-        def _ro_value(default_text: str) -> QLabel:
-            lbl = QLabel(default_text, self.summary_grid_widget)
-            lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            lbl.setWordWrap(True)
-            return lbl
-
-        self.summary_session_label = _ro_value("未选择实验")
-        self.summary_session_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
-        self.summary_mode_label = _ro_value("—")
-
-        self.meta_subject_edit = QLineEdit(self.summary_grid_widget)
-        self.meta_subject_edit.setPlaceholderText("输入受试者 ID（回车或失焦自动保存）")
-        self.meta_subject_edit.setAccessibleName("受试者 ID")
-        self.meta_subject_edit.editingFinished.connect(self._flush_pending_metadata_save)
-
-        self.meta_hand_combo = QComboBox(self.summary_grid_widget)
-        self.meta_hand_combo.setAccessibleName("采集手别")
-        self.meta_hand_combo.addItem("右手", "right")
-        self.meta_hand_combo.addItem("左手", "left")
-        self.meta_hand_combo.addItem("未指定", "unknown")
-        self.meta_hand_combo.currentIndexChanged.connect(self._flush_pending_metadata_save)
-
-        self.meta_task_edit = QLineEdit(self.summary_grid_widget)
-        self.meta_task_edit.setPlaceholderText("如 Pinch / Fist（留空为 free）")
-        self.meta_task_edit.setAccessibleName("实验任务")
-        self.meta_task_edit.editingFinished.connect(self._flush_pending_metadata_save)
-
-        self.meta_notes_edit = _AutoSavePlainTextEdit(self.summary_grid_widget)
-        self.meta_notes_edit.setPlaceholderText("输入实验备注（停顿、失焦或切换实验自动保存）")
-        self.meta_notes_edit.setAccessibleName("实验备注")
-        self.meta_notes_edit.setTabChangesFocus(True)
-        self.meta_notes_edit.setFixedHeight(64)
-        self.meta_notes_edit.editing_committed.connect(self._flush_pending_metadata_save)
-        self.meta_notes_edit.textChanged.connect(self._on_notes_text_changed)
-
-        self.summary_source_label = _ro_value("—")
-        self.summary_size_label = _ro_value("—")
-
-        _add_summary_row(0, "会话 ID", self.summary_session_label)
-        _add_summary_row(1, "采集模式", self.summary_mode_label)
-        _add_summary_row(2, "受试者 ID", self.meta_subject_edit)
-        _add_summary_row(3, "采集手别", self.meta_hand_combo)
-        _add_summary_row(4, "实验任务", self.meta_task_edit)
-        _add_summary_row(5, "实验备注", self.meta_notes_edit, top_align=True)
-        _add_summary_row(6, "来源与采样", self.summary_source_label)
-        _add_summary_row(7, "文件大小", self.summary_size_label)
-        summary_box.addWidget(self.summary_grid_widget)
-
-        self.meta_status_label = QLabel(
-            "修改受试者、手别、任务或备注后将自动保存至本地 ZIP 与台账。"
-        )
-        self.meta_status_label.setProperty("role", "caption")
-        self.meta_status_label.setAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        )
-        self.meta_status_label.setWordWrap(True)
-        summary_box.addWidget(self.meta_status_label)
-        inspector_layout.addWidget(summary_card)
+        self.inspector = SessionInspector()
+        self.inspector.commit_requested.connect(self._flush_pending_metadata_save)
+        self.inspector.notes_changed.connect(self._on_notes_text_changed)
+        self.inspector.draft_changed.connect(self._update_cloud_buttons)
+        inspector_layout.addWidget(self.inspector)
+        # Existing integrations address these controls; ownership stays in the inspector.
+        for name in (
+            "summary_title_label", "summary_session_label", "summary_mode_label",
+            "summary_source_label", "summary_size_label", "selected_quality_pill",
+            "meta_subject_edit", "meta_hand_combo", "meta_task_edit", "meta_notes_edit",
+            "meta_status_label", "summary_grid", "summary_grid_widget",
+        ):
+            setattr(self, name, getattr(self.inspector, name))
+        self.retry_metadata_button = QPushButton("重试 ZIP 同步")
+        self.retry_metadata_button.clicked.connect(self.retry_metadata)
+        self.retry_metadata_button.hide()
+        inspector_layout.addWidget(self.retry_metadata_button)
 
         # Upload & Cloud Playback Card
         upload_card = QFrame()
@@ -512,12 +446,6 @@ class SessionManagementPanel(QWidget):
         storage_layout.addWidget(self.gc_drawer)
         root.addWidget(storage_card)
 
-        self.cloud_poll = QTimer(self)
-        self.cloud_poll.setInterval(120)
-        self.cloud_poll.timeout.connect(self._poll_cloud_action)
-        self._net_poll = QTimer(self)
-        self._net_poll.setInterval(60)
-        self._net_poll.timeout.connect(self._poll_net_action)
         self._notes_save_timer = QTimer(self)
         self._notes_save_timer.setSingleShot(True)
         self._notes_save_timer.setInterval(800)
@@ -526,8 +454,9 @@ class SessionManagementPanel(QWidget):
         self._set_action_state(False)
         self._sync_account_badge()
         for control in (self.mode_filter, self.upload_filter, self.quality_filter):
-            control.currentIndexChanged.connect(self.refresh)
-        self.search.textChanged.connect(self.refresh)
+            control.currentIndexChanged.connect(self._schedule_query)
+        self.search.textChanged.connect(self._start_search_debounce)
+
 
     def is_cloud_busy(self) -> bool:
         return self._net_future is not None
@@ -535,232 +464,655 @@ class SessionManagementPanel(QWidget):
     def shutdown(self) -> None:
         if self._closed:
             return
-        self._notes_save_timer.stop()
         self._flush_pending_metadata_save()
         self._closed = True
-        self.cloud_poll.stop()
-        self._net_poll.stop()
-        self._net_executor.shutdown(wait=False, cancel_futures=True)
-        future = self._net_future
-        if future is None:
-            self.ledger.close()
-        else:
-            ledger = self.ledger
-            future.add_done_callback(lambda _future: ledger.close())
+        self._notes_save_timer.stop()
+        self._search_timer.stop()
+        self._change_timer.stop()
+        self.backend.shutdown()
 
-    def _sync_account_badge(self) -> None:
-        logged_in = (
-            self.upload_manager is not None and self.upload_manager.client.access_token is not None
-        )
-        if logged_in:
-            self.account_pill.set_status("已登录平台", "positive")
-        else:
-            self.account_pill.set_status("未登录", "neutral")
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.shutdown()
+        super().closeEvent(event)
 
-    def _set_action_state(self, enabled: bool) -> None:
-        for button in (
-            self.open_button,
-            self.export_button,
-            self.delete_button,
-            self.save_tag_button,
-        ):
-            button.setEnabled(enabled)
-        self._update_cloud_buttons()
-
-    def _update_cloud_buttons(self) -> None:
-        available = self.upload_manager is not None
-        record = self._selected_record()
-        mirror = self.ledger.get_cloud_mirror(record.session_id) if record else None
-        exp_id = mirror.get("experiment_id") if mirror else None
-        job = (
-            self.ledger.get_upload_job_for_session(record.session_id, file_hash=record.sha256)
-            if record else None
-        )
-        already_completed = bool(record and record.uploaded and exp_id is not None)
-        active_job = bool(job and job.get("status") in {"queued", "uploading", "ingesting"})
-        uploading_this = bool(self._cloud_future is not None and active_job)
-        if hasattr(self, "meta_subject_edit"):
-            editable = record is not None and not active_job
-            for widget in (
-                self.meta_subject_edit,
-                self.meta_hand_combo,
-                self.meta_task_edit,
-                self.meta_notes_edit,
-            ):
-                widget.setEnabled(editable)
-        if hasattr(self, "sync_meta_button"):
-            self.sync_meta_button.setEnabled(
-                available
-                and record is not None
-                and exp_id is not None
-                and not self.is_cloud_busy()
-            )
-        if hasattr(self, "upload_button"):
-            self.upload_button.setEnabled(
-                available and record is not None and not already_completed and not uploading_this
-            )
-            self.upload_button.setText("已上传" if already_completed else "上传到平台")
-            self.replay_button.setEnabled(available and record is not None and exp_id is not None)
-        if hasattr(self, "sync_button"):
-            busy = self.is_cloud_busy()
-            self.sync_button.setEnabled(available and not busy)
-            self.login_button.setEnabled(available and not busy)
-            self.logout_button.setEnabled(available and not busy)
-            self.devices_button.setEnabled(available and not busy)
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._flush_pending_metadata_save()
+        super().hideEvent(event)
 
     def _selected_id(self) -> str | None:
-        selected = self.table.selectedItems()
-        if not selected:
-            return None
-        return str(selected[0].data(Qt.ItemDataRole.UserRole))
+        rows = self.table.selectionModel().selectedRows()
+        return rows[0].data(Qt.ItemDataRole.UserRole) if rows else None
 
     def _selected_record(self) -> LocalSessionRecord | None:
-        session_id = self._selected_id()
-        return self._records.get(session_id) if session_id else None
+        return self._records.get(self._selected_id())
 
-    def refresh(self) -> None:
-        self._flush_pending_metadata_save()
-        previous_id = self._selected_id()
-        self.ledger.discover_bundles()
-        records = self.ledger.list_sessions(
-            search=self.search.text(),
-            mode=self.mode_filter.currentData(),
-            uploaded=self.upload_filter.currentData(),
-            quality_state=self.quality_filter.currentData(),
+    def _filter_snapshot(self) -> dict[str, Any]:
+        return {
+            "search": self.search.text(), "mode": self.mode_filter.currentData(),
+            "uploaded": self.upload_filter.currentData(),
+            "quality_state": self.quality_filter.currentData(),
+            "sort_by": SessionTableModel.SORT_FIELDS[self._sort_column],
+            "descending": self._sort_order == Qt.SortOrder.DescendingOrder,
+        }
+
+    def _start_search_debounce(self, *_args) -> None:
+        # Invalidate immediately, including results arriving during the debounce.
+        self._query_version += 1
+        self._search_timer.start()
+
+    def _sort_requested(self, column: int, order) -> None:
+        self._sort_column, self._sort_order = column, order
+        if hasattr(self, "inspector"):
+            self._schedule_query()
+
+    def _schedule_query(self, *_args) -> None:
+        if self._closed:
+            return
+        self._query_version += 1
+        self._search_timer.stop()
+        self._dispatch_query()
+
+    def _dispatch_query(self) -> None:
+        if self._closed:
+            return
+        if self._query_running:
+            self._query_again = True
+            return
+        self._query_running = True
+        self._query_again = False
+        self.backend.reads.submit(
+            "query", partial(self.backend.query, self._query_version, self._filter_snapshot()),
         )
+
+    def refresh(self, *_args, discover: bool = True) -> None:
+        if self._closed:
+            return
+        self._flush_pending_metadata_save()
+        if not discover:
+            self._schedule_query()
+            return
+        if self._discovery_pending:
+            return
+        self._discovery_pending = True
+        self.refresh_button.setEnabled(False)
+        self._set_list_feedback("正在后台发现实验…")
+        self.backend.storage.submit("discover", self.backend.discover)
+        self._schedule_query()
+
+    def accept_bundle_summary(self, summary: dict) -> None:
+        if not self._closed:
+            self.backend.storage.submit(
+                "summary", partial(self.backend.register_summary, copy.deepcopy(summary)),
+            )
+
+    def _request_snapshot(self, sid: str) -> None:
+        if self._closed:
+            return
+        if sid in self._snapshot_pending:
+            self._snapshot_again.add(sid)
+            return
+        self._snapshot_pending.add(sid)
+        token, _ = self.backend.reads.submit("snapshot", partial(self.backend.snapshot, sid))
+        self._operation_sessions[("snapshot", token)] = sid
+
+    @Slot(object)
+    def _ledger_changed(self, session_id) -> None:
+        if self._closed:
+            return
+        if session_id:
+            self._changed_ids.add(str(session_id))
+        elif self._selected_id():
+            self._changed_ids.add(self._selected_id())
+        self._update_cloud_buttons()
+        record = self._selected_record()
+        if record:
+            self._render_upload_state(record)
+        if not self._change_timer.isActive():
+            self._change_timer.start()
+
+    def _drain_changes(self) -> None:
+        ids, self._changed_ids = self._changed_ids, set()
+        for sid in ids:
+            self._request_snapshot(sid)
+
+    def _replace_records(self, records: list[LocalSessionRecord]) -> None:
+        sid = self._selected_id()
+        # A read begun before an edit/publication cannot roll a row backwards.
+        for index, record in enumerate(records):
+            current = self._records.get(record.session_id)
+            if current and (
+                current.metadata_revision, current.metadata_synced_revision
+            ) > (record.metadata_revision, record.metadata_synced_revision):
+                records[index] = current
         self._records = {record.session_id: record for record in records}
-        with QSignalBlocker(self.table):
-            self.table.setRowCount(0)
-            reselect_row = -1
-            for record in records:
-                row = self.table.rowCount()
-                self.table.insertRow(row)
-                if previous_id and record.session_id == previous_id:
-                    reselect_row = row
-                values = self._record_row_values(record)
-                for column, value in enumerate(values):
-                    item = QTableWidgetItem(str(value))
-                    item.setData(Qt.ItemDataRole.UserRole, record.session_id)
-                    item.setToolTip(str(value))
-                    if column == 5:
-                        item.setTextAlignment(
-                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                        )
-                    self.table.setItem(row, column, item)
-            if records:
-                self.table.selectRow(reselect_row if reselect_row >= 0 else 0)
+        with QSignalBlocker(self.table.selectionModel()):
+            self.table_model.set_records(records)
+            row = self.table_model.row_for_session(sid)
+            if row < 0 and records:
+                row = 0
+            if row >= 0:
+                self.table.selectRow(row)
         self.list_count_label.setText(f"{len(records)} 条记录")
         self.empty_label.setVisible(not records)
         self._show_selected()
-        self._refresh_usage()
+        if self._selected_id():
+            self._request_snapshot(self._selected_id())
 
-    @staticmethod
-    def _record_row_values(record: LocalSessionRecord) -> tuple[str, ...]:
-        return (
-            record.created_utc or record.finalized_utc or "未知",
-            record.session_id,
-            "离散" if record.mode == "discrete" else "连续",
-            record.subject_id or "—",
-            record.quality_state,
-            _format_bytes(record.size_bytes),
-            "已上传" if record.uploaded else "未上传",
-        )
+    def _merge_record(self, record: LocalSessionRecord | None) -> None:
+        if record is None:
+            return
+        old = self._records.get(record.session_id)
+        if old and (old.metadata_revision, old.metadata_synced_revision) > (
+            record.metadata_revision, record.metadata_synced_revision,
+        ):
+            return
+        if record.session_id in self._records:
+            self._records[record.session_id] = record
+            self.table_model.update_record(record)
+        if self.inspector.session_id == record.session_id:
+            self.inspector.show_record(record)
+            self._update_details_view(record)
+        self._update_cloud_buttons()
 
-    def _refresh_usage(self) -> None:
-        usage = self.gc.inspect_usage()
+    def _apply_snapshot(self, result: dict) -> None:
+        sid = result["session_id"]
+        self._cloud_state[sid] = result
+        self._merge_record(result["record"])
+        if sid == self._selected_id() and (record := self._selected_record()):
+            self._render_upload_state(record)
+            self._rebuild_tag_chips(record)
+
+    @Slot(int, str, object)
+    def _task_completed(self, token: int, operation: str, result: Any) -> None:
+        if self._closed:
+            return
+        if operation == "query":
+            self._query_running = False
+            if result["version"] == self._query_version:
+                self._replace_records(result["records"])
+                self.query_applied.emit(result["version"])
+            if (self._query_again or result["version"] != self._query_version
+                    ) and not self._search_timer.isActive():
+                self._dispatch_query()
+        elif operation == "snapshot":
+            sid = self._operation_sessions.pop(("snapshot", token))
+            self._snapshot_pending.discard(sid)
+            self._apply_snapshot(result)
+            if sid in self._snapshot_again:
+                self._snapshot_again.discard(sid)
+                self._request_snapshot(sid)
+        elif operation in {"discover", "summary"}:
+            self._discovery_pending = False
+            self.refresh_button.setEnabled(True)
+            self._set_list_feedback("")
+            if operation == "summary":
+                self._apply_snapshot(result)
+            self._schedule_query()
+            self._refresh_usage()
+        elif operation == "metadata":
+            sid, generation = self._metadata_tokens.pop(token)
+            self._merge_record(result["record"])
+            self.inspector.acknowledge(
+                sid, generation, self._records.get(sid, result["record"]),
+            )
+            self._request_snapshot(sid)
+            self._schedule_query()
+        elif operation in {"tags", "retry"}:
+            self._apply_snapshot(result)
+            self._schedule_query()
+        elif operation == "usage":
+            self._storage_busy.discard("usage")
+            self._apply_usage(result)
+        elif operation == "export":
+            self._storage_busy.discard("export")
+            sid = self._operation_sessions.pop(("export", token))
+            self._set_list_feedback(f"实验 {sid} 已导出至 {result}")
+        elif operation == "delete":
+            self._storage_busy.discard("delete")
+            self.session_deleted.emit(result)
+            self._schedule_query()
+            self._refresh_usage()
+        elif operation == "gc":
+            self._storage_busy.discard("gc")
+            if result.usage_after:
+                self._apply_usage(result.usage_after)
+            self._set_list_feedback(
+                f"已释放 {_format_bytes(result.total_freed_bytes)} · "
+                f"保护未上传正式包 {len(result.protected_unuploaded_zip_paths)} 个。"
+                + (" 清理错误：" + "；".join(result.errors) if result.errors else ""),
+            )
+            self._schedule_query()
+        elif operation == "upload_start":
+            sid = self._upload_session_id
+            self._cloud_future = result
+            mailbox = self._mailbox
+
+            def finished(done: Future) -> None:
+                try:
+                    outcome = done.result()
+                except Exception as exc:
+                    mailbox.emit("failed", 0, "upload", (sid, exc))
+                else:
+                    mailbox.emit("completed", 0, "upload", (sid, outcome))
+
+            result.add_done_callback(finished)
+        elif operation == "upload":
+            sid, outcome = result
+            self._cloud_future = None
+            self._upload_session_id = None
+            self._request_snapshot(sid)
+            self._schedule_query()
+            if outcome.ingest_status in {"succeeded", "completed"}:
+                self._set_list_feedback(
+                    f"实验 {sid} 上传完成，平台实验 #{outcome.experiment_id}",
+                )
+            else:
+                self._set_list_feedback(f"实验 {sid} 平台入库失败，请查看上传状态后重试。")
+        elif operation.startswith("net:"):
+            self._complete_network(operation[4:], result)
+        self._update_cloud_buttons()
+        self.task_finished.emit(operation)
+
+    @Slot(int, str, object)
+    def _task_failed(self, token: int, operation: str, error: Any) -> None:
+        if self._closed:
+            return
+        if operation == "query":
+            self._query_running = False
+            if self._query_again and not self._search_timer.isActive():
+                self._dispatch_query()
+        elif operation == "snapshot":
+            sid = self._operation_sessions.pop(("snapshot", token))
+            self._snapshot_pending.discard(sid)
+            self._snapshot_again.discard(sid)
+        elif operation == "metadata":
+            sid, generation = self._metadata_tokens.pop(token)
+            self.inspector.fail(sid, generation, str(error))
+        elif operation in {"discover", "summary"}:
+            self._discovery_pending = False
+            self.refresh_button.setEnabled(True)
+        elif operation in {"upload_start", "upload"}:
+            if operation == "upload":
+                sid, error = error
+            else:
+                sid = self._upload_session_id
+            self._cloud_future = None
+            self._upload_session_id = None
+            if sid == self._selected_id():
+                self.upload_status.setText(f"上传失败：{error}")
+            if sid:
+                self._request_snapshot(sid)
+        elif operation.startswith("net:"):
+            self._net_future = None
+            action = {
+                "net:login": "登录", "net:logout": "登出", "net:devices": "设备列表",
+                "net:sync": "同步", "net:meta_sync": "平台元数据同步",
+            }.get(operation, "平台操作")
+            self.account_status.setText(f"{action}失败：{error}")
+        self._storage_busy.discard(operation)
+        self._operation_sessions.pop((operation, token), None)
+        labels = {
+            "metadata": "自动保存", "query": "查询实验", "snapshot": "读取实验状态",
+            "discover": "发现实验", "summary": "登记新实验", "usage": "统计存储",
+            "export": "导出实验", "delete": "删除实验", "gc": "存储清理",
+            "tags": "保存标签", "retry": "重试 ZIP 同步",
+            "upload": "上传", "upload_start": "开始上传",
+        }
+        self._set_list_feedback(f"{labels.get(operation, '平台操作')}失败：{error}")
+        self._update_cloud_buttons()
+        self.task_failed.emit(operation, str(error))
+
+    def _apply_usage(self, usage) -> None:
+        self._last_usage = usage
         percent = min(100, int(round(usage.usage_ratio * 100)))
         self.quota_bar.setValue(percent)
         self.quota_text.setText(
             f"{percent}% · {_format_bytes(usage.total_used_bytes)} / "
-            f"{_format_bytes(usage.quota_bytes)}"
+            f"{_format_bytes(usage.quota_bytes)}",
         )
         self.storage_summary.setText(
             f"未上传正式包 {usage.unuploaded_zip_count} 个 · "
             f"已上传缓存 {usage.uploaded_cache_zip_count} 个 · "
             f"原始视频 {_format_bytes(usage.raw_video_bytes)} · "
             f"可用磁盘 {_format_bytes(usage.disk_free_bytes)}"
-            + ("（已超配额）" if usage.quota_exceeded else "")
+            + ("（已超配额）" if usage.quota_exceeded else ""),
         )
 
-    def _show_selected(self) -> None:
-        current_id = self._selected_id()
-        if (
-            self._active_session_id is not None
-            and self._active_session_id != current_id
-            and not self._populating_summary
-        ):
-            self._flush_pending_metadata_save()
+    def _refresh_usage(self) -> None:
+        if "usage" not in self._storage_busy:
+            self._storage_busy.add("usage")
+            self.backend.storage.submit("usage", self.backend.usage)
 
+    def _show_selected(self, *_args: object) -> None:
+        if self._closed:
+            return
         record = self._selected_record()
-        same_session = record is not None and record.session_id == self._active_session_id
-        self._active_session_id = record.session_id if record is not None else None
-        self._populating_summary = True
-        try:
+        sid = record.session_id if record else None
+        changed = sid != self.inspector.session_id
+        if changed:
+            self._flush_pending_metadata_save()
             self._notes_save_timer.stop()
-            if record is None:
-                self.selected_quality_pill.set_status("未选择", "neutral")
-                self.summary_session_label.setText("未选择实验")
-                self.summary_mode_label.setText("—")
-                self.meta_subject_edit.clear()
-                self.meta_hand_combo.setCurrentIndex(2)
-                self.meta_task_edit.clear()
-                self.meta_notes_edit.clear()
-                self.summary_source_label.setText("—")
-                self.summary_size_label.setText("—")
-                self.meta_status_label.setText("请在左侧列表选择一条实验记录。")
-                self._rebuild_tag_chips(None)
-                self.upload_state_pill.set_status("未选择", "neutral")
-                self.upload_progress_bar.hide()
-                self.upload_status.setText("请在左侧列表选择一条实验记录。")
-                self.details.clear()
-                self.tag_name.clear()
-                self.tag_value.clear()
-                return
-
-            q_tone = {
-                "TRACKED": "positive",
-                "WEAK": "warning",
-                "NO_HAND": "danger",
-            }.get(record.quality_state, "neutral")
-            self.selected_quality_pill.set_status(record.quality_state, q_tone)
-            mode_text = "离散手势" if record.mode == "discrete" else "连续采集"
-            source_text = "Mock 模拟" if record.source_kind == "mock" else record.source_kind
-            self.summary_session_label.setText(record.session_id)
-            self.summary_mode_label.setText(mode_text)
-            self.meta_subject_edit.setText(record.subject_id or "")
-            hand_idx = self.meta_hand_combo.findData(record.hand_side)
-            self.meta_hand_combo.setCurrentIndex(hand_idx if hand_idx >= 0 else 2)
-            self.meta_task_edit.setText("" if record.task == "free" else (record.task or ""))
-            self.meta_notes_edit.setPlainText(record.notes or "")
-            self.summary_source_label.setText(
-                f"{source_text} · EMG {record.sample_rate_hz} Hz · 视觉 {record.rate_hint_fps} FPS"
-            )
-            self.summary_size_label.setText(_format_bytes(record.size_bytes))
-            if record.metadata_error:
-                self.meta_status_label.setText(
-                    f"本地编辑已保存，ZIP 同步失败：{record.metadata_error}；导出或上传时会重试。"
-                )
-            elif record.metadata_pending:
-                self.meta_status_label.setText("本地编辑已保存，ZIP 正在后台同步。")
-            elif not same_session:
-                self.meta_status_label.setText(
-                    "修改受试者、手别、任务或备注后将自动保存至本地 ZIP 与台账。"
-                )
-        finally:
-            self._populating_summary = False
-            self._set_action_state(record is not None)
-
+        self.inspector.show_record(record)
+        self._set_action_state(record is not None)
         self._rebuild_tag_chips(record)
-        self._render_upload_state(record)
-        self._update_details_view(record)
-
-        if record.tags:
-            name, value = next(iter(record.tags.items()))
-            self.tag_name.setText(name)
-            self.tag_value.setText(value)
+        if record:
+            self._render_upload_state(record)
+            self._update_details_view(record)
+            if changed:
+                self._request_snapshot(sid)
+                name, value = next(iter(record.tags.items()), ("", ""))
+                self.tag_name.setText(name)
+                self.tag_value.setText(value)
         else:
-            self.tag_name.clear()
-            self.tag_value.clear()
+            self.details.clear()
+            self.upload_state_pill.set_status("未选择", "neutral")
+            self.upload_progress_bar.hide()
+            self.upload_status.setText("请在左侧列表选择一条实验记录。")
+
+    def _sync_account_badge(self) -> None:
+        logged_in = self.upload_manager and self.upload_manager.client.access_token is not None
+        self.account_pill.set_status(
+            "已登录平台" if logged_in else "未登录", "positive" if logged_in else "neutral",
+        )
+
+    def _set_action_state(self, enabled: bool) -> None:
+        for button in (self.open_button, self.export_button, self.delete_button,
+                       self.save_tag_button):
+            button.setEnabled(enabled)
+        self._update_cloud_buttons()
+
+    def _update_cloud_buttons(self) -> None:
+        if not hasattr(self, "upload_button"):
+            return
+        record = self._selected_record()
+        state = self._cloud_state.get(record.session_id, {}) if record else {}
+        job, mirror = state.get("job") or {}, state.get("mirror") or {}
+        exp_id = mirror.get("experiment_id")
+        active = bool(record and (record.session_id == self._upload_session_id or
+                      job.get("status") in {"queued", "uploading", "ingesting"}))
+        complete = bool(record and record.uploaded and exp_id is not None)
+        available = self.upload_manager is not None
+        self.inspector.set_editable(bool(record and not active))
+        self.retry_metadata_button.setEnabled(bool(record and record.metadata_error))
+        self.retry_metadata_button.setVisible(bool(record and record.metadata_error))
+        self.upload_button.setEnabled(bool(
+            available and record and not complete and self._upload_session_id is None,
+        ))
+        self.upload_button.setText("已上传" if complete else "上传到平台")
+        self.replay_button.setEnabled(bool(available and record and exp_id is not None))
+        self.sync_meta_button.setEnabled(bool(
+            available and record and exp_id is not None and not self.is_cloud_busy(),
+        ))
+        for button in (
+            self.sync_button, self.login_button, self.logout_button, self.devices_button,
+        ):
+            button.setEnabled(available and not self.is_cloud_busy())
+        self.export_button.setEnabled(bool(record and "export" not in self._storage_busy))
+        self.delete_button.setEnabled(bool(record and not active and
+                                          "delete" not in self._storage_busy))
+        self.cleanup_button.setEnabled("gc" not in self._storage_busy)
+
+    def _on_notes_text_changed(self) -> None:
+        if not self._closed and self.inspector.session_id:
+            self._notes_save_timer.start()
+
+    def _flush_pending_metadata_save(self, *_args: object) -> None:
+        if self._closed:
+            return
+        self._notes_save_timer.stop()
+        pending = self.inspector.pending()
+        if pending is None:
+            return
+        sid, generation, values = pending
+        self.meta_status_label.setText("正在保存本地编辑…")
+        token, _ = self.backend.storage.submit(
+            "metadata", partial(self.backend.save_metadata, sid, generation, values),
+        )
+        self._metadata_tokens[token] = sid, generation
+
+    def retry_metadata(self) -> None:
+        record = self._selected_record()
+        if record:
+            ledger, backend, sid = self.ledger, self.backend, record.session_id
+
+            def retry():
+                ledger.sync_metadata(sid)
+                return backend.snapshot(sid)
+
+            self.backend.storage.submit("retry", retry)
+
+    def _run_net_task(self, op: str, busy_text: str, fn, *, sid=None) -> None:
+        if self._closed or self.upload_manager is None or self.is_cloud_busy():
+            return
+        self._net_session_id = sid
+        self.account_status.setText(busy_text)
+        if op == "meta_sync":
+            # Only metadata upload depends on local edits. Authentication does not
+            # wait behind ZIP discovery/export/GC.
+            _, barrier = self.backend.storage.submit("barrier", lambda: None)
+
+            def after_commits():
+                barrier.result()
+                return fn()
+
+            work = after_commits
+        else:
+            work = fn
+        _, self._net_future = self.backend.network.submit("net:" + op, work)
+        self._update_cloud_buttons()
+
+    def _complete_network(self, op: str, result) -> None:
+        self._net_future = None
+        if op == "login":
+            self.password_edit.clear()
+            self.account_status.setText("已登录平台，可手动上传选中实验或同步云端记录。")
+        elif op == "logout":
+            self.account_status.setText("已登出平台账号。")
+        elif op == "devices":
+            devices = result or []
+            current = next((item for item in devices if item.get("isCurrent")), None)
+            self.account_status.setText(
+                f"已登记设备 {len(devices)} 台"
+                + (f"，当前设备 {current.get('deviceLabel')}" if current else ""),
+            )
+        elif op == "sync":
+            self.account_status.setText(
+                f"云端同步完成：更新 {sum(item.applied for item in result)} 条，"
+                f"清理 {sum(item.purged for item in result)} 条。",
+            )
+            self._schedule_query()
+        elif op == "meta_sync":
+            message = (
+                f"云端记录版本冲突（当前版本 {result.current_change_seq}），请先同步云端实验。"
+                if isinstance(result, MetadataConflict) else "云端实验描述与标签已同步更新。"
+            )
+            self._set_list_feedback(message)
+            if self._net_session_id == self._selected_id():
+                self.upload_status.setText(message)
+            if self._net_session_id:
+                self._request_snapshot(self._net_session_id)
+        self._sync_account_badge()
+
+    def login_platform(self) -> None:
+        if not self.upload_manager:
+            return
+        username, password = self.username_edit.text().strip(), self.password_edit.text()
+        if not username or not password:
+            self.account_toggle.setChecked(True)
+            self.account_status.setText("请输入用户名和密码")
+            return
+        self._run_net_task("login", "正在登录平台…",
+                           partial(self.upload_manager.client.login, username, password))
+
+    def logout_platform(self) -> None:
+        if self.upload_manager:
+            self._run_net_task("logout", "正在登出平台…", self.upload_manager.client.logout)
+
+    def refresh_devices(self) -> None:
+        if self.upload_manager:
+            self._run_net_task("devices", "正在查询已登记设备…",
+                               self.upload_manager.client.list_devices)
+
+    def upload_selected(self) -> None:
+        self._flush_pending_metadata_save()
+        record = self._selected_record()
+        if not record or not self.upload_manager or self._upload_session_id is not None:
+            return
+        if self.upload_manager.client.access_token is None:
+            self.account_toggle.setChecked(True)
+            self.account_status.setText("请先登录平台；登录成功后请再次点击“上传到平台”。")
+            self.upload_status.setText("尚未登录平台，请先在上方登录（当前选中实验已保留）。")
+            self.username_edit.setFocus()
+            return
+        if self.upload_manager.gate.frozen:
+            self.upload_status.setText("采集进行中，暂不可开始上传。")
+            return
+        sid, ledger, manager = record.session_id, self.ledger, self.upload_manager
+        backend = self.backend
+        self._upload_session_id = sid
+
+        def start():
+            backend.require_saved(sid)
+            current = ledger.get_session(sid)
+            if current is None:
+                raise KeyError(sid)
+            return manager.submit_bundle(current)
+
+        self.backend.storage.submit("upload_start", start)
+        self.upload_state_pill.set_status("排队中", "warning")
+        self.upload_progress_bar.setRange(0, 0)
+        self.upload_progress_bar.show()
+        self.upload_status.setText("上传任务已排队…")
+        self._update_cloud_buttons()
+
+    def open_replay(self) -> None:
+        sid = self._selected_id()
+        mirror = self._cloud_state.get(sid, {}).get("mirror") or {}
+        if self.upload_manager and (experiment_id := mirror.get("experiment_id")) is not None:
+            QDesktopServices.openUrl(QUrl(self.upload_manager.replay_url(experiment_id)))
+
+    def sync_cloud(self) -> None:
+        if not self.upload_manager or self.upload_manager.client.access_token is None:
+            self.account_toggle.setChecked(True)
+            self.account_status.setText("请先登录平台后再同步云端实验。")
+            return
+        mirror = MirrorSyncClient(self.upload_manager.client, self.ledger)
+        self._run_net_task("sync", "正在同步云端实验镜像…", mirror.sync_all)
+
+    def sync_selected_metadata_cloud(self) -> None:
+        self._flush_pending_metadata_save()
+        record = self._selected_record()
+        if not record or not self.upload_manager:
+            return
+        if self.upload_manager.client.access_token is None:
+            self.account_toggle.setChecked(True)
+            self.account_status.setText("请先登录平台后再同步实验元数据。")
+            return
+        sid, ledger, client = record.session_id, self.ledger, self.upload_manager.client
+        backend = self.backend
+
+        def sync():
+            backend.require_saved(sid)
+            current = ledger.get_session(sid)
+            mirror = ledger.get_cloud_mirror(sid) or {}
+            exp_id = mirror.get("experiment_id")
+            if current is None or exp_id is None:
+                raise ValueError("当前实验尚未关联云端实验 ID")
+            description = " | ".join(part for part in (current.task, current.notes) if part)
+            tags = [f"{k}:{v}" if v else k for k, v in sorted(current.tags.items())]
+            return MirrorSyncClient(client, ledger).update_metadata(
+                exp_id, description=description, tags=tags,
+                expected_change_seq=mirror.get("version"),
+            )
+
+        self._run_net_task("meta_sync", "正在同步实验元数据…", sync, sid=sid)
+
+    def remove_session_tag(self, name: str) -> None:
+        if (sid := self._selected_id()) and name:
+            self.backend.storage.submit("tags", partial(self.backend.tag, sid, name, None))
+
+    def _save_tag(self) -> None:
+        sid, name = self._selected_id(), self.tag_name.text().strip()
+        if sid and name:
+            self.backend.storage.submit(
+                "tags", partial(self.backend.tag, sid, name, self.tag_value.text().strip()),
+            )
+
+    def open_selected(self) -> None:
+        if record := self._selected_record():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(record.bundle_path).parent)))
+
+    def export_selected(self) -> None:
+        self._flush_pending_metadata_save()
+        record = self._selected_record()
+        if not record or "export" in self._storage_busy:
+            return
+        destination, _ = QFileDialog.getSaveFileName(
+            self, "导出实验 ZIP", record.session_id + ".zip", "ZIP (*.zip)",
+        )
+        if destination:
+            self._storage_busy.add("export")
+            token, _ = self.backend.storage.submit(
+                "export", partial(self.backend.export, record.session_id, destination),
+            )
+            self._operation_sessions[("export", token)] = record.session_id
+            self._set_list_feedback("正在后台导出实验 ZIP…")
+            self._update_cloud_buttons()
+
+    def delete_selected(self) -> None:
+        self._flush_pending_metadata_save()
+        record = self._selected_record()
+        if not record or "delete" in self._storage_busy:
+            return
+        answer = QMessageBox.question(
+            self, "删除本地实验",
+            f"确定永久删除本地实验「{record.session_id}」（{_format_bytes(record.size_bytes)}）"
+            "及其本地 ZIP 文件？此操作不可撤销。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._storage_busy.add("delete")
+            self.backend.storage.submit("delete", partial(self.backend.delete, record.session_id))
+            self._update_cloud_buttons()
+
+    def _update_gc_config(self) -> None:
+        self.config.gc.auto_clean_uploaded_cache = self.auto_uploaded.isChecked()
+        self.config.gc.auto_clean_raw_video_days = (
+            self.video_days.value() if self.auto_video.isChecked() else None
+        )
+
+    def run_cleanup(self) -> None:
+        if "gc" in self._storage_busy:
+            return
+        options = {
+            "clean_uploaded_cache": self.cleanup_uploaded.isChecked(),
+            "clean_all_raw_videos": self.cleanup_videos.isChecked(),
+            "clean_raw_videos_older_than_days": (
+                self.video_days.value() if self.auto_video.isChecked() else None
+            ),
+        }
+        if any(options.values()):
+            targets = []
+            if options["clean_uploaded_cache"]:
+                targets.append("已上传缓存 ZIP")
+            if options["clean_all_raw_videos"]:
+                targets.append("全部原始视频")
+            elif options["clean_raw_videos_older_than_days"]:
+                targets.append(f"超过 {self.video_days.value()} 天的原始视频")
+            if QMessageBox.question(
+                self, "确认存储清理",
+                "即将清理：" + "、".join(targets) + "。未上传正式实验 ZIP 受保护，是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            ) != QMessageBox.StandardButton.Yes:
+                return
+        self._flush_pending_metadata_save()
+        self._storage_busy.add("gc")
+        self.backend.storage.submit(
+            "gc", partial(self.backend.cleanup, options, copy.deepcopy(self.config.gc)),
+        )
+        self._update_cloud_buttons()
 
     def _update_details_view(self, record: LocalSessionRecord) -> None:
         quality = json.dumps(record.quality, ensure_ascii=False, indent=2, sort_keys=True)
@@ -809,8 +1161,8 @@ class SessionManagementPanel(QWidget):
         self.list_status_label.setVisible(bool(message))
 
     def _render_upload_state(self, record: LocalSessionRecord) -> None:
-        job = self.ledger.get_upload_job_for_session(record.session_id, file_hash=record.sha256)
-        mirror = self.ledger.get_cloud_mirror(record.session_id)
+        state = self._cloud_state.get(record.session_id, {})
+        job, mirror = state.get("job"), state.get("mirror")
         exp_id = mirror.get("experiment_id") if mirror else None
         frozen = bool(self.upload_manager and self.upload_manager.gate.frozen)
         status = str(job.get("status")) if job else ""
@@ -889,401 +1241,6 @@ class SessionManagementPanel(QWidget):
             self.upload_progress_label.setText("")
             self.upload_status.setText("尚未上传；点击“上传到平台”开始分片上传。")
 
-    def _run_net_task(self, op: str, busy_text: str, fn: Any) -> None:
-        if self._closed or self.upload_manager is None or self.is_cloud_busy():
-            return
-        self._net_op = op
-        self.account_status.setText(busy_text)
-        self._net_future = self._net_executor.submit(fn)
-        self._update_cloud_buttons()
-        self._net_poll.start()
-
-    def _poll_net_action(self) -> None:
-        if self._net_future is None or not self._net_future.done():
-            return
-        self._net_poll.stop()
-        future, self._net_future = self._net_future, None
-        op = self._net_op
-        self._net_op = ""
-        try:
-            result = future.result()
-        except Exception as exc:
-            if op == "login":
-                self.account_status.setText(f"登录失败：{exc}")
-            elif op == "logout":
-                self.account_status.setText(f"登出失败：{exc}")
-            elif op == "devices":
-                self.account_status.setText(f"设备列表失败：{exc}")
-            elif op == "sync":
-                self.account_status.setText(f"同步失败：{exc}")
-            elif op == "meta_sync":
-                self.upload_status.setText(f"平台元数据同步失败：{exc}")
-                self.meta_status_label.setText(f"平台元数据同步失败：{exc}")
-            self._sync_account_badge()
-            self._update_cloud_buttons()
-            return
-
-        if op == "login":
-            self.password_edit.clear()
-            self.account_status.setText("已登录平台，可手动上传选中实验或同步云端记录。")
-        elif op == "logout":
-            self.account_status.setText("已登出平台账号。")
-        elif op == "devices":
-            devices = result or []
-            current = next((item for item in devices if item.get("isCurrent")), None)
-            self.account_status.setText(
-                f"已登记设备 {len(devices)} 台"
-                + (f"，当前设备 {current.get('deviceLabel')}" if current else "")
-            )
-        elif op == "sync":
-            results = result or []
-            applied = sum(item.applied for item in results)
-            purged = sum(item.purged for item in results)
-            self.account_status.setText(f"云端同步完成：更新 {applied} 条，清理 {purged} 条。")
-            self.refresh()
-        elif op == "meta_sync":
-            if isinstance(result, MetadataConflict):
-                msg = (
-                    f"云端记录已发生版本冲突（当前版本 {result.current_change_seq}），"
-                    "请先点击“同步云端实验”后再重试。"
-                )
-                self.upload_status.setText(msg)
-                self.meta_status_label.setText(msg)
-            else:
-                self.upload_status.setText("云端实验描述与标签已同步更新。")
-                self.meta_status_label.setText("云端实验描述与标签已同步更新。")
-                self.refresh()
-
-        self._sync_account_badge()
-        self._update_cloud_buttons()
-
-    def login_platform(self) -> None:
-        if self.upload_manager is None:
-            return
-        username = self.username_edit.text().strip()
-        password = self.password_edit.text()
-        if not username or not password:
-            self.account_toggle.setChecked(True)
-            self.account_status.setText("请输入用户名和密码")
-            return
-        client = self.upload_manager.client
-        self._run_net_task(
-            "login",
-            "正在登录平台…",
-            lambda: client.login(username, password),
-        )
-
-    def logout_platform(self) -> None:
-        if self.upload_manager is None:
-            return
-        client = self.upload_manager.client
-        self._run_net_task("logout", "正在登出平台…", client.logout)
-
-    def refresh_devices(self) -> None:
-        if self.upload_manager is None:
-            return
-        client = self.upload_manager.client
-        self._run_net_task("devices", "正在查询已登记设备…", client.list_devices)
-
-    def upload_selected(self) -> None:
-        self._flush_pending_metadata_save()
-        record = self._selected_record()
-        if record is None or self.upload_manager is None:
-            return
-        if self.upload_manager.client.access_token is None:
-            self.account_toggle.setChecked(True)
-            self.account_status.setText("请先登录平台；登录成功后请再次点击“上传到平台”。")
-            self.upload_status.setText("尚未登录平台，请先在上方登录（当前选中实验已保留）。")
-            self.username_edit.setFocus()
-            return
-        try:
-            self._cloud_future = self.upload_manager.submit_bundle(record)
-        except (UploadFrozen, OSError, ValueError) as exc:
-            self.upload_state_pill.set_status("暂不可上传", "warning")
-            self.upload_status.setText(f"上传暂不可用：{exc}")
-            return
-        self._cloud_action = "upload"
-        self.upload_state_pill.set_status("排队中", "warning")
-        self.upload_progress_label.setText("排队等待")
-        self.upload_progress_bar.setRange(0, 0)
-        self.upload_progress_bar.show()
-        self.upload_status.setText("上传任务已排队…")
-        self._update_cloud_buttons()
-        self.cloud_poll.start()
-
-    def open_replay(self) -> None:
-        record = self._selected_record()
-        if record is None or self.upload_manager is None:
-            return
-        mirror = self.ledger.get_cloud_mirror(record.session_id)
-        experiment_id = mirror.get("experiment_id") if mirror else None
-        if experiment_id is None:
-            self.upload_status.setText("尚未获得平台实验 ID，请等待平台处理完成或同步云端状态。")
-            return
-        QDesktopServices.openUrl(QUrl(self.upload_manager.replay_url(experiment_id)))
-
-    def sync_cloud(self) -> None:
-        if self.upload_manager is None or self.upload_manager.client.access_token is None:
-            self.account_toggle.setChecked(True)
-            self.account_status.setText("请先登录平台后再同步云端实验。")
-            return
-        client = self.upload_manager.client
-        ledger = self.ledger
-        self._run_net_task(
-            "sync",
-            "正在同步云端实验镜像…",
-            lambda: MirrorSyncClient(client, ledger).sync_all(),
-        )
-
-    def _poll_cloud_action(self) -> None:
-        if self._cloud_future is None:
-            self.cloud_poll.stop()
-            return
-        if not self._cloud_future.done():
-            record = self._selected_record()
-            if record is not None:
-                self._render_upload_state(record)
-            return
-        self.cloud_poll.stop()
-        future, self._cloud_future = self._cloud_future, None
-        try:
-            result = future.result()
-        except Exception as exc:
-            self.upload_state_pill.set_status("上传失败", "danger")
-            self.upload_progress_label.setText("")
-            self.upload_progress_bar.hide()
-            self.upload_status.setText(f"上传失败：{exc}")
-            self._update_cloud_buttons()
-            return
-        self.upload_state_pill.set_status(
-            "已上传" if result.experiment_id else "平台处理中",
-            "positive" if result.experiment_id else "warning",
-        )
-        self.upload_progress_label.setText("")
-        self.upload_progress_bar.hide()
-        self.upload_status.setText(
-            f"上传完成，平台实验 #{result.experiment_id}"
-            if result.experiment_id
-            else "上传完成，平台正在处理中，请稍后刷新。"
-        )
-        self.refresh()
-
-    def _on_notes_text_changed(self) -> None:
-        if self._populating_summary or self._active_session_id is None:
-            return
-        self._notes_save_timer.start()
-
-    def _flush_pending_metadata_save(self, *_args: object) -> None:
-        self._notes_save_timer.stop()
-        session_id = self._active_session_id
-        if self._populating_summary or not session_id:
-            return
-        record = self._records.get(session_id)
-        if record is None:
-            return
-
-        new_subject = self.meta_subject_edit.text().strip() or None
-        new_hand = str(self.meta_hand_combo.currentData() or "unknown")
-        raw_task = self.meta_task_edit.text().strip()
-        new_task = raw_task or "free"
-        new_notes = self.meta_notes_edit.toPlainText().strip() or None
-
-        if (
-            new_subject == record.subject_id
-            and new_hand == record.hand_side
-            and new_task == (record.task or "free")
-            and new_notes == record.notes
-        ):
-            return
-
-        try:
-            updated = self.ledger.update_session_metadata(
-                session_id,
-                subject_id=new_subject,
-                hand_side=new_hand,
-                task=raw_task or None,
-                notes=new_notes,
-            )
-        except (RuntimeError, OSError, ValueError, KeyError) as exc:
-            self.meta_status_label.setText(f"自动保存失败：{exc}")
-            self._populating_summary = True
-            try:
-                self.meta_subject_edit.setText(record.subject_id or "")
-                hand_idx = self.meta_hand_combo.findData(record.hand_side)
-                self.meta_hand_combo.setCurrentIndex(hand_idx if hand_idx >= 0 else 2)
-                self.meta_task_edit.setText("" if record.task == "free" else (record.task or ""))
-                self.meta_notes_edit.setPlainText(record.notes or "")
-            finally:
-                self._populating_summary = False
-            return
-
-        self._records[session_id] = updated
-        new_values = self._record_row_values(updated)
-        with QSignalBlocker(self.table):
-            for row in range(self.table.rowCount()):
-                first = self.table.item(row, 0)
-                if first is not None and str(first.data(Qt.ItemDataRole.UserRole)) == session_id:
-                    for c_idx in (3, 5):
-                        cell = self.table.item(row, c_idx)
-                        if cell is not None:
-                            cell.setText(new_values[c_idx])
-                            cell.setToolTip(new_values[c_idx])
-                    break
-        if self._selected_id() == session_id:
-            self.summary_size_label.setText(_format_bytes(updated.size_bytes))
-            self._update_details_view(updated)
-
-        mirror = self.ledger.get_cloud_mirror(session_id)
-        if mirror and mirror.get("experiment_id") is not None:
-            self.meta_status_label.setText(
-                "本地编辑已保存，ZIP 将在后台同步；云端描述与标签可点下方“同步到平台”。"
-            )
-        else:
-            self.meta_status_label.setText(
-                "本地编辑已保存，ZIP 将在后台同步；导出与上传会等待同步完成。"
-            )
-        self._render_upload_state(updated)
-        self._update_cloud_buttons()
-
-    def sync_selected_metadata_cloud(self) -> None:
-        self._flush_pending_metadata_save()
-        record = self._selected_record()
-        if record is None or self.upload_manager is None:
-            return
-        mirror = self.ledger.get_cloud_mirror(record.session_id)
-        experiment_id = mirror.get("experiment_id") if mirror else None
-        if experiment_id is None:
-            self.upload_status.setText("当前实验尚未关联云端实验 ID，请先上传后再同步。")
-            return
-        if self.upload_manager.client.access_token is None:
-            self.account_toggle.setChecked(True)
-            self.account_status.setText("请先登录平台后再同步实验元数据。")
-            return
-
-        desc_parts = [record.task] if record.task else []
-        if record.notes:
-            desc_parts.append(record.notes)
-        description = " | ".join(desc_parts)
-        platform_tags = [
-            f"{k}:{v}" if v else k for k, v in sorted(record.tags.items())
-        ]
-        expected_seq = mirror.get("version") if mirror else None
-        client = self.upload_manager.client
-        ledger = self.ledger
-        self._run_net_task(
-            "meta_sync",
-            f"正在同步实验 #{experiment_id} 元数据…",
-            lambda: MirrorSyncClient(client, ledger).update_metadata(
-                experiment_id,
-                description=description,
-                tags=platform_tags,
-                expected_change_seq=expected_seq,
-            ),
-        )
-
-    def remove_session_tag(self, name: str) -> None:
-        record = self._selected_record()
-        if record is None or not name:
-            return
-        self.ledger.remove_tag(record.session_id, name)
-        self.refresh()
-
-    def _save_tag(self) -> None:
-        record = self._selected_record()
-        name = self.tag_name.text().strip()
-        if record is None or not name:
-            return
-        tags = dict(record.tags)
-        tags[name] = self.tag_value.text().strip()
-        self.ledger.set_tags(record.session_id, tags)
-        self.refresh()
-
-    def open_selected(self) -> None:
-        record = self._selected_record()
-        if record:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(record.bundle_path).parent)))
-
-    def export_selected(self) -> None:
-        record = self._selected_record()
-        if record is None:
-            return
-        destination, _ = QFileDialog.getSaveFileName(
-            self, "导出实验 ZIP", record.session_id + ".zip", "ZIP (*.zip)"
-        )
-        if destination:
-            try:
-                self.ledger.export_bundle(record.session_id, destination)
-            except Exception as exc:
-                self.upload_status.setText(f"导出失败，本地编辑仍保留：{exc}")
-                return
-            self.upload_status.setText(f"已导出本地副本至 {destination}")
-
-    def delete_selected(self) -> None:
-        record = self._selected_record()
-        if record is None:
-            return
-        answer = QMessageBox.question(
-            self,
-            "删除本地实验",
-            f"确定永久删除本地实验「{record.session_id}」（{_format_bytes(record.size_bytes)}）"
-            f"及其本地 ZIP 文件？此操作不可撤销。",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            self.ledger.delete_session(record.session_id)
-        except (RuntimeError, OSError) as exc:
-            self._set_list_feedback(str(exc))
-            return
-        self.session_deleted.emit(record.session_id)
-        self.refresh()
-
-    def _update_gc_config(self) -> None:
-        self.config.gc.auto_clean_uploaded_cache = self.auto_uploaded.isChecked()
-        self.config.gc.auto_clean_raw_video_days = (
-            self.video_days.value() if self.auto_video.isChecked() else None
-        )
-        self.gc.update_config(self.config.gc)
-
-    def run_cleanup(self) -> None:
-        if (
-            self.cleanup_uploaded.isChecked()
-            or self.cleanup_videos.isChecked()
-            or self.auto_video.isChecked()
-        ):
-            usage = self.gc.inspect_usage()
-            targets = []
-            if self.cleanup_uploaded.isChecked():
-                targets.append(f"已上传缓存 ZIP（{usage.uploaded_cache_zip_count} 个）")
-            if self.cleanup_videos.isChecked():
-                targets.append(f"全部原始视频（{_format_bytes(usage.raw_video_bytes)}）")
-            elif self.auto_video.isChecked():
-                targets.append(f"超过 {self.video_days.value()} 天的原始视频")
-            answer = QMessageBox.question(
-                self,
-                "确认存储清理",
-                "即将清理："
-                + "、".join(targets)
-                + "。\n未上传正式实验 ZIP 仍受保护不会被删除，是否继续？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-        result = self.gc.run_one_click_cleanup(
-            clean_uploaded_cache=self.cleanup_uploaded.isChecked(),
-            clean_all_raw_videos=self.cleanup_videos.isChecked(),
-            clean_raw_videos_older_than_days=(
-                self.video_days.value() if self.auto_video.isChecked() else None
-            ),
-        )
-        self.refresh()
-        self.storage_summary.setText(
-            f"已释放 {_format_bytes(result.total_freed_bytes)} · "
-            f"保护未上传正式包 {len(result.protected_unuploaded_zip_paths)} 个。"
-        )
 
 
 __all__ = ["ApiError", "SessionManagementPanel"]

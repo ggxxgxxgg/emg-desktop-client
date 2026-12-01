@@ -24,6 +24,7 @@ from emg_client.emg.contracts import EmgBatch
 from emg_client.gui.app import EmgMainWindow
 from emg_client.gui.session_management import SessionManagementPanel
 from emg_client.storage.sqlite_repo import SessionLedger
+from tests.gui_wait import wait_panel, wait_until
 from tests.test_s013_cloud_integration import MemoryCredentials
 
 
@@ -291,6 +292,7 @@ def test_async_session_management_slow_http_upload_and_isolation(
     panel = SessionManagementPanel(cfg, upload_manager=manager)
     panel.show()
     panel.refresh()
+    wait_panel(panel)
     panel.table.selectRow(0)
     selected_before = panel._selected_id()
 
@@ -327,6 +329,7 @@ def test_async_session_management_slow_http_upload_and_isolation(
 
         # Failed upload must NOT overwrite logged-in account status
         panel.upload_selected()
+        wait_until(lambda: panel._upload_session_id is None)
         deadline = time.monotonic() + 3.0
         while panel._cloud_future is not None and time.monotonic() < deadline:
             QTest.qWait(20)
@@ -338,10 +341,12 @@ def test_async_session_management_slow_http_upload_and_isolation(
         # Retry succeeds, replay only enables after experiment_id returns, duplicate upload blocked
         state["fail_upload"] = False
         panel.upload_selected()
+        wait_until(lambda: panel._upload_session_id is None)
         deadline = time.monotonic() + 5.0
         while panel._cloud_future is not None and time.monotonic() < deadline:
             QTest.qWait(20)
         assert "77" in panel.upload_status.text()
+        wait_panel(panel)
         assert panel.replay_button.isEnabled()
         assert not panel.upload_button.isEnabled()
         assert panel.upload_button.text() == "已上传"

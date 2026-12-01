@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -11,7 +12,7 @@ import threading
 import time
 import zipfile
 import zlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -111,6 +112,33 @@ class SessionLedger(MetadataSyncRepository):
         self._closing = threading.Event()
         self._sync_requested: set[str] = set()
         self._sync_thread: threading.Thread | None = None
+        self._change_lock = threading.RLock()
+        self._change_listeners: set[Callable[[str | None], None]] = set()
+
+    def subscribe_changes(self, callback: Callable[[str | None], None]) -> Callable[[], None]:
+        """Observe this instance's async publications/upload progress without polling.
+
+        Notifications run on the producing thread after commit. Consumers must queue
+        any UI work and unsubscribe before destruction. Cross-process changes still
+        arrive through P4 summaries or explicit discovery.
+        """
+        with self._change_lock:
+            self._change_listeners.add(callback)
+
+        def unsubscribe() -> None:
+            with self._change_lock:
+                self._change_listeners.discard(callback)
+
+        return unsubscribe
+
+    def notify_changed(self, session_id: str | None) -> None:
+        with self._change_lock:
+            listeners = tuple(self._change_listeners)
+        for callback in listeners:
+            try:
+                callback(session_id)
+            except Exception:
+                logging.getLogger(__name__).exception("Ledger change observer failed")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -604,7 +632,15 @@ class SessionLedger(MetadataSyncRepository):
         quality_state: str | None = None,
         tag_name: str | None = None,
         tag_value: str | None = None,
+        sort_by: str = "sort_utc",
+        descending: bool = True,
     ) -> list[LocalSessionRecord]:
+        if sort_by not in {
+            "sort_utc", "session_id", "mode", "subject_id", "quality_state",
+            "size_bytes", "uploaded",
+        }:
+            raise ValueError(f"Unknown session sort field: {sort_by}")
+        order = "DESC" if descending else "ASC"
         clauses = ["deleted_at IS NULL", "bundle_missing = 0"]
         params: list[Any] = []
         if search.strip():
@@ -635,7 +671,7 @@ class SessionLedger(MetadataSyncRepository):
             rows = db.execute(
                 "SELECT * FROM sessions WHERE "
                 + " AND ".join(clauses)
-                + " ORDER BY sort_utc DESC, session_id",
+                + f" ORDER BY {sort_by} {order}, session_id",
                 params,
             ).fetchall()
             return self._records_with_tags(db, rows)
@@ -823,6 +859,8 @@ class SessionLedger(MetadataSyncRepository):
                     datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z"),
                 ),
             )
+
+        self.notify_changed(session_id)
 
     def get_upload_job_for_session(
         self, session_id: str, *, file_hash: str | None = None

@@ -166,7 +166,7 @@ def workbench(tmp_path, monkeypatch):
     controller._session = {"session_id": "stop-failure"}
     window.cloud_upload_manager.set_collection_active(True)
     monkeypatch.setattr(window, "show_notice", Mock())
-    monkeypatch.setattr(window.session_panel, "refresh", Mock())
+    monkeypatch.setattr(window.session_panel, "accept_bundle_summary", Mock())
     controller.stop_session()
     yield controller, supervisor
     controller._ready = False
@@ -217,7 +217,9 @@ def test_failed_ble_stop_reaches_real_zip_and_returns_gui_to_idle(workbench, fai
         assert controller._state == "idle"
         assert not controller._pending
         assert controller.window.task_panel.start_button.isEnabled()
-        controller.window.session_panel.refresh.assert_called_once()
+        controller.window.session_panel.accept_bundle_summary.assert_called_once_with(
+            saved.payload["bundle_summary"],
+        )
         assert controller.window.show_notice.call_args.kwargs.get("error", False) is (
             failure == "write"
         )

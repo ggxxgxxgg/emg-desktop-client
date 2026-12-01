@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from emg_client.config.models import AppConfig
 from emg_client.gui.session_management import SessionManagementPanel
 from emg_client.storage.sqlite_repo import SessionLedger
+from tests.gui_wait import wait_panel, wait_until
 
 
 @pytest.fixture
@@ -79,14 +80,20 @@ def test_management_panel_refresh_details_and_explicit_delete(
     _bundle(tmp_path)
     panel = SessionManagementPanel(AppConfig(data_root_dir=str(tmp_path)))
     panel.refresh()
-    assert panel.table.rowCount() == 1
+    wait_panel(panel)
+    assert panel.table.model().rowCount() == 1
     assert "session-1" in panel.details.toPlainText()
     panel.table.selectRow(0)
     panel.tag_name.setText("cohort")
     panel.tag_value.setText("pilot")
     panel.save_tag_button.click()
+    wait_until(lambda: panel.ledger.list_sessions()[0].tags == {"cohort": "pilot"})
     assert panel.ledger.list_sessions()[0].tags == {"cohort": "pilot"}
     monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
     panel.delete_button.click()
+    wait_until(lambda: not (tmp_path / "session-1.zip").exists())
     assert not (tmp_path / "session-1.zip").exists()
     assert panel.ledger.list_sessions() == []
+    panel.shutdown()
+    wait_until(panel.backend.stopped.is_set)
+    panel.close()

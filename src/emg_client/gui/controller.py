@@ -916,7 +916,7 @@ class WorkbenchController(QObject):
         elif event == Event.SESSION_STOPPED:
             if role == Role.P4_STORAGE and request == Command.STOP_SESSION:
                 if summary := payload.get("bundle_summary"):
-                    self.window.refresh_session_panel_if_created()
+                    self.window.refresh_session_panel_if_created(summary)
                     filename = Path(summary["zip_path"]).name
                     if self._session_error or self._failed_roles:
                         self.window.show_notice(

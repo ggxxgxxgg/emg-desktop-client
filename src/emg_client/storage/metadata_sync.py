@@ -188,6 +188,8 @@ class MetadataSyncRepository:
                     (str(exc), session_id),
                 )
             raise
+        finally:
+            self.notify_changed(session_id)
 
     def _acknowledge_metadata(self, session_id: str, path: Path, publication: Any) -> None:
         with self._metadata_transaction(durable=True) as db:

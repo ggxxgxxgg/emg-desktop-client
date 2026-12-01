@@ -350,7 +350,7 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         border-top-right-radius: 8px;
         border-bottom-right-radius: 8px;
     }}
-    QListWidget, QTableWidget {{
+    QListWidget, QTableWidget, QTableView {{
         background: {tokens['surface']};
         border: 1px solid {tokens['border']};
         border-radius: 10px;
@@ -360,10 +360,10 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         selection-background-color: {tokens['accent_soft']};
         selection-color: {tokens['text']};
     }}
-    QTableWidget::item {{
+    QTableWidget::item, QTableView::item {{
         padding: 5px 8px;
     }}
-    QTableWidget::item:selected {{
+    QTableWidget::item:selected, QTableView::item:selected {{
         background: {tokens['accent_soft']};
         color: {tokens['text']};
     }}
@@ -414,7 +414,7 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         color: {tokens['text']};
     }}
     QPushButton:focus, QToolButton:focus, QLineEdit:focus, QComboBox:focus,
-    QSpinBox:focus, QDoubleSpinBox:focus, QListWidget:focus, QTableWidget:focus,
+    QSpinBox:focus, QDoubleSpinBox:focus, QListWidget:focus, QTableWidget:focus, QTableView:focus,
     QTextEdit:focus, QPlainTextEdit:focus, QCheckBox:focus {{
         border: 1px solid {tokens['focus']};
         outline: none;
