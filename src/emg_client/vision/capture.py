@@ -421,17 +421,18 @@ class SyntheticCameraSource(CameraFrameSource):
         if not self._is_open or not self._is_streaming or self._frame_buffers is None:
             return None
 
+        t_mono_ns = time.monotonic_ns()
         if self._realtime_pacing and self._target_fps > 0.0:
-            period_ns = int(1_000_000_000.0 / self._target_fps)
-            now_ns = time.monotonic_ns()
-            if self._next_frame_mono_ns > now_ns:
-                sleep_s = (self._next_frame_mono_ns - now_ns) / 1_000_000_000.0
-                if sleep_s > 0.0:
-                    time.sleep(min(sleep_s, 0.05))
-            self._next_frame_mono_ns = max(now_ns, self._next_frame_mono_ns) + period_ns
+            period_ns = max(1, int(1_000_000_000.0 / self._target_fps))
+            wait_ns = self._next_frame_mono_ns - t_mono_ns
+            if wait_ns > 0:
+                time.sleep(min(wait_ns / 1_000_000_000.0, 0.05))
+                t_mono_ns = time.monotonic_ns()
+            # Keep the cadence anchored and skip elapsed slots without emitting a backlog.
+            late_ns = max(0, t_mono_ns - self._next_frame_mono_ns)
+            self._next_frame_mono_ns += (late_ns // period_ns + 1) * period_ns
 
         self._seq_num += 1
-        t_mono_ns = time.monotonic_ns()
 
         buf = self._frame_buffers[self._seq_num & 1]
         # Stamp 4-byte sequence signature in top-left pixel row without allocating a new image

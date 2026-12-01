@@ -6,6 +6,7 @@ import queue
 import time
 import tracemalloc
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import cv2
@@ -45,6 +46,7 @@ from emg_client.vision import (
     SyntheticCameraSource,
     VisionFramePacket,
     apply_continuous_hook_if_enabled,
+    capture,
     load_hand_landmarker_model_bytes,
     resolve_hand_landmarker_model_path,
 )
@@ -442,6 +444,75 @@ def test_real_v4l2_2k_usb_camera_mjpeg_and_keep_alive_if_present() -> None:
     finally:
         src.close()
         assert src.is_open is False
+
+
+@pytest.mark.parametrize("late_periods", [0, 4])
+def test_synthetic_pacing_keeps_phase_after_late_reads(
+    monkeypatch: pytest.MonkeyPatch, late_periods: int,
+) -> None:
+    period_ns = 8_333_333
+    start_ns = 1_000_000_000
+    now_ns = start_ns
+    requests: list[int] = []
+
+    def sleep(seconds: float) -> None:
+        nonlocal now_ns
+        sleep_ns = round(seconds * 1e9)
+        requests.append(sleep_ns)
+        now_ns += sleep_ns
+
+    monkeypatch.setattr(capture, "time", SimpleNamespace(monotonic_ns=lambda: now_ns, sleep=sleep))
+    source = SyntheticCameraSource(width=8, height=8, target_fps=120, realtime_pacing=True)
+    source.start_session()
+    first = source.read_frame()
+    next_slot = start_ns + (late_periods + 1) * period_ns
+    now_ns = next_slot + 1_000_000
+    late = source.read_frame()
+    now_ns += 2_000_000
+    following = source.read_frame()
+    assert first is not None and late is not None and following is not None
+    assert [first.seq_num, late.seq_num, following.seq_num] == [1, 2, 3]
+    assert late.t_host_mono_ns == next_slot + 1_000_000
+    assert requests == [period_ns - 3_000_000]
+    assert following.t_host_mono_ns == next_slot + period_ns
+    assert tuple(following.pixels[0, 0]) == (3, 0, 0)
+
+
+def test_synthetic_pacing_uses_observed_wakeup_and_resets_for_new_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    period_ns = 8_333_333
+    start_ns = 1_000_000_000
+    now_ns = start_ns
+    requests: list[int] = []
+
+    def sleep(seconds: float) -> None:
+        nonlocal now_ns
+        sleep_ns = round(seconds * 1e9)
+        requests.append(sleep_ns)
+        now_ns += sleep_ns
+        if len(requests) == 1:
+            now_ns += 2 * period_ns + 100_000
+
+    monkeypatch.setattr(capture, "time", SimpleNamespace(monotonic_ns=lambda: now_ns, sleep=sleep))
+    source = SyntheticCameraSource(width=8, height=8, target_fps=120, realtime_pacing=True)
+    source.start_session()
+    source.read_frame()
+    delayed = source.read_frame()
+    resumed = source.read_frame()
+    assert delayed is not None and resumed is not None
+    assert delayed.t_host_mono_ns == start_ns + 3 * period_ns + 100_000
+    assert resumed.t_host_mono_ns == start_ns + 4 * period_ns
+    assert requests == [period_ns, period_ns - 100_000]
+
+    source.stop_session()
+    now_ns += 10_000_000_000
+    source.start_session()
+    restarted = source.read_frame()
+    assert restarted is not None and restarted.t_host_mono_ns == now_ns
+    assert restarted.seq_num == 4
+    assert source.open_count == 1
+    assert len(requests) == 2
 
 
 def test_120hz_synthetic_capture_decoupled_from_100ms_no_hand_inference_spike() -> None:
