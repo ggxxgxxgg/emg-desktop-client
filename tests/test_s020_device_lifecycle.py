@@ -378,6 +378,54 @@ def test_gui_scan_result_can_connect_before_timeout_and_cancel_idle_recovery(tmp
         app.processEvents()
 
 
+def test_p2_poll_during_background_scan_start(tmp_path, monkeypatch):
+    import threading
+
+    from emg_client.emg.ble_source import SimulatedBleGattTransport
+    from emg_client.processes.p2_emg import P2EmgRuntime
+
+    scan_starting = threading.Event()
+    allow_scan_start = threading.Event()
+    start_thread = threading.Thread.start
+
+    def delay_scan_start(thread):
+        if thread.name == "ble-device-scan":
+            scan_starting.set()
+            assert allow_scan_start.wait(3)
+        return start_thread(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", delay_scan_start)
+    config = AppConfig(data_root_dir=str(tmp_path))
+    config.emg.source_kind = "ble"
+    statuses = queue.Queue()
+    runtime = P2EmgRuntime(config, queue.Queue(), statuses,
+                           ble_transport=SimulatedBleGattTransport())
+    runtime._background_mode = True
+    request = command(Command.DISCOVER_DEVICES, {"emg_config": asdict(config.emg)}, Role.P2_EMG)
+    runtime.handle_command(request)
+    runtime._poll_lifecycle()
+    try:
+        assert scan_starting.wait(3)
+        runtime.poll_device_scan()
+        runtime.handle_command(command(Command.CANCEL_DISCOVERY, role=Role.P2_EMG))
+        assert runtime._scan_stop.is_set()
+    finally:
+        allow_scan_start.set()
+        runtime._lifecycle_thread.join(3)
+        if runtime._scan_thread is not None:
+            runtime._scan_stop.set()
+            runtime._scan_thread.join(3)
+
+    runtime.poll_device_scan()
+    events = list(statuses.queue)
+    assert len(events) >= 2
+    assert all(event.event_type == Event.SCAN_PROGRESS for event in events[:-1])
+    assert all(event.correlation_id == request.command_id for event in events)
+    assert events[-1].event_type == Event.DEVICES_DISCOVERED
+    assert events[-1].payload["cancelled"]
+    assert runtime._scan_thread is None
+
+
 def test_scan_failure_and_shutdown_clear_inflight_work():
     import threading
 

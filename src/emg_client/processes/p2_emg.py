@@ -642,11 +642,14 @@ class P2EmgRuntime:
             self._scan_summary = summary
             self._scan_result = (devices, error)
 
-        self._scan_thread = threading.Thread(target=scan, name="ble-device-scan", daemon=True)
-        self._scan_thread.start()
+        scan_thread = threading.Thread(target=scan, name="ble-device-scan", daemon=True)
+        # The worker loop polls concurrently with the lifecycle thread.
+        scan_thread.start()
+        self._scan_thread = scan_thread
 
     def poll_device_scan(self) -> None:
-        if self._scan_thread is None:
+        scan_thread = self._scan_thread
+        if scan_thread is None:
             return
         while True:
             try:
@@ -655,10 +658,9 @@ class P2EmgRuntime:
                 break
             self.emit_status(StatusEventType.SCAN_PROGRESS,
                              correlation_id=self._scan_command_id, payload=progress)
-        if self._scan_thread.is_alive():
+        if scan_thread.is_alive():
             return
-        self._scan_thread.join()
-        self._scan_thread = None
+        scan_thread.join()
         devices, error = self._scan_result
         self._ble_devices = {device.device_id: device for device in devices}
         self.emit_status(
@@ -670,6 +672,7 @@ class P2EmgRuntime:
             ),
         )
         self._scan_command_id = None
+        self._scan_thread = None
 
     def _handle_device_command(self, cmd: ControlCommand) -> None:
         try:
