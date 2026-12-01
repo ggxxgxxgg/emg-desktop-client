@@ -22,6 +22,7 @@ from emg_client.platform_adapters.base import normalize_ble_device_id
 _SEGMENT_HEADER_STRUCT = struct.Struct(">QH")
 _CHANNELS_16_STRUCT = struct.Struct(">16H")
 _FULL_SEGMENT_16_STRUCT = struct.Struct(">QH16H")
+_SEGMENT_AUDIT_STRUCT = struct.Struct(">qH32x")
 
 _SEGMENT_DTYPE = np.dtype([("tick", ">i8"), ("channels", ">u2"), ("adc", ">u2", (16,))])
 
@@ -218,8 +219,12 @@ class EmgPacketParser:
         self._epoch_last_tick = None
         self._epoch_reason = reason
 
-    def _stream_times(self, ticks: list[int] | np.ndarray, host_ns: int) -> np.ndarray:
-        device_times = np.asarray(ticks, dtype=np.float64) / self._ticks_per_second
+    def _stream_times(
+        self, ticks: list[int] | np.ndarray, host_ns: int,
+        device_times: np.ndarray | None = None,
+    ) -> np.ndarray:
+        if device_times is None:
+            device_times = np.asarray(ticks, dtype=np.float64) / self._ticks_per_second
         if not self._epoch_open:
             self._stream_offset_s = 0.0
             if self._last_stream_s is not None and self._last_stream_host_ns is not None:
@@ -400,6 +405,76 @@ class EmgPacketParser:
             )
         return samples
 
+    def _fast_packet(self, packet: bytes | bytearray | memoryview, host: int) -> EmgBatch | None:
+        """Audit a notification in one pass before committing any parser state.
+
+        Small notifications do not benefit from multiple NumPy reductions. The
+        signed header scan preserves the reference fallback for unusual ticks;
+        ADC conversion still uses an owned float64 array, never the wire view.
+        """
+        try:
+            view = memoryview(packet).cast("B")
+        except TypeError:
+            return None
+        if (len(view) <= 1 or view[0] != BleConstants.PACKET_HEADER
+                or (len(view) - 1) % _SEGMENT_DTYPE.itemsize):
+            return None
+        diag = self._diagnostics
+        threshold = max(2.0, 2.5 * 1000.0 / max(1, diag.nominal_sample_rate_hz))
+        threshold_ticks = threshold * self._ticks_per_second / 1000.0
+        previous = self._epoch_last_tick
+        duplicates = max_delta = 0
+        payload = view[1:]
+        for tick, channels in _SEGMENT_AUDIT_STRUCT.iter_unpack(payload):
+            if tick <= 0 or channels != BleConstants.EMG_CHANNEL_COUNT:
+                return None
+            if previous is not None:
+                delta = tick - previous
+                if delta < 0 or delta > threshold_ticks:
+                    return None
+                duplicates += delta == 0
+                if delta > max_delta:
+                    max_delta = delta
+            previous = tick
+
+        wire = np.frombuffer(payload, dtype=_SEGMENT_DTYPE)
+        ticks = wire["tick"].astype(np.int64)
+        count = len(ticks)
+        first_tick, last_tick = int(ticks[0]), int(ticks[-1])
+        diag.duplicate_tick_count += duplicates
+        diag.max_gap_ms = max(diag.max_gap_ms, max_delta * 1000.0 / self._ticks_per_second)
+        if diag.first_tick_ms is None:
+            diag.first_tick_ms = first_tick * 1000.0 / self._ticks_per_second
+            diag.first_tick_raw = first_tick
+        diag.last_tick_ms = last_tick * 1000.0 / self._ticks_per_second
+        diag.last_tick_raw = self._epoch_last_tick = last_tick
+        diag.total_packets += 1
+        diag.valid_packets += 1
+        diag.valid_samples += count
+        if diag.first_host_mono_ns is None:
+            diag.first_host_mono_ns = host
+            diag.first_packet_samples = count
+        elif diag.last_host_mono_ns is not None and host >= diag.last_host_mono_ns:
+            diag.max_host_gap_ms = max(diag.max_host_gap_ms,
+                                      (host - diag.last_host_mono_ns) / 1_000_000.0)
+        diag.last_host_mono_ns = host
+        diag.update_effective_hz()
+        tick_float = ticks.astype(np.float64)
+        device_times = tick_float / self._ticks_per_second
+        stream_times = self._stream_times(ticks, host, device_times)
+        seq_start = self._next_seq_num
+        self._next_seq_num += count
+        raw_uv = wire["adc"].astype(np.float64)
+        raw_uv -= BleConstants.EMG_RAW_MIDPOINT
+        raw_uv *= BleConstants.EMG_UV_SCALE
+        return EmgBatch(
+            source_kind=self._source_kind, device_id=self._device_id, seq_start=seq_start,
+            t_host_mono_ns=np.full(count, host, dtype=np.int64), t_device_s=device_times,
+            raw_uv=raw_uv, tick_ms=tick_float * 1000.0 / self._ticks_per_second,
+            tick_raw=ticks, tick_unit=self._tick_unit, clock_epoch_id=self._clock_epoch_id,
+            t_stream_s=stream_times, _trusted=True,
+        )
+
     def _fast_batch(
         self, packets: Sequence[tuple[int, bytes | bytearray | memoryview]],
     ) -> EmgBatch | None:
@@ -490,7 +565,7 @@ class EmgPacketParser:
     ) -> EmgBatch | None:
         """Parse a notification; malformed or discontinuous data retains reference auditing."""
         host_ns = time.monotonic_ns() if t_host_mono_ns is None else int(t_host_mono_ns)
-        fast = self._fast_batch(((host_ns, packet),))
+        fast = self._fast_packet(packet, host_ns)
         if fast is not None:
             return fast
         host_ns, ticks, uv_rows = self._parse_segments(packet, t_host_mono_ns=host_ns)
@@ -513,6 +588,9 @@ class EmgPacketParser:
 
     def parse_packets_to_batch(self, packets: Sequence[tuple[int, bytes]]) -> EmgBatch | None:
         """Decode a drained notification group with one set of owned output arrays."""
+        if len(packets) == 1:
+            host, packet = packets[0]
+            return self.parse_packet_to_batch(packet, host)
         fast = self._fast_batch(packets)
         if fast is not None:
             return fast

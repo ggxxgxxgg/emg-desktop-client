@@ -18,12 +18,12 @@ from emg_client.emg.parser import (
     EmgPacketParser,
     Fad3Segment,
     encode_fad3_packet,
-    uv_to_raw_uint16,
 )
 from emg_client.emg.source import EmgDeviceSource
 from emg_client.platform_adapters.base import BleAdapter
 
 DEFAULT_MOCK_DEVICE_ID = "mock:wristband-2000hz"
+_WIRE_SEGMENT = np.dtype([("tick", ">u8"), ("channels", ">u2"), ("adc", ">u2", (16,))])
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +78,26 @@ class MockEmgSource(EmgDeviceSource):
         self._tick_multiplier = 1000 if tick_unit == "us" else 1
         self._realtime_pacing = bool(realtime_pacing)
         self._waveform_config = waveform_config or MockWaveformConfig()
+        self._channel_phases = (
+            np.arange(BleConstants.EMG_CHANNEL_COUNT, dtype=np.float64)[np.newaxis, :]
+            * self._waveform_config.channel_phase_step_rad
+        )
+        self._powerline_phases = 0.5 * self._channel_phases
+        self._harmonic_phases = 0.25 * self._channel_phases
+        cfg = self._waveform_config
+        two_pi = 2.0 * np.pi
+        self._angular_frequencies = np.array([
+            two_pi * cfg.base_freq_hz, two_pi * cfg.powerline_freq_hz,
+            two_pi * (3.0 * cfg.powerline_freq_hz), two_pi * cfg.high_freq_hz,
+        ])[:, None, None]
+        self._amplitudes = np.array([
+            cfg.base_amplitude_uv, cfg.powerline_amplitude_uv,
+            cfg.harmonic_150_amplitude_uv, cfg.high_freq_amplitude_uv,
+        ])[:, None, None]
+        self._phases = np.stack([
+            self._channel_phases, self._powerline_phases,
+            self._harmonic_phases, self._channel_phases,
+        ])
         self._clock_fn = clock_fn
         self._sleep_fn = sleep_fn
         self._rng = np.random.default_rng(self._waveform_config.random_seed)
@@ -246,24 +266,15 @@ class MockEmgSource(EmgDeviceSource):
         t_s = idx[:, np.newaxis] / float(self._sample_rate_hz)
         cfg = self._waveform_config
 
-        ch_offsets = (
-            np.arange(BleConstants.EMG_CHANNEL_COUNT, dtype=np.float64)[np.newaxis, :]
-            * cfg.channel_phase_step_rad
-        )
-        two_pi = 2.0 * np.pi
-
-        carrier = cfg.base_amplitude_uv * np.sin(two_pi * cfg.base_freq_hz * t_s + ch_offsets)
-        powerline_50 = cfg.powerline_amplitude_uv * np.sin(
-            two_pi * cfg.powerline_freq_hz * t_s + 0.5 * ch_offsets
-        )
-        powerline_150 = cfg.harmonic_150_amplitude_uv * np.sin(
-            two_pi * (3.0 * cfg.powerline_freq_hz) * t_s + 0.25 * ch_offsets
-        )
-        high_freq = cfg.high_freq_amplitude_uv * np.sin(
-            two_pi * cfg.high_freq_hz * t_s + ch_offsets
-        )
-
-        uv = cfg.dc_offset_uv + carrier + powerline_50 + powerline_150 + high_freq
+        # Evaluate independent components together, but preserve every scalar
+        # multiply and the original left-to-right summation/quantization order.
+        components = self._angular_frequencies * t_s[None, :, :] + self._phases
+        np.sin(components, out=components)
+        components *= self._amplitudes
+        uv = cfg.dc_offset_uv + components[0]
+        uv += components[1]
+        uv += components[2]
+        uv += components[3]
         if cfg.noise_std_uv > 0.0:
             uv = uv + self._rng.normal(0.0, cfg.noise_std_uv, size=uv.shape)
         return uv
@@ -283,7 +294,30 @@ class MockEmgSource(EmgDeviceSource):
         self._device_sample_cursor += seg_count
 
         uv_matrix = self.synthesize_raw_uv(indices)
-        raw_u16_matrix = uv_to_raw_uint16(uv_matrix)
+        # Synthesis returns a private float64 matrix. Quantize that temporary
+        # in place with the public converter's exact operation order.
+        uv_matrix /= BleConstants.EMG_UV_SCALE
+        uv_matrix += float(BleConstants.EMG_RAW_MIDPOINT)
+        np.rint(uv_matrix, out=uv_matrix)
+        np.clip(uv_matrix, 0, 65535, out=uv_matrix)
+        raw_u16_matrix = uv_matrix.astype(np.uint16)
+
+        if seg_count > 0 and not self._has_pending_packet_fault():
+            # Still exercise the real wire encoder/decoder, without per-sample
+            # segment objects. Python integer arithmetic preserves uint64 wrap
+            # even for deliberately extreme start ticks used in diagnostics.
+            buffer = bytearray(1 + seg_count * _WIRE_SEGMENT.itemsize)
+            buffer[0] = BleConstants.PACKET_HEADER
+            wire = np.ndarray(seg_count, dtype=_WIRE_SEGMENT, buffer=buffer, offset=1)
+            wire["tick"] = [self._sample_index_to_tick_ms(i) & 0xFFFFFFFFFFFFFFFF
+                            for i in indices.tolist()]
+            wire["channels"] = BleConstants.EMG_CHANNEL_COUNT
+            wire["adc"] = raw_u16_matrix
+            packet = bytes(buffer)
+            self._last_encoded_packet = packet
+            self._total_encoded_packets += 1
+            self._total_encoded_segments += seg_count
+            return packet
 
         override_ch_count: int | None = None
         if self._pending_channel_mismatches:
