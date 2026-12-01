@@ -343,7 +343,8 @@ class _RollingMoments:
     """Fixed storage and blockwise sliding sums; O(N*C), including periodic rebasing.
 
     Recompute once per ring turn to bound floating-point drift independent of stream
-    length. Z-score moments are centered on an observed value to avoid DC cancellation.
+    length. Z-score moments are centered on an observed value to avoid DC cancellation;
+    its suffix arrays cache mean offsets and M2/window, while RMS caches square sums.
     """
 
     def __init__(self, window: int, channels: int, *, centered: bool) -> None:
@@ -355,7 +356,15 @@ class _RollingMoments:
         self.suffix = np.zeros((window + 1, channels), dtype=np.float64)
         self.suffix_sq = np.zeros_like(self.suffix) if centered else None
         self.previous_origin = np.zeros(channels, dtype=np.float64)
-        self.steps = np.arange(1, window + 1)[:, None]
+        self.steps = np.arange(1, window + 1, dtype=np.float64)[:, None]
+        self.old_counts = np.maximum(window - np.arange(window + 1)[:, None], 1)
+        self.old_weights = (window - self.steps) / window
+        # Position-dependent factors are constant for the lifetime of this window.
+        # Float64 reciprocals avoid repeated small-batch division; the statistical
+        # accumulators still rebase each turn and retain centered/compensated sums.
+        self.inverse_steps = 1.0 / self.steps
+        self.inverse_window = 1.0 / window
+        self.merge_weights = self.steps * self.old_weights * self.inverse_window
         self.origin = np.zeros(channels, dtype=np.float64)
         self.compensation = np.zeros(channels, dtype=np.float64)
         self.position = 0
@@ -396,8 +405,15 @@ class _RollingMoments:
                 # when the signal settles to a constant after a large transient.
                 self.previous_origin[:] = valid[-1]
                 centered = valid[::-1] - self.previous_origin
-                self.suffix[:-1] = np.cumsum(centered, axis=0)[::-1]
-                self.suffix_sq[:-1] = np.cumsum(np.square(centered), axis=0)[::-1]
+                self.suffix[:-1] = centered.cumsum(axis=0)[::-1]
+                self.suffix[-1].fill(0.0)
+                self.suffix_sq[:-1] = np.square(centered).cumsum(axis=0)[::-1]
+                # The old half does not change until the next ring turn. Store
+                # its mean and M2/window once, rather than deriving them for each batch.
+                means = self.suffix / self.old_counts
+                self.suffix_sq[:] = np.maximum(self.suffix_sq - self.suffix * means, 0)
+                self.suffix_sq *= self.inverse_window
+                self.suffix[:] = means
                 self.total.fill(0.0)
                 self.total_sq.fill(0.0)
             else:
@@ -410,7 +426,7 @@ class _RollingMoments:
             # nonnegative, avoiding catastrophic subtraction as a signal goes quiet.
             if count == self.window:
                 reverse = valid[::-1]
-                sums = np.cumsum(reverse - reverse[0], axis=0)
+                sums = (reverse - reverse[0]).cumsum(axis=0)
                 sums += self.steps[:count] * reverse[0]
                 self.suffix[:-1] = np.maximum(sums[::-1], 0.0)
                 self.total.fill(0.0)
@@ -425,37 +441,56 @@ class _RollingMoments:
             size = min(len(values) - offset, self.window - self.position)
             incoming = values[offset:offset + size]
             slot = self.ring[self.position:self.position + size]
-            counts = np.minimum(self.window, self.seen + self.steps[:size])
+            output = result[offset:offset + size]
+            full = self.seen >= self.window
             if self.centered:
                 if self.position == 0:
                     self.origin[:] = incoming[0]
+                    if full:
+                        # For this turn the old means are fixed offsets from the
+                        # new origin. Reuse the suffix storage until the next rebase.
+                        self.suffix[:] = self.origin - self.previous_origin - self.suffix
                 current = incoming - self.origin
-                sums = np.cumsum(current, axis=0) + self.total
-                sq_sums = np.cumsum(np.square(current), axis=0) + self.total_sq
-                count_new = self.position + self.steps[:size]
-                count_old = counts - count_new
-                tail = self.suffix[self.position + 1:self.position + size + 1]
-                tail_sq = self.suffix_sq[self.position + 1:self.position + size + 1]
-                mean_new = sums / count_new
-                mean_old = tail / np.maximum(count_old, 1)
-                difference = (self.origin - self.previous_origin) + mean_new - mean_old
-                weight_old = count_old / counts
-                mean = mean_new - difference * weight_old
-                m2_new = np.maximum(sq_sums - sums * mean_new, 0)
-                m2_old = np.maximum(tail_sq - tail * mean_old, 0)
-                variance = ((m2_new + m2_old + np.square(difference) * count_new * weight_old)
-                            / counts)
-                result[offset:offset + size] = (current - mean) / np.maximum(
-                    np.sqrt(variance), eps)
+                sums = current.cumsum(axis=0)
+                sums += self.total
+                sq_sums = np.square(current).cumsum(axis=0)
+                sq_sums += self.total_sq
+                # Save the running total before reusing this batch's square sums
+                # as M2, then variance/std. No workspace escapes in the output.
                 self.total_sq[:] = sq_sums[-1]
+                inverse_new = self.inverse_steps[self.position:self.position + size]
+                mean_new = sums * inverse_new
+                sq_sums -= sums * mean_new
+                np.maximum(sq_sums, 0, out=sq_sums)
+                if full:
+                    m2_old = self.suffix_sq[self.position + 1:self.position + size + 1]
+                    difference = (self.suffix[self.position + 1:self.position + size + 1]
+                                  + mean_new)
+                    weight_old = self.old_weights[self.position:self.position + size]
+                    mean_new -= difference * weight_old
+                    np.square(difference, out=difference)
+                    difference *= self.merge_weights[self.position:self.position + size]
+                    sq_sums *= self.inverse_window
+                    sq_sums += m2_old
+                    sq_sums += difference
+                else:
+                    sq_sums *= inverse_new
+                np.sqrt(sq_sums, out=sq_sums)
+                np.maximum(sq_sums, eps, out=sq_sums)
+                np.subtract(current, mean_new, out=output)
+                output /= sq_sums
             else:
-                partial = np.cumsum(incoming - incoming[0], axis=0)
+                partial = (incoming - incoming[0]).cumsum(axis=0)
                 partial += self.steps[:size] * incoming[0]
-                corrected = partial - self.compensation
-                sums = corrected + self.total
-                self.compensation[:] = (sums[-1] - self.total) - corrected[-1]
+                partial -= self.compensation
+                sums = partial + self.total
+                self.compensation[:] = (sums[-1] - self.total) - partial[-1]
                 tails = self.suffix[self.position + 1:self.position + size + 1]
-                result[offset:offset + size] = np.sqrt(np.maximum((sums + tails) / counts, 0))
+                np.add(sums, tails, out=output)
+                output *= self.inverse_window if full else (
+                    self.inverse_steps[self.position:self.position + size])
+                np.maximum(output, 0, out=output)
+                np.sqrt(output, out=output)
             self.total[:] = sums[-1]
             slot[:] = incoming
             self.seen += size
