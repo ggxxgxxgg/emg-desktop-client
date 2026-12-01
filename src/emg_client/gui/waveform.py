@@ -29,6 +29,7 @@ _LEFT_GUTTER_PX = 86
 _RIGHT_PAD_PX = 12
 _TOP_PAD_PX = 20
 _BOTTOM_AXIS_PX = 24
+_TRACE_RASTER_CHUNK_BINS = 64
 _UV_SCALE_STEPS = (10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0)
 _NORM_SCALE_STEPS = (0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0)
 _VIEW_WINDOW_STEPS = (6.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.1, 0.05, 0.025)
@@ -137,6 +138,34 @@ def _pen_for(rgba: int, width: float, style: Qt.PenStyle) -> QPen:
 
 def _pen(color: QColor, width: float, style: Qt.PenStyle = Qt.PenStyle.SolidLine) -> QPen:
     return _pen_for(color.rgba(), width, style)
+
+
+def _raster_trace_parts(
+    painter: QPainter, top: list[QPointF], bottom: list[QPointF], *,
+    dense: bool, y: float, height: float,
+):
+    """Bound Qt's dense polygon/stroker work without changing the visible geometry.
+
+    Disjoint integer clips avoid alpha overdraw. Two extra vertices on either
+    side keep artificial path endpoints outside the visible strip, preserving
+    joins, the envelope fill, and existing caller clipping at any device ratio.
+    """
+    count = len(top)
+    if not dense or count <= 2 * _TRACE_RASTER_CHUNK_BINS:
+        yield top, bottom
+        return
+    for start in range(0, count, _TRACE_RASTER_CHUNK_BINS):
+        end = min(count, start + _TRACE_RASTER_CHUNK_BINS)
+        first, last = max(0, start - 2), min(count, end + 2)
+        left = math.floor(top[start].x()) if start else math.floor(top[0].x()) - 3
+        right = math.floor(top[end].x()) if end < count else math.ceil(top[-1].x()) + 3
+        painter.save()
+        try:
+            painter.setClipRect(QRectF(left, y, right - left, height),
+                                Qt.ClipOperation.IntersectClip)
+            yield top[first:last], bottom[first:last]
+        finally:
+            painter.restore()
 
 
 class EmgWaveformMonitor(QWidget):
@@ -1289,33 +1318,36 @@ class EmgWaveformMonitor(QWidget):
                 bot_pts = [
                     QPointF(float(x), float(y)) for x, y in zip(x_coords, y_min, strict=True)
                 ]
-                if not is_single_sample_bins and fill_alpha > 0:
-                    fill = QColor(wave)
-                    fill.setAlpha(fill_alpha)
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(fill)
-                    painter.drawPolygon(QPolygonF(top_pts + bot_pts[::-1]))
-                if px_per_bin >= 2.0:
-                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                painter.setPen(_pen(wave, 1.45 if px_per_bin >= 2.0 else 1.15))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                if len(top_pts) == 1:
-                    if is_single_sample_bins:
-                        painter.drawEllipse(top_pts[0], 2.0, 2.0)
+                for top_part, bot_part in _raster_trace_parts(
+                    painter, top_pts, bot_pts, dense=px_per_bin < 2.0,
+                    y=center - half_height - 3, height=2 * half_height + 6,
+                ):
+                    if not is_single_sample_bins and fill_alpha > 0:
+                        fill = QColor(wave)
+                        fill.setAlpha(fill_alpha)
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(fill)
+                        painter.drawPolygon(QPolygonF(top_part + bot_part[::-1]))
+                    if px_per_bin >= 2.0:
+                        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    painter.setPen(_pen(wave, 1.45 if px_per_bin >= 2.0 else 1.15))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    if len(top_part) == 1:
+                        if is_single_sample_bins:
+                            painter.drawEllipse(top_part[0], 2.0, 2.0)
+                        else:
+                            painter.drawLine(top_part[0], bot_part[0])
+                    elif is_single_sample_bins:
+                        painter.drawPolyline(QPolygonF(top_part))
                     else:
-                        painter.drawLine(top_pts[0], bot_pts[0])
-                elif is_single_sample_bins:
-                    painter.drawPolyline(QPolygonF(top_pts))
-                else:
-                    # Also draw midline when filling envelope so overlays stay super crisp.
-                    painter.drawPolyline(QPolygonF(top_pts))
-                    painter.drawPolyline(QPolygonF(bot_pts))
-                if is_single_sample_bins and px_per_bin >= 6.0:
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(wave)
-                    for pt in top_pts:
-                        painter.drawEllipse(pt, 2.2, 2.2)
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                        painter.drawPolyline(QPolygonF(top_part))
+                        painter.drawPolyline(QPolygonF(bot_part))
+                    if is_single_sample_bins and px_per_bin >= 6.0:
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(wave)
+                        for pt in top_part:
+                            painter.drawEllipse(pt, 2.2, 2.2)
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
             else:
                 hi = y_max.copy()
                 lo = y_min.copy()
