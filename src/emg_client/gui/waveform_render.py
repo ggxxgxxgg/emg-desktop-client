@@ -7,7 +7,17 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QTextLayout, QTextOption
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QImage,
+    QPainter,
+    QPen,
+    QPixmap,
+    QRegion,
+    QTextLayout,
+    QTextOption,
+)
 
 if TYPE_CHECKING:
     from emg_client.gui.waveform import EmgWaveformMonitor
@@ -22,7 +32,7 @@ class WaveformRenderer:
         self.monitor = monitor
         self._frame_key = None
         self._static_key = None
-        self._layers: dict[str, QPixmap] = {}
+        self._layers: dict[str, QPixmap | QImage] = {}
         self._bounds = {}
         self._style_key = None
         self.colors: dict[str, QColor] = {}
@@ -33,12 +43,14 @@ class WaveformRenderer:
         self._hud_text_key = None
         self._hud_text_layout = None
         self._hud_key = None
+        self._hover_key = None
 
     def clear(self) -> None:
         self._layers.clear()
         self._frame_key = self._static_key = None
         self._hud_text_key = self._hud_text_layout = None
         self._hud_key = None
+        self._hover_key = None
 
     def draw_hud_text(self, painter: QPainter, rect: QRectF, text: str) -> None:
         """Reuse one shaped line with drawText's exact centering and clipping."""
@@ -124,7 +136,7 @@ class WaveformRenderer:
                 tuple(m._channels_to_draw()), m._visible_channels, m._compare_layout,
                 m._per_channel_scale, m._visible_count(), m.pan_offset_samples)
         key = (id(m.model), m.model.generation, view)
-        # Five full surfaces and one small, opaque HUD tile, all within the same budget.
+        # Keep the original frame admission threshold; hover uses only spare bytes.
         pixels = math.ceil(width*dpr) * math.ceil(height*dpr) * 5
         pixels += (math.ceil(330*dpr)+1) * (math.ceil(24*dpr)+1)
         fits = pixels * 4 <= self.cache_limit_bytes
@@ -329,6 +341,67 @@ class WaveformRenderer:
                                   c["accent"], c["surface"], c["text"])
 
     def _hover(self, p, width, height):
+        m = self.monitor
+        channels = m._channels_to_draw()
+        ch = m._hovered_channel
+        if ch not in channels or len(channels) == 1 or m._compare_layout == "overlay":
+            return
+        device, engine = p.device(), p.paintEngine()
+        raster = engine.paintDevice()
+        transform = p.deviceTransform()
+        dpr = device.devicePixelRatioF()
+        # Read back the actual target after its first draw. QWidget text may use
+        # LCD glyphs that cannot be reproduced by drawing into a fresh QImage.
+        if (not isinstance(raster, QImage)
+                or raster.format() not in (QImage.Format.Format_RGB32,
+                    QImage.Format.Format_ARGB32, QImage.Format.Format_ARGB32_Premultiplied)
+                or not transform.isAffine() or p.hasClipping() or p.opacity() != 1.
+                or p.compositionMode() != QPainter.CompositionMode.CompositionMode_SourceOver
+                or transform.m11() != dpr or transform.m22() != dpr
+                or transform.m12() != 0. or transform.m21() != 0.
+                or not transform.dx().is_integer() or not transform.dy().is_integer()):
+            self._draw_hover(p, width, height)
+            return
+        key = (self._frame_key, raster.format(), device.devType(),
+               device.logicalDpiX(), device.logicalDpiY(), p.font(),
+               p.layoutDirection(), p.renderHints())
+        if self._hover_key != key:
+            for name in tuple(self._layers):
+                if name.startswith("hover-"):
+                    del self._layers[name]
+            self._hover_key = key
+        _, y, _, h = m._plot_geometry(width, height)
+        row_h = max(12., max(24., h-6) / len(channels))
+        top = y + 3 + channels.index(ch)*row_h
+        first, last = math.floor(top*dpr), math.ceil((top+row_h)*dpr)
+        if not 0 <= first < last <= self._layers["frame"].height():
+            self._draw_hover(p, width, height)
+            return
+        name = f"hover-{ch}"
+        if name in self._layers:
+            p.drawImage(QPointF(0, first/dpr), self._layers[name])
+            return
+        self._draw_hover(p, width, height)
+        source = QRect(int(transform.dx()), int(transform.dy())+first,
+                       math.ceil(width*dpr), last-first)
+        # System clips can contain just the dirty portion of a QWidget. Cache
+        # only a fully rendered row; contains(rect) tests overlap, not coverage.
+        system_clip = engine.systemClip()
+        if (not raster.rect().contains(source)
+                or (not system_clip.isEmpty()
+                    and not QRegion(source).subtracted(system_clip).isEmpty())):
+            return
+        reserve_hud = (math.ceil(330*dpr)+1) * (math.ceil(24*dpr)+1) * 4
+        required = self.stats()["cache_bytes"] + source.width()*source.height()*4 + reserve_hud
+        if required > self.cache_limit_bytes:
+            return
+        # Keep the owned readback image itself: a QPixmap conversion would need
+        # another temporary row allocation and reduce useful high-DPI cache space.
+        tile = raster.copy(source)
+        tile.setDevicePixelRatio(dpr)
+        self._layers[name] = tile
+
+    def _draw_hover(self, p, width, height):
         m, c = self.monitor, self.colors
         x, y, w, h = m._plot_geometry(width, height)
         channels = m._channels_to_draw()
@@ -384,7 +457,7 @@ class WaveformRenderer:
             tile = frame.copy(QRect(left, top, right-left, bottom-top))
             q = self._painter(tile)
             q.translate(-origin)
-            self._hover(q, width, height)
+            self._draw_hover(q, width, height)
             m._draw_scrub_label(q, rect, m._visible_count(), c["accent"], c["surface"], c["text"])
             q.end()
             self._layers["hud"] = tile

@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import math
+import struct
 import time
 from collections.abc import Sequence
 from functools import lru_cache
 
 import numpy as np
-from PySide6.QtCore import QLineF, QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import (
+    QByteArray,
+    QDataStream,
+    QPointF,
+    QRectF,
+    QSignalBlocker,
+    Qt,
+    QTimer,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPolygonF, QWheelEvent
 from PySide6.QtWidgets import (
     QComboBox,
@@ -140,8 +151,23 @@ def _pen(color: QColor, width: float, style: Qt.PenStyle = Qt.PenStyle.SolidLine
     return _pen_for(color.rgba(), width, style)
 
 
+def _point_polygon(x: np.ndarray, y: np.ndarray) -> QPolygonF:
+    """Load Qt's public double-precision point stream without Python Qt wrappers."""
+    coordinates = np.empty((len(x), 2), dtype=">f8")
+    coordinates[:, 0], coordinates[:, 1] = x, y
+    # Qt_6_0 uses a uint32 length followed by two float64 coordinates per point.
+    # The caller bounds point counts to the current viewport, far below 2**32.
+    stream = QDataStream(QByteArray(struct.pack(">I", len(x)) + coordinates.tobytes()))
+    stream.setVersion(QDataStream.Version.Qt_6_0)
+    stream.setByteOrder(QDataStream.ByteOrder.BigEndian)
+    stream.setFloatingPointPrecision(QDataStream.FloatingPointPrecision.DoublePrecision)
+    polygon = QPolygonF()
+    stream >> polygon
+    return polygon
+
+
 def _raster_trace_parts(
-    painter: QPainter, top: list[QPointF], bottom: list[QPointF], *,
+    painter: QPainter, x: np.ndarray, *,
     dense: bool, y: float, height: float,
 ):
     """Bound Qt's dense polygon/stroker work without changing the visible geometry.
@@ -150,20 +176,20 @@ def _raster_trace_parts(
     side keep artificial path endpoints outside the visible strip, preserving
     joins, the envelope fill, and existing caller clipping at any device ratio.
     """
-    count = len(top)
+    count = len(x)
     if not dense or count <= 2 * _TRACE_RASTER_CHUNK_BINS:
-        yield top, bottom
+        yield 0, count
         return
     for start in range(0, count, _TRACE_RASTER_CHUNK_BINS):
         end = min(count, start + _TRACE_RASTER_CHUNK_BINS)
         first, last = max(0, start - 2), min(count, end + 2)
-        left = math.floor(top[start].x()) if start else math.floor(top[0].x()) - 3
-        right = math.floor(top[end].x()) if end < count else math.ceil(top[-1].x()) + 3
+        left = math.floor(x[start]) if start else math.floor(x[0]) - 3
+        right = math.floor(x[end]) if end < count else math.ceil(x[-1]) + 3
         painter.save()
         try:
             painter.setClipRect(QRectF(left, y, right - left, height),
                                 Qt.ClipOperation.IntersectClip)
-            yield top[first:last], bottom[first:last]
+            yield first, last
         finally:
             painter.restore()
 
@@ -1312,22 +1338,24 @@ class EmgWaveformMonitor(QWidget):
             if smooth:
                 px_per_bin = plot_w / max(1, bins)
                 is_single_sample_bins = bool(np.allclose(y_max, y_min, atol=1e-6))
-                top_pts = [
-                    QPointF(float(x), float(y)) for x, y in zip(x_coords, y_max, strict=True)
-                ]
-                bot_pts = [
-                    QPointF(float(x), float(y)) for x, y in zip(x_coords, y_min, strict=True)
-                ]
-                for top_part, bot_part in _raster_trace_parts(
-                    painter, top_pts, bot_pts, dense=px_per_bin < 2.0,
+                for first, last in _raster_trace_parts(
+                    painter, x_coords, dense=px_per_bin < 2.0,
                     y=center - half_height - 3, height=2 * half_height + 6,
                 ):
+                    part_x = x_coords[first:last]
+                    top_part = _point_polygon(part_x, y_max[first:last])
+                    bot_part = top_part if is_single_sample_bins else _point_polygon(
+                        part_x, y_min[first:last],
+                    )
                     if not is_single_sample_bins and fill_alpha > 0:
                         fill = QColor(wave)
                         fill.setAlpha(fill_alpha)
                         painter.setPen(Qt.PenStyle.NoPen)
                         painter.setBrush(fill)
-                        painter.drawPolygon(QPolygonF(top_part + bot_part[::-1]))
+                        painter.drawPolygon(_point_polygon(
+                            np.concatenate((part_x, part_x[::-1])),
+                            np.concatenate((y_max[first:last], y_min[first:last][::-1])),
+                        ))
                     if px_per_bin >= 2.0:
                         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                     painter.setPen(_pen(wave, 1.45 if px_per_bin >= 2.0 else 1.15))
@@ -1338,10 +1366,10 @@ class EmgWaveformMonitor(QWidget):
                         else:
                             painter.drawLine(top_part[0], bot_part[0])
                     elif is_single_sample_bins:
-                        painter.drawPolyline(QPolygonF(top_part))
+                        painter.drawPolyline(top_part)
                     else:
-                        painter.drawPolyline(QPolygonF(top_part))
-                        painter.drawPolyline(QPolygonF(bot_part))
+                        painter.drawPolyline(top_part)
+                        painter.drawPolyline(bot_part)
                     if is_single_sample_bins and px_per_bin >= 6.0:
                         painter.setPen(Qt.PenStyle.NoPen)
                         painter.setBrush(wave)
@@ -1356,12 +1384,9 @@ class EmgWaveformMonitor(QWidget):
                     lo[1:] = np.maximum(lo[1:], y_max[:-1])
                 lo = np.maximum(lo, hi + 0.6)
                 painter.setPen(_pen(wave, 1))
-                painter.drawLines(
-                    [
-                        QLineF(float(x), float(ya), float(x), float(yb))
-                        for x, ya, yb in zip(x_coords, hi, lo, strict=True)
-                    ]
-                )
+                points = _point_polygon(np.repeat(x_coords, 2),
+                                        np.column_stack((hi, lo)).reshape(-1))
+                painter.drawLines(points.data(), len(points) // 2)
 
     def _draw_y_ticks(
         self,
