@@ -55,6 +55,9 @@ def validate_frame_index(
     return count
 
 
+_SEEK_THRESHOLD_FRAMES = 16
+
+
 def iter_recorded_video_frames(
     video_path: str | Path,
     frames_csv_path: str | Path,
@@ -62,13 +65,17 @@ def iter_recorded_video_frames(
     start_index: int = 0,
     stop_index: int | None = None,
     on_progress: Callable[[], None] | None = None,
+    buffer_count: int = 1,
 ) -> Iterator[VisionFramePacket]:
     """Borrow consecutive decoded frames, failing closed on index/decode mismatches.
 
-    Ranges use original index ordinals (not capture seq). Compressed prefixes are
+    Ranges use original index ordinals (not capture seq). Compressed prefixes seek
+    directly only for verified frame-accurate MJPG AVI streams; otherwise prefixes are
     grabbed sequentially rather than relying on codec-dependent approximate seeks.
     The last range checks EOF, including extra frames absent from the index.
     """
+    if type(buffer_count) is not int or buffer_count < 1:
+        raise ValueError("buffer_count must be a positive integer")
     v_path = Path(video_path)
     c_path = Path(frames_csv_path)
     if not v_path.is_file():
@@ -98,7 +105,11 @@ def iter_recorded_video_frames(
             if v_path.stat().st_size != expected_size:
                 raise ValueError(f"Raw video/index frame count mismatch: {v_path}")
             raw_fh.seek(RAW_FALLBACK_HEADER_STRUCT.size + start_index * frame_nbytes)
-            reusable_rgb = np.empty((int(height), int(width), 3), dtype=np.uint8)
+            rgb_ring = [
+                np.empty((int(height), int(width), 3), dtype=np.uint8)
+                for _ in range(buffer_count)
+            ]
+            ring_idx = 0
             for ordinal, rec in enumerate(record_iter):
                 if ordinal < start_index:
                     continue
@@ -112,7 +123,9 @@ def iter_recorded_video_frames(
                 flat_src = np.frombuffer(chunk, dtype=np.uint8).reshape(
                     (int(height), int(width), 3)
                 )
-                np.copyto(reusable_rgb, flat_src)
+                target = rgb_ring[ring_idx]
+                ring_idx = (ring_idx + 1) % buffer_count
+                np.copyto(target, flat_src)
                 if on_progress is not None:
                     on_progress()
                 yield VisionFramePacket(
@@ -120,7 +133,7 @@ def iter_recorded_video_frames(
                     seq_num=rec.seq_num,
                     t_host_mono_ns=rec.t_host_mono_ns,
                     timestamp_s=rec.timestamp_s,
-                    pixels=reusable_rgb,
+                    pixels=target,
                     pixel_format="BGR" if magic == RAW_BGR_MAGIC else "RGB",
                     width=int(width),
                     height=int(height),
@@ -132,12 +145,30 @@ def iter_recorded_video_frames(
     if not cap.isOpened():
         raise RuntimeError(f"Failed to open recorded video for offline backfill: {v_path}")
 
-    reusable_rgb_buf: np.ndarray | None = None
+    rgb_ring: list[np.ndarray | None] = [None] * buffer_count
+    ring_idx = 0
     try:
+        seeked = False
+        if (
+            start_index > _SEEK_THRESHOLD_FRAMES
+            and hasattr(cap, "get")
+            and hasattr(cap, "set")
+        ):
+            fourcc = int(cap.get(cv2.CAP_PROP_FOURCC))
+            if fourcc == cv2.VideoWriter_fourcc(*"MJPG") and (
+                cap.set(cv2.CAP_PROP_POS_FRAMES, start_index)
+                and int(cap.get(cv2.CAP_PROP_POS_FRAMES)) == start_index
+            ):
+                seeked = True
+                if on_progress is not None:
+                    on_progress()
+
         for ordinal, rec in enumerate(record_iter):
             if ordinal >= end:
                 break
             if ordinal < start_index:
+                if seeked:
+                    continue
                 if not cap.grab():
                     raise ValueError(f"Truncated video before frame {ordinal}: {v_path}")
                 if on_progress is not None:
@@ -149,17 +180,16 @@ def iter_recorded_video_frames(
             h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
             if (rec.width not in (0, w)) or (rec.height not in (0, h)):
                 raise ValueError(f"Video/index dimensions mismatch at frame {ordinal}")
-            if (
-                reusable_rgb_buf is None
-                or reusable_rgb_buf.shape[0] != h
-                or reusable_rgb_buf.shape[1] != w
-            ):
-                reusable_rgb_buf = np.empty((h, w, 3), dtype=np.uint8)
+            target = rgb_ring[ring_idx]
+            if target is None or target.shape[0] != h or target.shape[1] != w:
+                target = np.empty((h, w, 3), dtype=np.uint8)
+                rgb_ring[ring_idx] = target
+            ring_idx = (ring_idx + 1) % buffer_count
             if frame_bgr.ndim == 3 and frame_bgr.shape[2] == 3:
-                cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB, dst=reusable_rgb_buf)
+                cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB, dst=target)
             else:
                 gray_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_GRAY2RGB)
-                np.copyto(reusable_rgb_buf, gray_rgb)
+                np.copyto(target, gray_rgb)
             if on_progress is not None:
                 on_progress()
 
@@ -168,7 +198,7 @@ def iter_recorded_video_frames(
                 seq_num=rec.seq_num,
                 t_host_mono_ns=rec.t_host_mono_ns,
                 timestamp_s=rec.timestamp_s,
-                pixels=reusable_rgb_buf,
+                pixels=target,
                 width=w,
                 height=h,
                 synthetic_hand_present=rec.synthetic_hand_present,

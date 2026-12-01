@@ -7,21 +7,24 @@ jobs. Output uses unique attempt files and is published only after full validati
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import multiprocessing as mp
 import os
+import queue
 import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from itertools import islice
 from multiprocessing.connection import Connection, wait
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 
 from emg_client.vision.backfill_results import (
@@ -55,7 +58,108 @@ def _identity(path: Path) -> tuple[int, int]:
     return stat.st_size, stat.st_mtime_ns
 
 
+_PREFETCH_MIN_FRAMES = 16
+
+
+def _iter_job_frames(
+    video: str | Path,
+    index: str | Path,
+    *,
+    warm_start: int,
+    stop: int,
+    report_progress: Callable[[], None],
+) -> Iterator[VisionFramePacket]:
+    """Stream frames directly for tiny/raw jobs or overlap decode+RGB via a 2-buffer queue."""
+    frame_span = stop - warm_start
+    if frame_span <= _PREFETCH_MIN_FRAMES or Path(video).suffix == ".rawframes":
+        yield from iter_recorded_video_frames(
+            video,
+            index,
+            start_index=warm_start,
+            stop_index=stop,
+            on_progress=report_progress,
+        )
+        return
+
+    sig = inspect.signature(iter_recorded_video_frames)
+    supports_ring = "buffer_count" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    frame_queue: queue.Queue[VisionFramePacket | None] = queue.Queue(maxsize=1)
+    stop_event = threading.Event()
+    errors: list[BaseException] = []
+
+    def _producer() -> None:
+        kwargs: dict[str, Any] = {"start_index": warm_start, "stop_index": stop}
+        if supports_ring:
+            kwargs["buffer_count"] = 2
+        iterator = iter_recorded_video_frames(video, index, **kwargs)
+        try:
+            for pkt in iterator:
+                if stop_event.is_set():
+                    break
+                item = pkt if supports_ring else replace(pkt, pixels=pkt.pixels.copy())
+                while not stop_event.is_set():
+                    try:
+                        frame_queue.put(item, timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            close_fn = getattr(iterator, "close", None)
+            if callable(close_fn):
+                close_fn()
+            while True:
+                try:
+                    frame_queue.put(None, timeout=0.05)
+                    break
+                except queue.Full:
+                    if stop_event.is_set():
+                        break
+                    try:
+                        frame_queue.get_nowait()
+                    except queue.Empty:
+                        pass
+
+    producer = threading.Thread(
+        target=_producer,
+        name="P3-OfflineDecodePrefetch",
+        daemon=True,
+    )
+    producer.start()
+    try:
+        while True:
+            try:
+                item = frame_queue.get(timeout=0.25)
+            except queue.Empty:
+                report_progress()
+                continue
+            if item is None:
+                if errors:
+                    raise errors[0]
+                break
+            yield item
+    finally:
+        stop_event.set()
+        try:
+            frame_queue.get_nowait()
+        except queue.Empty:
+            pass
+        producer.join(timeout=2.0)
+
+
+_WORKER_ENV_DEFAULTS = {
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS": "threads;1",
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+}
+
+
 def _worker_main(connection: Connection, factory: Callable[[], LandmarkDetectorBackend]) -> None:
+    cv2.setNumThreads(1)
     backend = None
     try:
         backend = factory()
@@ -119,12 +223,12 @@ def _worker_main(connection: Connection, factory: Callable[[], LandmarkDetectorB
                 with path.open("xb", buffering=1 << 20) as stream:
                     write_result_header(stream, job["stop"] - job["warm_start"])
                     for ordinal, packet in enumerate(
-                        iter_recorded_video_frames(
+                        _iter_job_frames(
                             job["video"],
                             job["index"],
-                            start_index=job["warm_start"],
-                            stop_index=job["stop"],
-                            on_progress=report_progress,
+                            warm_start=job["warm_start"],
+                            stop=job["stop"],
+                            report_progress=report_progress,
                         ),
                         start=job["warm_start"],
                     ):
@@ -274,6 +378,9 @@ class OfflineBackfillPool:
             name=f"P3-Offline-{slot}",
             daemon=False,
         )
+        previous_env = {key: os.environ.get(key) for key in _WORKER_ENV_DEFAULTS}
+        for key, value in _WORKER_ENV_DEFAULTS.items():
+            os.environ.setdefault(key, value)
         try:
             process.start()
         except BaseException:
@@ -281,6 +388,12 @@ class OfflineBackfillPool:
             child.close()
             process.close()
             raise
+        finally:
+            for key, prev in previous_env.items():
+                if prev is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = prev
         child.close()
         worker = _Worker(process, parent)
         self._workers[slot] = worker
@@ -296,7 +409,7 @@ class OfflineBackfillPool:
                 except (BrokenPipeError, EOFError, OSError):
                     pass
         for action, timeout in (
-            (None, 1.0 if graceful else 0.0),
+            (None, 5.0 if graceful else 0.0),
             ("terminate", 0.75),
             ("kill", 0.75),
         ):
@@ -394,34 +507,8 @@ class OfflineBackfillPool:
                 encoding="utf-8",
             )
             effective = min(self.workers, max(1, count))
-            tasks = {}
-            for slot in range(effective):
-                first, stop = slot * count // effective, (slot + 1) * count // effective
-                tasks[slot] = {
-                    "video": str(video),
-                    "index": str(index),
-                    "start": first,
-                    "stop": stop,
-                    "warm_start": max(0, first - self.warmup_frames),
-                }
-            stats = self._run_tasks(tasks, staging, cancel_event)
-            for slot in range(1, effective):
-                self._check_cancelled(cancel_event)
-                converged, checked = self._compare_overlap(tasks[slot - 1], tasks[slot])
-                replayed = 0
-                if not converged:
-                    # Finite warmup cannot guarantee temporal/hand identity. Replay
-                    # the full original prefix only for an unverified segment.
-                    tasks[slot]["warm_start"] = 0
-                    tasks[slot]["generation"] = 1
-                    replacement = self._run_tasks({slot: tasks[slot]}, staging, cancel_event)[0]
-                    stats[slot] = replacement
-                    replayed = 1
-                    converged, checked = self._compare_overlap(tasks[slot - 1], tasks[slot])
-                if not converged:
-                    raise ValueError(f"Tracking overlap did not converge for segment {slot}")
-                stats[slot]["quality_replays"] = replayed
-                stats[slot]["overlap_checked_frames"] = checked
+            tasks = self._partition_tasks(count, effective, video, index)
+            stats = self._run_and_verify_tasks(tasks, effective, staging, cancel_event)
             self._check_cancelled(cancel_event)
             if any(_identity(p) != identity for p, identity in identities.items()):
                 raise ValueError("Source recording/index changed during backfill")
@@ -554,71 +641,152 @@ class OfflineBackfillPool:
             a.close()
             b.close()
 
-    def _run_tasks(
+    def _partition_tasks(
+        self, count: int, effective: int, video: Path, index: Path
+    ) -> dict[int, dict[str, Any]]:
+        """Equalize inferred work when large enough; preserve equal splits for short inputs."""
+        warmup = self.warmup_frames
+        if effective == 1 or warmup == 0 or count < effective * (warmup + 24):
+            bounds = [
+                (slot * count // effective, (slot + 1) * count // effective)
+                for slot in range(effective)
+            ]
+        else:
+            target = (count + (effective - 1) * warmup) / effective
+            first_stop = min(count - (effective - 1), max(warmup, round(target)))
+            remaining = count - first_stop
+            bounds = [(0, first_stop)]
+            pos = first_stop
+            for idx in range(1, effective):
+                part = remaining // (effective - idx)
+                remaining -= part
+                bounds.append((pos, pos + part))
+                pos += part
+        return {
+            slot: {
+                "video": str(video),
+                "index": str(index),
+                "start": first,
+                "stop": stop,
+                "warm_start": max(0, first - warmup),
+            }
+            for slot, (first, stop) in enumerate(bounds)
+        }
+
+    def _run_and_verify_tasks(
         self,
         tasks: dict[int, dict[str, Any]],
+        effective: int,
         staging: Path,
         external: threading.Event | None,
     ) -> list[dict[str, Any]]:
-        pending = set(tasks)
-        attempts = dict.fromkeys(tasks, 0)
-        last_seen = {}
-        stats = []
+        """Run initial segments, compare left-to-right incrementally, and pipeline replays."""
+        queued_segs = list(range(effective))
+        attempts = dict.fromkeys(range(effective), 0)
+        replayed = dict.fromkeys(range(effective), False)
+        completed_segs: set[int] = set()
+        stats: dict[int, dict[str, Any]] = {}
+        busy_seg: dict[int, int | None] = {}
+        last_seen: dict[int, float] = {}
+        accepted_up_to = -1
 
-        def dispatch(slot: int) -> None:
-            worker = self._workers.get(slot)
+        for wslot in range(effective):
+            worker = self._workers.get(wslot)
             if worker is not None and not worker.process.is_alive():
-                self._reap([slot], graceful=False)
+                self._reap([wslot], graceful=False)
                 worker = None
-            worker = worker or self._start_worker(slot)
-            generation = tasks[slot].get("generation", 0)
-            tasks[slot]["output"] = str(
-                staging / f"attempt-{slot}-g{generation}-r{attempts[slot]}.npy",
-            )
-            # Wait for model initialization before sending, including on platforms
-            # with small pipe buffers. Startup remains observable and cancellable.
-            if worker.ready:
-                worker.connection.send(tasks[slot])
-            last_seen[slot] = time.monotonic()
+            if worker is None:
+                worker = self._start_worker(wslot)
+            busy_seg[wslot] = None
+            last_seen[wslot] = time.monotonic()
 
-        for slot in tasks:
-            dispatch(slot)
-        while pending:
+        def pick_worker(seg: int) -> int | None:
+            if busy_seg.get(seg) is None and seg in self._workers:
+                return seg
+            generation = tasks[seg].get("generation", 0)
+            forbidden_pid = (
+                stats[seg - 1]["pid"]
+                if generation > 0 and seg > 0 and (seg - 1) in stats and effective > 1
+                else None
+            )
+            fallback = None
+            for wslot in range(effective):
+                if busy_seg.get(wslot) is None:
+                    pid = self._workers[wslot].process.pid
+                    if pid != forbidden_pid:
+                        return wslot
+                    fallback = wslot
+            return fallback
+
+        def dispatch_pending() -> None:
+            while queued_segs:
+                seg = queued_segs[0]
+                wslot = pick_worker(seg)
+                if wslot is None:
+                    break
+                queued_segs.pop(0)
+                worker = self._workers[wslot]
+                generation = tasks[seg].get("generation", 0)
+                tasks[seg]["output"] = str(
+                    staging / f"attempt-{seg}-g{generation}-r{attempts[seg]}.npy",
+                )
+                busy_seg[wslot] = seg
+                # Wait for model initialization before sending, including on platforms
+                # with small pipe buffers. Startup remains observable and cancellable.
+                if worker.ready:
+                    worker.connection.send(tasks[seg])
+                last_seen[wslot] = time.monotonic()
+
+        dispatch_pending()
+        while accepted_up_to < effective - 1:
             self._check_cancelled(external)
+            active_slots = [
+                wslot
+                for wslot in range(effective)
+                if not self._workers[wslot].ready or busy_seg[wslot] is not None
+            ]
             objects = [
                 obj
-                for slot in pending
+                for wslot in active_slots
                 for obj in (
-                    self._workers[slot].connection,
-                    self._workers[slot].process.sentinel,
+                    self._workers[wslot].connection,
+                    self._workers[wslot].process.sentinel,
                 )
             ]
-            ready = wait(objects, timeout=0.05)
-            for slot in list(pending):
-                worker = self._workers[slot]
+            ready = wait(objects, timeout=0.05) if objects else []
+            for wslot in active_slots:
+                worker = self._workers[wslot]
                 failure = None
                 if worker.connection in ready:
                     try:
                         message = worker.connection.recv()
                     except (EOFError, OSError):
                         message = {"kind": "error", "error": "Worker pipe closed"}
-                    last_seen[slot] = time.monotonic()
+                    last_seen[wslot] = time.monotonic()
                     if message["kind"] == "ready":
                         worker.ready = True
-                        worker.connection.send(tasks[slot])
+                        if busy_seg[wslot] is not None:
+                            worker.connection.send(tasks[busy_seg[wslot]])
                     if message["kind"] == "done":
-                        if message["count"] != tasks[slot]["stop"] - tasks[slot]["start"]:
-                            raise ValueError("Worker returned incomplete result count")
-                        stats.append(
-                            {
-                                **message,
-                                "slot": slot,
-                                "retries": attempts[slot],
-                                "start": tasks[slot]["start"],
-                                "stop": tasks[slot]["stop"],
-                            }
+                        seg = busy_seg[wslot]
+                        expected = (
+                            tasks[seg]["stop"] - tasks[seg]["start"]
+                            if seg is not None
+                            else -1
                         )
-                        pending.remove(slot)
+                        if seg is None or message["count"] != expected:
+                            raise ValueError("Worker returned incomplete result count")
+                        busy_seg[wslot] = None
+                        stats[seg] = {
+                            **message,
+                            "slot": seg,
+                            "retries": attempts[seg],
+                            "start": tasks[seg]["start"],
+                            "stop": tasks[seg]["stop"],
+                        }
+                        if seg > 0:
+                            stats[seg]["quality_replays"] = int(replayed[seg])
+                        completed_segs.add(seg)
                         continue
                     if message["kind"] == "error":
                         if message.get("integrity"):
@@ -626,12 +794,41 @@ class OfflineBackfillPool:
                         failure = message["error"]
                 if worker.process.sentinel in ready:
                     failure = f"Worker {worker.process.pid} exited before completion"
-                if time.monotonic() - last_seen[slot] > self.stall_timeout_s:
+                if time.monotonic() - last_seen[wslot] > self.stall_timeout_s:
                     failure = f"Worker {worker.process.pid} stalled"
                 if failure is not None:
-                    self._reap([slot], graceful=False)
-                    if attempts[slot] >= self.max_retries:
-                        raise RuntimeError(f"Offline segment {slot} failed: {failure}")
-                    attempts[slot] += 1
-                    dispatch(slot)
-        return sorted(stats, key=lambda s: s["slot"])
+                    seg = busy_seg[wslot]
+                    self._reap([wslot], graceful=False)
+                    busy_seg[wslot] = None
+                    if seg is None or attempts[seg] >= self.max_retries:
+                        label = seg if seg is not None else wslot
+                        raise RuntimeError(f"Offline segment {label} failed: {failure}")
+                    attempts[seg] += 1
+                    self._start_worker(wslot)
+                    last_seen[wslot] = time.monotonic()
+                    queued_segs.insert(0, seg)
+
+            while (accepted_up_to + 1) in completed_segs:
+                nxt = accepted_up_to + 1
+                if nxt == 0:
+                    accepted_up_to = 0
+                    continue
+                self._check_cancelled(external)
+                converged, checked = self._compare_overlap(tasks[nxt - 1], tasks[nxt])
+                stats[nxt]["overlap_checked_frames"] = checked
+                stats[nxt]["quality_replays"] = int(replayed[nxt])
+                if converged:
+                    accepted_up_to = nxt
+                    continue
+                if replayed[nxt]:
+                    raise ValueError(f"Tracking overlap did not converge for segment {nxt}")
+                replayed[nxt] = True
+                completed_segs.remove(nxt)
+                tasks[nxt]["warm_start"] = 0
+                tasks[nxt]["generation"] = 1
+                attempts[nxt] = 0
+                queued_segs.insert(0, nxt)
+                break
+
+            dispatch_pending()
+        return [stats[slot] for slot in range(effective)]
