@@ -72,6 +72,8 @@ class SessionManagementPanel(QWidget):
             )
         self._records: dict[str, LocalSessionRecord] = {}
         self._cloud_state: dict[str, dict] = {}
+        self._details_text = ""
+        self._tag_chips_key = None
         self._query_version = 0
         self._query_running = False
         self._query_again = False
@@ -105,7 +107,7 @@ class SessionManagementPanel(QWidget):
         root.setSpacing(10)
 
         # Top Toolbar: Filters + Account Drawer Toggle + Cloud Sync
-        toolbar = QFrame()
+        toolbar = QFrame(self)
         toolbar.setProperty("role", "surface")
         tb_layout = QVBoxLayout(toolbar)
         tb_layout.setContentsMargins(12, 10, 12, 10)
@@ -151,7 +153,7 @@ class SessionManagementPanel(QWidget):
         tb_layout.addLayout(filter_row)
 
         # Collapsible Account Panel (keeps login separate from selected session details)
-        self.account_panel = QFrame()
+        self.account_panel = QFrame(toolbar)
         self.account_panel.setProperty("role", "subtleCard")
         acc_layout = QHBoxLayout(self.account_panel)
         acc_layout.setContentsMargins(10, 8, 10, 8)
@@ -188,12 +190,13 @@ class SessionManagementPanel(QWidget):
         root.addWidget(toolbar)
 
         # Master-Detail Split Area
-        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.splitter.setChildrenCollapsible(False)
         self.splitter.setHandleWidth(5)
 
         # Left: Experiment List
-        list_card = QFrame()
+        list_card = QFrame(self.splitter)
+        self.splitter.addWidget(list_card)
         list_card.setProperty("role", "surface")
         list_layout = QVBoxLayout(list_card)
         list_layout.setContentsMargins(10, 10, 10, 10)
@@ -240,18 +243,21 @@ class SessionManagementPanel(QWidget):
         self.list_status_label.setWordWrap(True)
         self.list_status_label.hide()
         list_layout.addWidget(self.list_status_label)
-        self.splitter.addWidget(list_card)
 
         # Right: Scrollable inspector (prevents overlap at 960x600 / 1380x840)
-        inspector_scroll = QScrollArea()
+        inspector_scroll = QScrollArea(self.splitter)
+        self.splitter.addWidget(inspector_scroll)
         inspector_scroll.setWidgetResizable(True)
         inspector_scroll.setMinimumWidth(330)
         inspector_host = QWidget()
         inspector_layout = QVBoxLayout(inspector_host)
         inspector_layout.setContentsMargins(0, 0, 8, 0)
         inspector_layout.setSpacing(10)
+        # Establish the styled ancestry before populating the subtree; attaching
+        # a completed inspector makes Qt repolish every descendant synchronously.
+        inspector_scroll.setWidget(inspector_host)
 
-        self.inspector = SessionInspector()
+        self.inspector = SessionInspector(inspector_host)
         self.inspector.commit_requested.connect(self._flush_pending_metadata_save)
         self.inspector.notes_changed.connect(self._on_notes_text_changed)
         self.inspector.draft_changed.connect(self._update_cloud_buttons)
@@ -270,7 +276,7 @@ class SessionManagementPanel(QWidget):
         inspector_layout.addWidget(self.retry_metadata_button)
 
         # Upload & Cloud Playback Card
-        upload_card = QFrame()
+        upload_card = QFrame(inspector_host)
         upload_card.setProperty("role", "surface")
         up_box = QVBoxLayout(upload_card)
         up_box.setContentsMargins(12, 10, 12, 10)
@@ -317,7 +323,7 @@ class SessionManagementPanel(QWidget):
         inspector_layout.addWidget(upload_card)
 
         # Tags & Local File Actions Card
-        local_card = QFrame()
+        local_card = QFrame(inspector_host)
         local_card.setProperty("role", "surface")
         loc_box = QVBoxLayout(local_card)
         loc_box.setContentsMargins(12, 10, 12, 10)
@@ -375,14 +381,12 @@ class SessionManagementPanel(QWidget):
         inspector_layout.addWidget(self.diagnostic_section)
         inspector_layout.addStretch(1)
 
-        inspector_scroll.setWidget(inspector_host)
-        self.splitter.addWidget(inspector_scroll)
         self.splitter.setStretchFactor(0, 3)
         self.splitter.setStretchFactor(1, 2)
         root.addWidget(self.splitter, 1)
 
         # Bottom Collapsible Storage & GC Bar
-        storage_card = QFrame()
+        storage_card = QFrame(self)
         storage_card.setProperty("role", "surface")
         storage_layout = QVBoxLayout(storage_card)
         storage_layout.setContentsMargins(12, 8, 12, 8)
@@ -590,13 +594,15 @@ class SessionManagementPanel(QWidget):
             row = self.table_model.row_for_session(sid)
             if row < 0 and records:
                 row = 0
-            if row >= 0:
+            if row >= 0 and self._selected_id() != records[row].session_id:
                 self.table.selectRow(row)
         self.list_count_label.setText(f"{len(records)} 条记录")
         self.empty_label.setVisible(not records)
+        previous_inspector = self.inspector.session_id
         self._show_selected()
-        if self._selected_id():
-            self._request_snapshot(self._selected_id())
+        selected = self._selected_id()
+        if selected and selected == previous_inspector:
+            self._request_snapshot(selected)
 
     def _merge_record(self, record: LocalSessionRecord | None) -> None:
         if record is None:
@@ -805,6 +811,7 @@ class SessionManagementPanel(QWidget):
                 self.tag_value.setText(value)
         else:
             self.details.clear()
+            self._details_text = ""
             self.upload_state_pill.set_status("未选择", "neutral")
             self.upload_progress_bar.hide()
             self.upload_status.setText("请在左侧列表选择一条实验记录。")
@@ -1116,7 +1123,7 @@ class SessionManagementPanel(QWidget):
 
     def _update_details_view(self, record: LocalSessionRecord) -> None:
         quality = json.dumps(record.quality, ensure_ascii=False, indent=2, sort_keys=True)
-        self.details.setPlainText(
+        text = (
             f"会话 {record.session_id}\n"
             f"路径 {record.bundle_path}\n"
             f"模式 {record.mode} · 任务 {record.task} · 手 {record.hand_side}\n"
@@ -1125,8 +1132,15 @@ class SessionManagementPanel(QWidget):
             f"来源 {record.source_kind}\n"
             f"SHA-256 {record.sha256}\n\n质量诊断\n{quality}"
         )
+        if text != self._details_text:
+            self.details.setPlainText(text)
+            self._details_text = text
 
     def _rebuild_tag_chips(self, record: LocalSessionRecord | None) -> None:
+        key = (record.session_id, tuple(sorted(record.tags.items()))) if record else None
+        if key == self._tag_chips_key:
+            return
+        self._tag_chips_key = key
         while self.tags_chip_row.count():
             item = self.tags_chip_row.takeAt(0)
             widget = item.widget()

@@ -1561,6 +1561,14 @@ class EmgWaveformMonitor(QWidget):
         surface: QColor,
         text_color: QColor,
     ) -> None:
+        self._draw_scrub_cursor(painter, plot_x0, plot_y0, plot_w, plot_h, accent_color)
+        rect = self._scrub_hud_rect(plot_x0, plot_y0, plot_w)
+        if rect is not None:
+            self._draw_scrub_label(
+                painter, rect, visible_samples, accent_color, surface, text_color,
+            )
+
+    def _draw_scrub_cursor(self, painter, plot_x0, plot_y0, plot_w, plot_h, accent_color):
         if self._scrub_cursor_frac is not None:
             cx = plot_x0 + self._scrub_cursor_frac * plot_w
             guide = QColor(accent_color)
@@ -1568,6 +1576,16 @@ class EmgWaveformMonitor(QWidget):
             painter.setPen(_pen(guide, 1.2, Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(cx, plot_y0 + 3), QPointF(cx, plot_y0 + plot_h - 3))
 
+    @staticmethod
+    def _scrub_hud_rect(plot_x0, plot_y0, plot_w):
+        hud_w = min(plot_w - 16.0, 326.0)
+        if hud_w < 110.0:
+            return None
+        return QRectF(plot_x0 + plot_w - hud_w - 8.0, plot_y0 + 6.0, hud_w, 20.0)
+
+    def _draw_scrub_label(
+        self, painter, hud_rect, visible_samples, accent_color, surface, text_color,
+    ):
         offset = self._clamped_pan_offset(visible_samples)
         offset_s = offset / max(1, self.sample_rate_hz)
         hud_text = (
@@ -1575,10 +1593,6 @@ class EmgWaveformMonitor(QWidget):
             if offset > 0
             else "已冻结当前时刻 · 左右拖动/滚轮缩放 · 松开恢复最新"
         )
-        hud_w = min(plot_w - 16.0, 326.0)
-        if hud_w < 110.0:
-            return
-        hud_rect = QRectF(plot_x0 + plot_w - hud_w - 8.0, plot_y0 + 6.0, hud_w, 20.0)
         bg = QColor(surface)
         bg.setAlpha(232)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -1587,7 +1601,7 @@ class EmgWaveformMonitor(QWidget):
         painter.drawRoundedRect(hud_rect, 6, 6)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         painter.setPen(text_color)
-        painter.drawText(hud_rect, Qt.AlignmentFlag.AlignCenter, hud_text)
+        self._renderer.draw_hud_text(painter, hud_rect, hud_text)
 
     def _draw_time_axis(
         self,

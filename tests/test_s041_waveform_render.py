@@ -1,6 +1,8 @@
 """Render invalidation, real canvas paints, idle wakeups, and independent view lifetime."""
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 import shiboken6
@@ -48,7 +50,12 @@ def monitor(app):
 
 
 def paint(m):
-    image = QImage(m.canvas.size(), QImage.Format.Format_ARGB32)
+    # Match the widget's backing-store ratio; painting a 2x widget into a 1x
+    # export resamples the cached raster but rerasterizes the direct fallback.
+    dpr = m.canvas.devicePixelRatioF()
+    image = QImage(math.ceil(m.canvas.width() * dpr), math.ceil(m.canvas.height() * dpr),
+                   QImage.Format.Format_ARGB32)
+    image.setDevicePixelRatio(dpr)
     m.canvas.render(image)
     return image
 
@@ -195,8 +202,11 @@ def test_budget_fallback_preserves_trace_and_foreground_order(monitor, layout):
     # Transparent overlay/legend composition rounds premultiplied alpha by at most 2/255.
     # An ordering error (e.g. traces over the foreground legend) differs far more.
     def pixels(image):
+        dpr = image.devicePixelRatioF()
         return np.frombuffer(image.bits(), np.uint8).reshape(
-            image.height(), image.bytesPerLine() // 4, 4)[24:404, 90:730].astype(int)
+            image.height(), image.bytesPerLine() // 4, 4)[
+                round(24*dpr):round(404*dpr), round(90*dpr):round(730*dpr),
+            ].astype(int)
     assert np.abs(pixels(cached) - pixels(direct)).max() <= 2
 
 

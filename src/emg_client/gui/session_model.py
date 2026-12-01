@@ -90,7 +90,7 @@ class SessionTableModel(QAbstractTableModel):
 
     def update_record(self, record: LocalSessionRecord) -> None:
         row = self._rows.get(record.session_id)
-        if row is not None:
+        if row is not None and self._records[row] != record:
             self._records[row] = record
             self.dataChanged.emit(self.index(row, 0), self.index(row, 6))
 
@@ -115,12 +115,21 @@ class SessionTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.UserRole:
             return record.session_id
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
-            return (
-                record.created_utc or record.finalized_utc or "未知",
-                record.session_id, "离散" if record.mode == "discrete" else "连续",
-                record.subject_id or "—", record.quality_state, format_bytes(record.size_bytes),
-                "已上传" if record.uploaded else "未上传",
-            )[index.column()]
+            match index.column():
+                case 0:
+                    return record.created_utc or record.finalized_utc or "未知"
+                case 1:
+                    return record.session_id
+                case 2:
+                    return "离散" if record.mode == "discrete" else "连续"
+                case 3:
+                    return record.subject_id or "—"
+                case 4:
+                    return record.quality_state
+                case 5:
+                    return format_bytes(record.size_bytes)
+                case 6:
+                    return "已上传" if record.uploaded else "未上传"
         if role == Qt.ItemDataRole.TextAlignmentRole and index.column() == 5:
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         return None
