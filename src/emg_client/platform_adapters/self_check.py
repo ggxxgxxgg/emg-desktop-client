@@ -8,9 +8,11 @@ S015 acceptance step.
 from __future__ import annotations
 
 import json
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from emg_client.config.models import AppConfig
 from emg_client.platform_adapters.base import HostPlatform, is_valid_ble_device_id
@@ -79,14 +81,24 @@ def _platform_value(target: HostPlatform | str | None) -> HostPlatform | str | N
 
 
 def _path_check(config: AppConfig) -> StartupCheck:
+    data_root = getattr(config, "data_root_dir", "sessions")
     try:
-        configured = Path(getattr(config, "data_root_dir", "sessions")).expanduser()
-    except (TypeError, ValueError) as exc:
+        if isinstance(data_root, str) and not data_root.strip():
+            return _check("runtime_path", "error", "data_root_dir is empty")
+        configured = Path(data_root).expanduser()
+        # P4 can create a missing directory, provided an existing parent is a directory.
+        for path in (configured, *configured.parents):
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                if path.is_symlink():
+                    return _check("runtime_path", "error", f"Missing link target: {path}")
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                return _check("runtime_path", "error", f"Not a directory: {path}")
+            break
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
         return _check("runtime_path", "error", str(exc))
-    # Path objects preserve spaces and Unicode on all supported platforms.  The
-    # actual directory is created by the storage process when a session starts.
-    if not str(configured).strip():
-        return _check("runtime_path", "error", "data_root_dir is empty")
     if " " in str(configured):
         return _check("runtime_path", "ok", f"path with spaces accepted: {configured}")
     return _check("runtime_path", "ok", f"data root: {configured}")
@@ -124,7 +136,7 @@ def _ble_check(bundle: PlatformBundle) -> StartupCheck:
 
 def _credential_check(bundle: PlatformBundle) -> StartupCheck:
     service = "emg-desktop-client.startup-check"
-    username = "probe"
+    username = f"probe-{uuid4().hex}"
     secret = "offline-probe"
     try:
         bundle.credentials.set_secret(service, username, secret)

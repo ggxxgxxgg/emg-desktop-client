@@ -250,17 +250,15 @@ class KeyringCredentialStoreAdapter(CredentialStoreAdapter):
             return self._memory_fallback.get((service, username))
 
     def set_secret(self, service: str, username: str, secret: str) -> None:
-        self._memory_fallback[(service, username)] = secret
         try:
             import keyring
-            from keyring.errors import KeyringError
 
             keyring.set_password(service, username, secret)
-        except (ImportError, KeyringError, RuntimeError):
-            self._mark_fallback()
-            pass
         except Exception:
             self._mark_fallback()
+            self._memory_fallback[(service, username)] = secret
+        else:
+            self._memory_fallback.pop((service, username), None)
 
     def delete_secret(self, service: str, username: str) -> None:
         self._memory_fallback.pop((service, username), None)

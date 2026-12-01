@@ -90,21 +90,30 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.headless_smoke:
         from emg_client.gui.app import run_offscreen_smoke
-        from emg_client.processes.supervisor import ProcessSupervisor
+        from emg_client.processes.supervisor import WORKER_ROLES, ProcessSupervisor
 
         gui_result = run_offscreen_smoke(config=config)
         supervisor = ProcessSupervisor(config=config)
-        ready_pids = supervisor.start_all()
-        pongs = supervisor.ping_all()
-        exit_codes = supervisor.shutdown_all()
-        logger.info(
-            "Headless smoke passed: gui=%s ready=%s pongs=%d exits=%s",
+        try:
+            ready_pids = supervisor.start_all()
+            pongs = supervisor.ping_all()
+        finally:
+            exit_codes = supervisor.shutdown_all()
+
+        passed = (
+            ready_pids.keys() == pongs.keys() == exit_codes.keys() == set(WORKER_ROLES)
+            and all(code == 0 for code in exit_codes.values())
+        )
+        log_result = logger.info if passed else logger.error
+        log_result(
+            "Headless smoke %s: gui=%s ready=%s pongs=%d exits=%s",
+            "passed" if passed else "failed",
             gui_result["platform_name"],
             {k.value: v for k, v in ready_pids.items()},
             len(pongs),
             {k.value: v for k, v in exit_codes.items()},
         )
-        return 0
+        return 0 if passed else 1
 
     from emg_client.gui.app import EmgMainWindow
     from emg_client.gui.controller import WorkbenchController

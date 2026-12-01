@@ -6,6 +6,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 import emg_client.platform_adapters.registry as registry
 from emg_client.config.models import AppConfig
 from emg_client.platform_adapters.base import HostPlatform
@@ -14,7 +16,11 @@ from emg_client.platform_adapters.registry import (
     LinuxCameraAdapter,
     WindowsTimerAdapter,
 )
-from emg_client.platform_adapters.self_check import run_startup_self_check
+from emg_client.platform_adapters.self_check import (
+    _credential_check,
+    _path_check,
+    run_startup_self_check,
+)
 
 
 def test_linux_camera_discovery_accepts_injected_space_path(tmp_path: Path) -> None:
@@ -60,6 +66,40 @@ def test_credential_adapter_marks_process_local_fallback(monkeypatch) -> None:
     assert adapter.get_secret("s014", "user") == "token"
     adapter.delete_secret("s014", "user")
     assert adapter.get_secret("s014", "user") is None
+
+
+@pytest.mark.parametrize(("native_value", "expected"), [("offline-probe", "ok"), (None, "warning")])
+def test_credential_check_reads_back_from_native_store(monkeypatch, native_value, expected) -> None:
+    fake_keyring = types.ModuleType("keyring")
+    fake_errors = types.ModuleType("keyring.errors")
+    fake_errors.KeyringError = RuntimeError
+    calls = []
+
+    def read(*_args):
+        calls.append("read")
+        return native_value
+
+    fake_keyring.set_password = lambda *_: calls.append("write")
+    fake_keyring.get_password = read
+    fake_keyring.delete_password = lambda *_: calls.append("delete")
+    monkeypatch.setitem(sys.modules, "keyring", fake_keyring)
+    monkeypatch.setitem(sys.modules, "keyring.errors", fake_errors)
+
+    check = _credential_check(registry.get_platform_bundle(HostPlatform.LINUX))
+
+    assert calls == ["write", "read", "delete"]
+    assert check.status == expected
+
+
+def test_runtime_path_requires_a_directory_or_a_creatable_subpath(tmp_path: Path) -> None:
+    blocker = tmp_path / "file"
+    blocker.write_text("", encoding="utf-8")
+    future = tmp_path / "实验 数据" / "sessions"
+
+    assert _path_check(AppConfig(data_root_dir=str(blocker))).status == "error"
+    assert _path_check(AppConfig(data_root_dir=str(blocker / "sessions"))).status == "error"
+    assert _path_check(AppConfig(data_root_dir=str(future))).status == "ok"
+    assert not future.exists()
 
 
 def test_startup_self_check_covers_all_platform_boundaries() -> None:
