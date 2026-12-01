@@ -19,7 +19,7 @@ import zipfile
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from itertools import chain, repeat
+from itertools import chain
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
@@ -70,9 +70,10 @@ EMG_CSV_COLUMNS: tuple[str, ...] = (
 )
 _CSV_BLOCK_ROWS = 256
 _CSV_BUFFER_BYTES = 128 * 1024
-_EMG_ROW_FORMAT = ",".join(["%.6f"] * len(EMG_CSV_COLUMNS)) + "\n"
+# %f defaults to the same six decimals as %.6f and lets CPython write each
+# conversion directly to the output buffer (no width/precision padding).
+_EMG_ROW_FORMAT = ",".join(["%f"] * len(EMG_CSV_COLUMNS)) + "\n"
 _EMG_BLOCK_FORMAT = _EMG_ROW_FORMAT * _CSV_BLOCK_ROWS
-_TIMING_ROW_FORMAT = "%d,%d,%s,%d,%s,%.9f,%.9f\n"
 
 VALID_COLLECTION_MODES = {"continuous", "discrete"}
 FORBIDDEN_VIDEO_EXTENSIONS = {".avi", ".mp4", ".mkv", ".mov", ".rawframes"}
@@ -600,20 +601,23 @@ class SessionBundleWriter:
             self.maybe_flush()
 
     def _stage_emg_timing(self, batch: EmgBatch, start: int, end: int) -> None:
-        epoch = str(batch.clock_epoch_id)
+        # Epoch and unit are constant within a batch. Escape literal percent signs
+        # before interpolating the five varying fields; integers never pass via float64.
+        epoch = str(batch.clock_epoch_id).replace("%", "%%")
+        unit = batch.tick_unit.replace("%", "%%")
+        row_format = f"%d,%d,{epoch},%d,{unit},%.9f,%.9f\n"
         # Keep nanoseconds and ticks as integers throughout serialization.
         for first in range(start, end, _CSV_BLOCK_ROWS):
             last = min(first + _CSV_BLOCK_ROWS, end)
             values = zip(
                 range(batch.seq_start + first, batch.seq_start + last),
                 batch.t_host_mono_ns[first:last].tolist(),
-                repeat(epoch),
                 batch.tick_raw[first:last].tolist(),
-                repeat(batch.tick_unit),
                 batch.t_device_s[first:last].tolist(),
                 batch.t_stream_s[first:last].tolist(),
+                strict=True,
             )
-            block_format = _TIMING_ROW_FORMAT * (last - first)
+            block_format = row_format * (last - first)
             self._pending_timing_blocks.append(block_format % tuple(chain.from_iterable(values)))
 
     def _record_landmark_stats(self, frame: HandLandmarkFrame) -> None:
