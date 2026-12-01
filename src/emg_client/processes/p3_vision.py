@@ -671,8 +671,6 @@ class P3VisionRuntime:
             channels=3,
             unlink_existing=True,
         )
-        if self._preview_ready_event is not None:
-            self._preview_ready_event.clear()
 
     def _start_video_recorder_if_enabled(
         self,

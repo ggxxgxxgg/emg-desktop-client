@@ -24,6 +24,7 @@ from emg_client.emg.contracts import EmgBatch
 from emg_client.emg.ring_ipc import EmgWaveformShmReader, EmgWaveformShmWriter
 from emg_client.processes.workers import worker_entrypoint
 from emg_client.vision.contracts import HandLandmarkFrame
+from emg_client.vision.preview_signal import PreviewFrameSignal
 
 WORKER_ROLES: tuple[ProcessRole, ...] = (
     ProcessRole.P2_EMG,
@@ -63,7 +64,7 @@ class ProcessSupervisor:
         self._waveform_previous_consumed = 0
         self._waveform_previous_overwritten = 0
         self._vision_gui_queue: Any = self._ctx.Queue(maxsize=16)
-        self.preview_ready_event = self._ctx.Event()
+        self.preview_ready_event = PreviewFrameSignal(self._ctx)
         self.enable_gui_streams = False
         self._workers: dict[ProcessRole, ManagedWorker] = {}
         self._heartbeat_interval_sec = heartbeat_interval_sec

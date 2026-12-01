@@ -8,6 +8,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Signal
 
+from emg_client.vision.preview_signal import PreviewFrameSignal
 from emg_client.vision.shm_preview import (
     SharedMemoryPreviewHeader,
     SharedMemoryPreviewReader,
@@ -23,7 +24,7 @@ class CameraPreviewBridge(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._reader: SharedMemoryPreviewReader | None = None
-        self._ready_event: MultiprocessingEvent | threading.Event | None = None
+        self._ready_event: PreviewFrameSignal | MultiprocessingEvent | threading.Event | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
@@ -47,7 +48,7 @@ class CameraPreviewBridge(QObject):
         self,
         name: str,
         *,
-        ready_event: MultiprocessingEvent | threading.Event | None = None,
+        ready_event: PreviewFrameSignal | MultiprocessingEvent | threading.Event | None = None,
         started_mono_ns: int = 0,
     ) -> None:
         """Attach to a segment and optionally wait on P3's publish event."""
@@ -95,8 +96,7 @@ class CameraPreviewBridge(QObject):
         event = self._ready_event
         if event is not None:
             event.set()
-        else:
-            self._notify_requested.set()
+        self._notify_requested.set()
 
     @property
     def preview_visible(self) -> bool:
@@ -126,8 +126,6 @@ class CameraPreviewBridge(QObject):
                 self._notify_requested.clear()
                 continue
             event = self._ready_event
-            if event is not None:
-                event.clear()
             self._read_and_queue()
             if self._stop.is_set():
                 break
@@ -135,8 +133,9 @@ class CameraPreviewBridge(QObject):
                 self._notify_requested.wait(0.016)
                 self._notify_requested.clear()
                 continue
-            if not event.is_set():
-                event.wait(0.25)
+            event.wait(0.25)
+            if not isinstance(event, PreviewFrameSignal):
+                event.clear()
 
     def _ensure_reader(self) -> SharedMemoryPreviewReader | None:
         name = self._attached_name
