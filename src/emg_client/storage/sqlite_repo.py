@@ -29,7 +29,7 @@ DB_FILENAME = "sessions.sqlite3"
 
 
 def _utc_now() -> str:
-    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _sha256(path: Path) -> str:
@@ -891,6 +891,7 @@ class SessionLedger(MetadataSyncRepository):
         next_cursor: str,
         expected_cursor: str | None,
         reset: bool = False,
+        snapshot_started_at: str | None = None,
     ) -> tuple[int, int] | None:
         """Apply a page and its cursor together, rejecting a concurrently moved cursor."""
         with self._connect() as db:
@@ -901,7 +902,10 @@ class SessionLedger(MetadataSyncRepository):
             if (row[0] if row is not None else None) != expected_cursor:
                 return None
             if reset:
-                db.execute("DELETE FROM cloud_experiment_mirror")
+                # A transactional disk table tracks presence without holding the full
+                # snapshot in Python/TEMP memory. DDL rolls back with the publication.
+                # Keep existing rows until all items resolve their local session mapping.
+                db.execute("CREATE TABLE mirror_recovery_seen (experiment_id TEXT PRIMARY KEY)")
             applied = purged = 0
             now = _utc_now()
             for item in items:
@@ -909,6 +913,10 @@ class SessionLedger(MetadataSyncRepository):
                 if experiment_id is None:
                     continue
                 version = int(item.get("change_seq") or 0)
+                if reset:
+                    db.execute("INSERT INTO mirror_recovery_seen VALUES (?)", (str(experiment_id),))
+                    db.execute("DELETE FROM purged_cloud_experiments WHERE experiment_id = ?",
+                               (str(experiment_id),))
                 if item.get("kind") == "purged":
                     db.execute(
                         "INSERT OR IGNORE INTO purged_cloud_experiments(experiment_id) VALUES (?)",
@@ -920,8 +928,39 @@ class SessionLedger(MetadataSyncRepository):
                     )
                     purged += 1
                 else:
-                    self._upsert_cloud_mirror(db, str(experiment_id), version, item, now)
+                    self._upsert_cloud_mirror(
+                        db, str(experiment_id), version, item, now,
+                        snapshot_started_at=snapshot_started_at if reset else None,
+                    )
                     applied += 1
+            if reset:
+                # Do not resurrect a purged experiment through upload_jobs fallback.
+                # Preserve metadata/uploads completed after the snapshot began.
+                db.execute(
+                    """INSERT OR IGNORE INTO purged_cloud_experiments(experiment_id)
+                       SELECT experiment_id FROM cloud_experiment_mirror m
+                       WHERE COALESCE(version, 0) <= ?
+                       AND rtrim(updated_at, 'Z') < rtrim(?, 'Z') AND NOT EXISTS
+                           (SELECT 1 FROM mirror_recovery_seen s
+                            WHERE s.experiment_id = m.experiment_id)
+                       UNION SELECT experiment_id FROM upload_jobs j
+                       WHERE experiment_id IS NOT NULL
+                       AND rtrim(updated_at, 'Z') < rtrim(?, 'Z') AND NOT EXISTS
+                           (SELECT 1 FROM mirror_recovery_seen s
+                            WHERE s.experiment_id = j.experiment_id)
+                       AND NOT EXISTS (SELECT 1 FROM cloud_experiment_mirror m
+                           WHERE m.experiment_id = j.experiment_id AND m.version > ?)""",
+                    (int(next_cursor), snapshot_started_at or now,
+                     snapshot_started_at or now, int(next_cursor)),
+                )
+                purged += db.execute(
+                    """DELETE FROM cloud_experiment_mirror WHERE COALESCE(version, 0) <= ?
+                       AND rtrim(updated_at, 'Z') < rtrim(?, 'Z')
+                       AND NOT EXISTS (SELECT 1 FROM mirror_recovery_seen s
+                           WHERE s.experiment_id = cloud_experiment_mirror.experiment_id)""",
+                    (int(next_cursor), snapshot_started_at or now),
+                ).rowcount
+                db.execute("DROP TABLE mirror_recovery_seen")
             self._save_sync_cursor(db, cursor_name, next_cursor, now)
             return applied, purged
 
@@ -939,8 +978,11 @@ class SessionLedger(MetadataSyncRepository):
         version: int,
         payload: dict[str, Any],
         now: str,
+        snapshot_started_at: str | None = None,
     ) -> None:
         session_id = str(payload.get("session_id") or payload.get("sessionId") or experiment_id)
+        # `now` identifies writes already made by this publication. They must not
+        # look like external changes when a later item maps to the same local session.
         db.execute(
             """WITH target(session_id) AS (
                SELECT COALESCE(
@@ -957,19 +999,29 @@ class SessionLedger(MetadataSyncRepository):
                    payload_json, updated_at)
                SELECT session_id, ?, ?, ?, ? FROM target WHERE session_id IS NOT NULL
                    AND NOT EXISTS (SELECT 1 FROM purged_cloud_experiments WHERE experiment_id = ?)
+                   AND (? IS NULL OR NOT EXISTS (
+                       SELECT 1 FROM upload_jobs j WHERE j.session_id = target.session_id
+                       AND j.experiment_id IS NOT NULL AND j.experiment_id <> ?
+                       AND rtrim(j.updated_at, 'Z') >= rtrim(?, 'Z')))
                ON CONFLICT(session_id) DO UPDATE SET experiment_id=excluded.experiment_id,
                version=excluded.version, payload_json=excluded.payload_json,
                updated_at=excluded.updated_at
-               WHERE cloud_experiment_mirror.version IS NULL
+               WHERE (cloud_experiment_mirror.version IS NULL
                    OR excluded.version >= cloud_experiment_mirror.version
                    OR (excluded.experiment_id <> cloud_experiment_mirror.experiment_id
                        AND excluded.experiment_id = (SELECT latest.experiment_id
                            FROM upload_jobs AS latest WHERE latest.session_id = excluded.session_id
                            AND latest.experiment_id IS NOT NULL
-                           ORDER BY latest.updated_at DESC, latest.rowid DESC LIMIT 1))""",
+                           ORDER BY latest.updated_at DESC, latest.rowid DESC LIMIT 1)))
+                   AND (? IS NULL OR cloud_experiment_mirror.updated_at = ?
+                       OR rtrim(cloud_experiment_mirror.updated_at, 'Z') < rtrim(?, 'Z')
+                       OR (excluded.experiment_id = cloud_experiment_mirror.experiment_id
+                           AND excluded.version >= cloud_experiment_mirror.version))""",
             (
                 session_id, experiment_id, experiment_id, experiment_id, int(version),
                 json.dumps(payload, ensure_ascii=False, sort_keys=True), now, experiment_id,
+                snapshot_started_at, experiment_id, snapshot_started_at,
+                snapshot_started_at, now, snapshot_started_at,
             ),
         )
 

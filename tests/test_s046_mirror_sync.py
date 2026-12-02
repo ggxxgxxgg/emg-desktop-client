@@ -13,7 +13,7 @@ from zipfile import ZipFile
 import httpx
 import pytest
 
-from emg_client.cloud.auth_client import AuthClient, AuthTokens
+from emg_client.cloud.auth_client import ApiError, AuthClient, AuthTokens
 from emg_client.cloud.mirror_sync import MirrorSyncClient
 from emg_client.storage.sqlite_repo import SessionLedger
 
@@ -102,44 +102,6 @@ def test_page_rollback_replays_purge_upsert_and_cursor_together(ledger: SessionL
     assert ledger.get_cloud_mirror("job-mapped")["payload"]["name"] == "云端实验"
 
 
-def test_full_resync_replaces_old_mirror_then_continues_paging(ledger: SessionLedger) -> None:
-    for session_id in ("vanished", "a", "b"):
-        _register(ledger, session_id)
-    ledger.upsert_cloud_mirror("30", 7, {"session_id": "vanished"})
-    ledger.save_upload_job("job-a", "a", status="completed", experiment_id="40")
-    ledger.set_sync_cursor("experiments", "7")
-    requests = []
-    limits: list[int] = []
-
-    def fetch(cursor: int) -> httpx.Response:
-        requests.append(cursor)
-        if cursor == 7:
-            return _response(7, stale=True)
-        if cursor == 0:
-            assert ledger.get_cloud_mirror("vanished")["experiment_id"] == "30"
-            assert ledger.get_sync_cursor("experiments") == "7"
-            return _response(41, {"experiment_id": 40, "change_seq": 41}, more=True)
-        if cursor == 41:
-            assert ledger.get_cloud_mirror("vanished")["experiment_id"] == "30"
-            assert ledger.get_cloud_mirror("a")["payload"] == {}
-            assert ledger.get_sync_cursor("experiments") == "7"
-            return _response(
-                43, {"experiment_id": 42, "change_seq": 43, "session_id": "b"}, more=True
-            )
-        assert cursor == 43
-        assert ledger.get_cloud_mirror("vanished") is None
-        assert ledger.get_cloud_mirror("a")["version"] == 41
-        assert ledger.get_cloud_mirror("b")["version"] == 43
-        return _response(43)
-
-    results = _mirror(ledger, fetch, requested_limits=limits).sync_all()
-    assert requests == [7, 0, 41, 43]
-    assert limits == [200, 500, 200, 200]
-    assert [result.applied for result in results] == [0, 1, 1, 0]
-    assert ledger.get_sync_cursor("experiments") == "43"
-    assert ledger.get_cloud_mirror("b")["experiment_id"] == "42"
-
-
 def test_concurrent_cursor_advance_discards_an_older_response(ledger: SessionLedger) -> None:
     _register(ledger, "local")
     ledger.set_sync_cursor("experiments", "7")
@@ -162,73 +124,289 @@ def test_concurrent_cursor_advance_discards_an_older_response(ledger: SessionLed
     assert ledger.get_sync_cursor("experiments") == "10"
 
 
-def test_resync_rejection_keeps_last_checkpoint_and_stops(ledger: SessionLedger) -> None:
-    _register(ledger, "local")
-    ledger.upsert_cloud_mirror("30", 7, {"session_id": "local"})
+SNAPSHOT_TOKEN = "85c24c8a-324e-4fae-8aeb-c909984810cf"
+
+
+def _snapshot_response(page_items: list[dict[str, Any]], *, seq: int, after: int,
+                       total: int, **overrides: Any) -> httpx.Response:
+    payload = {"items": page_items, "snapshot_token": SNAPSHOT_TOKEN, "snapshot_seq": seq,
+               "next_cursor": seq, "next_after": after, "total_items": total,
+               "has_more": after < total}
+    payload.update(overrides)
+    return httpx.Response(200, json=payload)
+
+
+def _snapshot_client(ledger: SessionLedger,
+                     handler: Callable[[httpx.Request], httpx.Response]) -> MirrorSyncClient:
+    client = AuthClient("http://platform/api/v1", transport=httpx.MockTransport(handler))
+    client._tokens = AuthTokens("access", "refresh")
+    return MirrorSyncClient(client, ledger)
+
+
+def _seed(ledger: SessionLedger, count: int = 1) -> None:
+    # Exercise the real persistent ledger without creating 1,201 unrelated ZIPs.
+    with ledger._connect() as db:
+        db.executemany(
+            """INSERT INTO sessions(session_id, bundle_path, mode, task, hand_side,
+               source, source_kind, producer, created_at, updated_at)
+               VALUES (?, ?, 'continuous', '', 'left', '', '', '', '2026', '2026')""",
+            [(f"s{i}", f"{i}.zip") for i in range(1, count + 1)],
+        )
+    ledger.upsert_cloud_mirror("1", 7, {"session_id": "s1", "name": "original"})
     ledger.set_sync_cursor("experiments", "7")
-    requests = []
-
-    def fetch(cursor: int) -> httpx.Response:
-        requests.append(cursor)
-        return _response(cursor, stale=True)
-
-    with pytest.raises(RuntimeError, match="full mirror resync"):
-        _mirror(ledger, fetch).sync_all()
-    assert requests == [7, 0]
-    assert ledger.get_sync_cursor("experiments") == "7"
-    assert ledger.get_cloud_mirror("local")["version"] == 7
 
 
-@pytest.mark.parametrize("stored_cursor", ["7", "0"])
-def test_purge_watermark_rejecting_a_rebuilt_next_page_stops_without_looping(
+def _items(start: int, end: int) -> list[dict[str, Any]]:
+    return [{"kind": "upsert", "experiment_id": i, "change_seq": i + 10,
+             "session_id": f"s{i}", "name": "snapshot"} for i in range(start, end)]
+
+
+def test_three_page_snapshot_is_atomic_then_concurrent_changes_converge(
     ledger: SessionLedger,
-    stored_cursor: str,
 ) -> None:
-    _register(ledger, "local")
-    ledger.upsert_cloud_mirror("30", 7, {"session_id": "local"})
-    ledger.set_sync_cursor("experiments", stored_cursor)
-    requests = []
+    _seed(ledger, 1202)
+    calls = []
 
-    def fetch(cursor: int) -> httpx.Response:
-        requests.append(cursor)
-        if cursor == 0:
-            return _response(
-                10, {"experiment_id": 30, "change_seq": 10, "session_id": "local"}, more=True
-            )
-        return _response(cursor, stale=True)
-
-    with pytest.raises(RuntimeError, match="full mirror resync"):
-        _mirror(ledger, fetch).sync_all()
-    assert requests == ([7, 0, 10] if stored_cursor == "7" else [0, 10])
-    assert ledger.get_sync_cursor("experiments") == stored_cursor
-    assert ledger.get_cloud_mirror("local")["version"] == 7
-
-
-@pytest.mark.parametrize("continuation_stale", [False, True])
-def test_concurrent_advance_discards_prefetched_recovery(
-    ledger: SessionLedger, continuation_stale: bool
-) -> None:
-    _register(ledger, "local")
-    ledger.set_sync_cursor("experiments", "7")
-    requests = []
-
-    def fetch(cursor: int) -> httpx.Response:
-        requests.append(cursor)
+    def fetch(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            assert ledger.get_sync_cursor("experiments") == "1300"
+            return httpx.Response(204)
+        if request.url.path.endswith("/snapshot"):
+            after = int(request.url.params["after"])
+            calls.append(after)
+            assert ledger.get_sync_cursor("experiments") == "7"
+            assert ledger.get_cloud_mirror("s1")["payload"]["name"] == "original"
+            if after:
+                assert request.url.params["snapshot_token"] == SNAPSHOT_TOKEN
+            last = min(after + 500, 1201)
+            return _snapshot_response(_items(after + 1, last + 1), seq=1300,
+                                      after=last, total=1201)
+        cursor = int(request.url.params["cursor"])
         if cursor == 7:
             return _response(7, stale=True)
-        if cursor == 0:
-            return _response(
-                10, {"experiment_id": 30, "change_seq": 10, "session_id": "local"}, more=True
-            )
-        if cursor == 10:
-            with closing(SessionLedger(ledger.data_root_dir)) as writer:
-                writer.upsert_cloud_mirror("41", 100, {"session_id": "local"})
-                writer.set_sync_cursor("experiments", "100")
-            return _response(10, stale=continuation_stale)
-        assert cursor == 100
-        return _response(100)
+        assert cursor == 1300
+        return _response(1303,
+                         {"kind": "purged", "experiment_id": 1, "change_seq": 1301},
+                         {"kind": "upsert", "experiment_id": 2, "change_seq": 1302,
+                          "session_id": "s2", "name": "changed-after-snapshot"},
+                         {"kind": "upsert", "experiment_id": 1202, "change_seq": 1303,
+                          "session_id": "s1202"})
 
-    assert _mirror(ledger, fetch).sync_all()[-1].next_cursor == "100"
-    assert requests == [7, 0, 10, 100]
+    results = _snapshot_client(ledger, fetch).sync_all()
+    assert calls == [0, 500, 1000]
+    assert [r.applied for r in results] == [1201, 2]
+    assert ledger.get_sync_cursor("experiments") == "1303"
+    assert ledger.get_cloud_mirror("s1") is None
+    assert ledger.get_cloud_mirror("s2")["payload"]["name"] == "changed-after-snapshot"
+    assert ledger.get_cloud_mirror("s1202")["version"] == 1303
+    with ledger._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM cloud_experiment_mirror").fetchone()[0] == 1201
+
+
+@pytest.mark.parametrize("failure_page", [1, 2])
+@pytest.mark.parametrize("failure", ["http", "timeout", "json", "token", "sequence",
+                                      "position", "empty", "count", "item", "duplicate"])
+def test_failed_snapshot_preserves_mirror_and_cursor(
+    ledger: SessionLedger, failure_page: int, failure: str,
+) -> None:
+    _seed(ledger, 3)
+
+    def fetch(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        if not request.url.path.endswith("/snapshot"):
+            return _response(7, stale=True)
+        after = int(request.url.params["after"])
+        if after != failure_page:
+            return _snapshot_response(_items(after + 1, after + 2), seq=50,
+                                      after=after + 1, total=3)
+        if failure == "http":
+            return httpx.Response(500, json={"message": "page unavailable"})
+        if failure == "timeout":
+            raise httpx.ReadTimeout("page timeout")
+        if failure == "json":
+            return httpx.Response(200, text="{broken")
+        overrides = {
+            "token": {"snapshot_token": "31f2082b-c199-4281-bb9f-320242bc8a81"},
+            "sequence": {"snapshot_seq": 51}, "position": {"next_after": after},
+            "empty": {"items": [], "has_more": True}, "count": {"total_items": 4},
+            "item": {"items": [{"kind": "upsert", "change_seq": 0}]},
+            "duplicate": {"items": _items(1, 2)},
+        }[failure]
+        return _snapshot_response(_items(after + 1, after + 2), seq=50,
+                                  after=after + 1, total=3, **overrides)
+
+    with pytest.raises((RuntimeError, ValueError, httpx.HTTPError, ApiError)):
+        _snapshot_client(ledger, fetch).sync_all()
+    assert ledger.get_sync_cursor("experiments") == "7"
+    assert ledger.get_cloud_mirror("s1")["payload"]["name"] == "original"
+    assert ledger.get_cloud_mirror("s2") is None
+
+
+def test_snapshot_publication_database_failure_rolls_back_and_retries(
+    ledger: SessionLedger,
+) -> None:
+    _seed(ledger, 2)
+    with ledger._connect() as db:
+        db.execute("CREATE TRIGGER reject_mirror BEFORE INSERT ON cloud_experiment_mirror "
+                   "WHEN NEW.experiment_id = '2' BEGIN SELECT RAISE(ABORT, 'rejected'); END")
+
+    def fetch(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        if request.url.path.endswith("/snapshot"):
+            return _snapshot_response(_items(1, 3), seq=50, after=2, total=2)
+        return _response(7, stale=True)
+
+    mirror = _snapshot_client(ledger, fetch)
+    with pytest.raises(sqlite3.IntegrityError):
+        mirror.sync_once()
+    assert ledger.get_sync_cursor("experiments") == "7"
+    assert ledger.get_cloud_mirror("s1")["version"] == 7
+    with ledger._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM purged_cloud_experiments").fetchone()[0] == 0
+        assert not db.execute(
+            "SELECT name FROM sqlite_master WHERE name='mirror_recovery_seen'"
+        ).fetchall()
+        db.execute("DROP TRIGGER reject_mirror")
+    assert mirror.sync_once().applied == 2
+    assert ledger.get_sync_cursor("experiments") == "50"
+
+
+def test_concurrent_cursor_advance_discards_complete_snapshot(ledger: SessionLedger) -> None:
+    _seed(ledger, 2)
+
+    def fetch(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        if request.url.path.endswith("/snapshot"):
+            after = int(request.url.params["after"])
+            if after:
+                with closing(SessionLedger(ledger.data_root_dir)) as writer:
+                    writer.upsert_cloud_mirror("1", 100, {"session_id": "s1", "name": "new"})
+                    writer.set_sync_cursor("experiments", "100")
+            return _snapshot_response(_items(after + 1, after + 2), seq=50,
+                                      after=after + 1, total=2)
+        cursor = int(request.url.params["cursor"])
+        return _response(cursor, stale=cursor == 7)
+
+    assert _snapshot_client(ledger, fetch).sync_all()[-1].next_cursor == "100"
+    assert ledger.get_cloud_mirror("s1")["payload"]["name"] == "new"
+    assert ledger.get_cloud_mirror("s2") is None
+
+
+def test_repeated_recovery_preserves_mapping_and_removes_upload_fallback(
+    ledger: SessionLedger,
+) -> None:
+    _seed(ledger, 2)
+    ledger.save_upload_job("old", "s2", status="completed", experiment_id="2")
+    item = {"kind": "upsert", "experiment_id": 1, "change_seq": 11}
+
+    def fetch(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        return _snapshot_response([item], seq=50, after=1, total=1)
+
+    mirror = _snapshot_client(ledger, fetch)
+    for _ in range(2):
+        ledger.set_sync_cursor("experiments", "0")
+        mirror.sync_once()
+        assert ledger.get_cloud_mirror("s1")["version"] == 11
+        assert ledger.get_cloud_mirror("s2") is None
+        assert ledger.get_sync_cursor("experiments") == "50"
+
+
+def test_unversioned_snapshot_is_rejected(ledger: SessionLedger) -> None:
+    _seed(ledger)
+    def fetch(request: httpx.Request) -> httpx.Response:
+        return _response(7, stale=not request.url.path.endswith("/snapshot"))
+    with pytest.raises(RuntimeError, match="snapshot token"):
+        _snapshot_client(ledger, fetch).sync_once()
+    assert ledger.get_sync_cursor("experiments") == "7"
+    assert ledger.get_cloud_mirror("s1")["version"] == 7
+
+
+@pytest.mark.parametrize("same_session", [True, False])
+def test_upload_completed_during_snapshot_survives_publication_and_incremental(
+    ledger: SessionLedger, same_session: bool,
+) -> None:
+    _seed(ledger, 2)
+    session_id = "s1" if same_session else "s2"
+
+    def fetch(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        if not request.url.path.endswith("/snapshot"):
+            return _response(7, stale=True)
+        with closing(SessionLedger(ledger.data_root_dir)) as writer:
+            writer.save_upload_job(
+                "new-upload", session_id, status="completed", experiment_id="999"
+            )
+            writer.upsert_cloud_mirror("999", 0, {"session_id": session_id})
+        items = _items(1, 2) if same_session else []
+        return _snapshot_response(items, seq=50, after=len(items), total=len(items))
+
+    _snapshot_client(ledger, fetch).sync_once()
+    assert ledger.get_cloud_mirror(session_id)["experiment_id"] == "999"
+    ledger.apply_mirror_changes(
+        [{"kind": "upsert", "experiment_id": 999, "change_seq": 51,
+          "session_id": session_id}], cursor_name="experiments", next_cursor="51",
+        expected_cursor="50",
+    )
+    assert ledger.get_cloud_mirror(session_id)["version"] == 51
+
+
+def test_snapshot_upgrades_same_experiment_uploaded_after_request_started(
+    ledger: SessionLedger,
+) -> None:
+    _seed(ledger)
+    def fetch(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        if not request.url.path.endswith("/snapshot"):
+            return _response(7, stale=True)
+        ledger.save_upload_job("job", "s1", status="completed", experiment_id="999")
+        ledger.upsert_cloud_mirror("999", 0, {"session_id": "s1"})
+        return _snapshot_response(
+            [{"kind": "upsert", "experiment_id": 999, "change_seq": 49,
+              "session_id": "s1", "name": "authoritative"}], seq=50, after=1, total=1,
+        )
+    _snapshot_client(ledger, fetch).sync_once()
+    assert ledger.get_cloud_mirror("s1")["version"] == 49
+    assert ledger.get_cloud_mirror("s1")["payload"]["name"] == "authoritative"
+
+
+def test_first_page_cas_discard_releases_server_lease(ledger: SessionLedger) -> None:
+    _seed(ledger)
+    released = []
+    def fetch(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            released.append(request.url.path)
+            return httpx.Response(204)
+        if request.url.path.endswith("/snapshot"):
+            ledger.set_sync_cursor("experiments", "100")
+            return _snapshot_response([], seq=50, after=0, total=0)
+        cursor = int(request.url.params["cursor"])
+        return _response(cursor, stale=cursor == 7)
+    _snapshot_client(ledger, fetch).sync_all()
+    assert released == [f"/api/v1/experiments/changes/snapshot/{SNAPSHOT_TOKEN}"]
     assert ledger.get_sync_cursor("experiments") == "100"
-    assert ledger.get_cloud_mirror("local")["experiment_id"] == "41"
+
+
+def test_recovery_reconciles_latest_completed_upload_after_interrupted_mirror_write(
+    ledger: SessionLedger,
+) -> None:
+    _seed(ledger)
+    ledger.save_upload_job("job", "s1", status="completed", experiment_id="2")
+    def fetch(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        if not request.url.path.endswith("/snapshot"):
+            return _response(7, stale=True)
+        return _snapshot_response(
+            [{"kind": "upsert", "experiment_id": i, "change_seq": i + 10}
+             for i in (1, 2)], seq=50, after=2, total=2,
+        )
+    _snapshot_client(ledger, fetch).sync_once()
+    assert ledger.get_cloud_mirror("s1")["experiment_id"] == "2"
+    assert ledger.get_cloud_mirror("s1")["version"] == 12

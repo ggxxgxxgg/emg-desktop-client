@@ -143,6 +143,10 @@ def test_gate_freezes_new_uploads_and_mirror_handles_409(tmp_path: Path) -> None
                 json={
                     "items": [],
                     "next_cursor": 0,
+                    "snapshot_token": "85c24c8a-324e-4fae-8aeb-c909984810cf",
+                    "snapshot_seq": 0,
+                    "next_after": 0,
+                    "total_items": 0,
                     "has_more": False,
                     "requires_full_resync": False,
                 },
@@ -151,7 +155,9 @@ def test_gate_freezes_new_uploads_and_mirror_handles_409(tmp_path: Path) -> None
         ]
     )
 
-    def handler(_: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(204)
         return next(responses)
 
     ledger = SessionLedger(tmp_path)
