@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+_LOGGER = logging.getLogger(__name__)
 
 VALID_EMG_SOURCES = {"mock", "ble"}
 VALID_VISION_SOURCES = {"synthetic", "opencv"}
@@ -20,27 +23,115 @@ class ConfigValidationError(ValueError):
     """Raised when configuration values violate domain constraints."""
 
 
+@dataclass(frozen=True, slots=True)
+class EmgResamplerConfig:
+    """Configuration for the standardized EMG time grid."""
+
+    enabled: bool = True
+    algorithm: str = "grid_polyphase_fir"
+    target_sample_rate_hz: int = 500
+    allow_static_upsampling: bool = False
+    n_half: int = 12
+    kaiser_beta: float = 7.0
+    cutoff_ratio: float = 0.45
+    max_interp_gap_ms: float = 5.0
+    filter_reset_gap_ms: float = 10.0
+    prefill_mode: str = "linear"
+
+    def validate(self, hardware_sample_rate_hz: int) -> None:
+        for name in ("enabled", "allow_static_upsampling"):
+            if not isinstance(getattr(self, name), bool):
+                raise ConfigValidationError(f"emg.resampler.{name} must be a boolean")
+        if self.algorithm != "grid_polyphase_fir" or self.prefill_mode != "linear":
+            raise ConfigValidationError(
+                "emg.resampler requires grid_polyphase_fir and linear prefill"
+            )
+        for name, low, high in (("target_sample_rate_hz", 100, 2000), ("n_half", 8, 16)):
+            value = getattr(self, name)
+            if type(value) is not int or not low <= value <= high:
+                raise ConfigValidationError(
+                    f"emg.resampler.{name} must be an integer in [{low}, {high}]"
+                )
+        for name, low, high in (
+            ("kaiser_beta", 5.0, 9.0),
+            ("max_interp_gap_ms", 1.0, 8.0),
+            ("filter_reset_gap_ms", 2.0, 100.0),
+        ):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not low <= value <= high:
+                raise ConfigValidationError(f"emg.resampler.{name} must be in [{low}, {high}]")
+        if type(self.cutoff_ratio) not in (int, float) or not 0.35 < self.cutoff_ratio <= 0.49:
+            raise ConfigValidationError("emg.resampler.cutoff_ratio must be in (0.35, 0.49]")
+        if (
+            self.enabled
+            and self.target_sample_rate_hz > hardware_sample_rate_hz
+            and not self.allow_static_upsampling
+        ):
+            raise ConfigValidationError(
+                "emg.resampler.target_sample_rate_hz above hardware rate requires "
+                "allow_static_upsampling"
+            )
+
+
+LOCKED_SESSION_EMG_FIELDS = (
+    "sample_rate_hz", "tick_unit", "source_kind", "target_device_id", "rate_window_seconds",
+    "resampler.enabled", "resampler.algorithm", "resampler.target_sample_rate_hz",
+    "resampler.allow_static_upsampling", "resampler.n_half", "resampler.kaiser_beta",
+    "resampler.cutoff_ratio", "resampler.max_interp_gap_ms", "resampler.filter_reset_gap_ms",
+)
+
+
+def changed_locked_session_emg_fields(before: EmgConfig, after: EmgConfig) -> tuple[str, ...]:
+    """Return the locked field paths that differ between two complete configurations."""
+    changed = []
+    for path in LOCKED_SESSION_EMG_FIELDS:
+        section, dot, name = path.partition(".")
+        old = getattr(getattr(before, section), name) if dot else getattr(before, section)
+        new = getattr(getattr(after, section), name) if dot else getattr(after, section)
+        if old != new:
+            changed.append(path)
+    return tuple(changed)
+
+
 @dataclass(slots=True)
 class EmgConfig:
     """Configuration for P2 EMG acquisition and real-time preprocessing."""
 
     source_kind: str = "mock"
-    sample_rate_hz: int = 2000
+    sample_rate_hz: int = 1000
     channels: int = 16
     target_device_id: str | None = None
     bluez_adapter: str | None = None
     tick_unit: str = "ms"
     bandpass_low_hz: float = 20.0
-    bandpass_high_hz: float = 450.0
+    bandpass_high_hz: float = 200.0
     bandpass_order: int = 4
     notch_freq_hz: float = 50.0
     notch_q: float = 30.0
     enable_bandpass: bool = True
-    enable_notch: bool = True
+    enable_notch: bool = False
     enable_rectify: bool = False
     enable_normalize: bool = False
-    notch_strategy: str | None = None
+    notch_strategy: str | None = "none"
     rectify_mode: str | None = None
+    resampler: EmgResamplerConfig = field(default_factory=EmgResamplerConfig)
+    segment_reset_mode: str = "steady_init"
+    rate_window_seconds: float = 0.5
+
+    def __post_init__(self) -> None:
+        if isinstance(self.resampler, dict):
+            try:
+                self.resampler = EmgResamplerConfig(**self.resampler)
+            except TypeError as exc:
+                raise ConfigValidationError(f"Invalid emg.resampler fields: {exc}") from exc
+        elif not isinstance(self.resampler, EmgResamplerConfig):
+            raise ConfigValidationError("emg.resampler must be an object")
+
+    @property
+    def effective_sample_rate_hz(self) -> int:
+        if self.resampler.enabled:
+            return self.resampler.target_sample_rate_hz
+        return self.sample_rate_hz
 
     def validate(self) -> None:
         if self.bluez_adapter is not None and (
@@ -54,28 +145,38 @@ class EmgConfig:
             raise ConfigValidationError(
                 f"Invalid emg.source_kind={self.source_kind!r}; expected one of {VALID_EMG_SOURCES}"
             )
-        if not (1000 <= self.sample_rate_hz <= 2000):
+        if type(self.sample_rate_hz) is not int or not 1000 <= self.sample_rate_hz <= 2000:
             raise ConfigValidationError(
                 f"emg.sample_rate_hz must be between 1000 and 2000 Hz, got {self.sample_rate_hz}"
             )
         if self.channels != 16:
             raise ConfigValidationError(f"emg.channels must be 16, got {self.channels}")
-        nyquist = self.sample_rate_hz / 2.0
-        if not (0.1 <= self.bandpass_low_hz < self.bandpass_high_hz < nyquist):
+        self.resampler.validate(self.sample_rate_hz)
+        if self.segment_reset_mode not in ("steady_init", "zero"):
+            raise ConfigValidationError("Invalid emg.segment_reset_mode")
+        if (
+            type(self.rate_window_seconds) not in (int, float)
+            or not 0.25 <= self.rate_window_seconds <= 2.0
+        ):
+            raise ConfigValidationError("emg.rate_window_seconds must be in [0.25, 2.0]")
+
+        nyquist_limit = self.effective_sample_rate_hz / 2.0 - 5.0
+        if not (0.1 <= self.bandpass_low_hz < self.bandpass_high_hz <= nyquist_limit):
             raise ConfigValidationError(
                 f"Invalid bandpass range ({self.bandpass_low_hz}, {self.bandpass_high_hz}) "
-                f"for Nyquist={nyquist} Hz"
+                f"for Nyquist limit={nyquist_limit} Hz"
             )
         if not (1 <= self.bandpass_order <= 10):
             raise ConfigValidationError(
                 f"emg.bandpass_order must be between 1 and 10, got {self.bandpass_order}"
             )
-        if not (1.0 <= self.notch_freq_hz < nyquist):
-            raise ConfigValidationError(
-                f"emg.notch_freq_hz must be in [1.0, {nyquist}), got {self.notch_freq_hz}"
-            )
-        if self.notch_strategy not in {None, "none", "single", "comb"}:
+        if self.notch_strategy not in (None, "none", "single", "comb"):
             raise ConfigValidationError("Invalid EMG notch strategy")
+        notch_active = (self.notch_strategy or ("comb" if self.enable_notch else "none")) != "none"
+        if not (math.isfinite(self.notch_freq_hz) and self.notch_freq_hz >= 1.0) or (
+            notch_active and self.notch_freq_hz > nyquist_limit
+        ):
+            raise ConfigValidationError(f"Invalid emg.notch_freq_hz: {self.notch_freq_hz}")
         if self.rectify_mode not in {None, "none", "full_wave", "rms"}:
             raise ConfigValidationError("Invalid EMG rectification mode")
         if self.notch_q <= 0.0:
@@ -354,7 +455,13 @@ class AppConfig:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> AppConfig:
-        emg = EmgConfig(**raw.get("emg", {}))
+        emg_raw = dict(raw.get("emg", {}))
+        legacy_emg = "resampler" not in emg_raw
+        if legacy_emg and emg_raw.get("enable_notch") and emg_raw.get("notch_strategy") is None:
+            emg_raw.setdefault("notch_strategy", None)
+        emg = EmgConfig(**emg_raw)
+        if legacy_emg:
+            cls._migrate_emg_bandpass(emg)
         vision = VisionConfig(**raw.get("vision", {}))
 
         discrete_raw = dict(raw.get("discrete", {}))
@@ -384,6 +491,35 @@ class AppConfig:
         )
         cfg.validate()
         return cfg
+
+    @staticmethod
+    def _migrate_emg_bandpass(emg: EmgConfig) -> None:
+        nyquist_limit = emg.effective_sample_rate_hz / 2.0 - 5.0
+        notch = emg.notch_strategy or ("comb" if emg.enable_notch else "none")
+        high = min(emg.bandpass_high_hz, emg.effective_sample_rate_hz * 0.40)
+        if (
+            emg.bandpass_low_hz >= nyquist_limit
+            or (notch != "none" and emg.notch_freq_hz > nyquist_limit)
+            or (notch == "comb" and emg.bandpass_high_hz > nyquist_limit
+                and emg.notch_freq_hz > high)
+        ):
+            # Retain explicit legacy frequency settings when the 500 Hz grid cannot represent them.
+            emg.resampler = replace(emg.resampler, enabled=False)
+            _LOGGER.info(
+                "Legacy EMG filter settings require the hardware sample rate",
+                extra={"target_sample_rate_hz": emg.effective_sample_rate_hz},
+            )
+            nyquist_limit = emg.effective_sample_rate_hz / 2.0 - 5.0
+            high = nyquist_limit
+
+        if emg.bandpass_high_hz > nyquist_limit:
+            old_high = emg.bandpass_high_hz
+            emg.bandpass_high_hz = high if high > emg.bandpass_low_hz else nyquist_limit
+            _LOGGER.info(
+                "Migrated legacy EMG bandpass high cutoff",
+                extra={"old_high_hz": old_high, "new_high_hz": emg.bandpass_high_hz,
+                       "target_sample_rate_hz": emg.effective_sample_rate_hz},
+            )
 
     def save_json(self, path: Path) -> None:
         payload = self.to_dict()

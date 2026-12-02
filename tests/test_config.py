@@ -18,7 +18,7 @@ from emg_client.config import (
 def test_default_app_config_validates_and_roundtrips(tmp_path: Path) -> None:
     cfg = AppConfig()
     cfg.validate()
-    assert cfg.emg.sample_rate_hz == 2000
+    assert cfg.emg.sample_rate_hz == 1000
     assert cfg.emg.channels == 16
     assert cfg.vision.target_fps == 60
     assert cfg.vision.camera_id == "cam0"

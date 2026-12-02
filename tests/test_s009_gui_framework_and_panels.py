@@ -11,7 +11,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QMimeData, QPointF, Qt
 from PySide6.QtGui import QDropEvent, QImage
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-from emg_client.config.models import AppConfig
+from emg_client.config.models import AppConfig, EmgConfig, EmgResamplerConfig
 from emg_client.emg.filter_config import EmgPipelineConfig
 from emg_client.gui.app import EmgMainWindow
 from emg_client.gui.components.trial_list import DraggableTrialListWidget
@@ -19,10 +19,12 @@ from emg_client.platform_adapters.base import CameraDeviceInfo
 
 
 @pytest.fixture
-def window(monkeypatch: pytest.MonkeyPatch) -> Iterator[EmgMainWindow]:
+def window(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
+) -> Iterator[EmgMainWindow]:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
-    workbench = EmgMainWindow()
+    workbench = EmgMainWindow(getattr(request, "param", None))
     workbench.show()
     app.processEvents()
     yield workbench
@@ -57,6 +59,9 @@ def test_workbench_theme_drawer_and_collapsible_panel(window: EmgMainWindow) -> 
     assert window.drawer.isHidden()
 
 
+@pytest.mark.parametrize("window", [AppConfig(emg=EmgConfig(
+    sample_rate_hz=2000, resampler=EmgResamplerConfig(enabled=False),
+))], indirect=True)
 def test_live_emg_controls_round_trip_config(window: EmgMainWindow) -> None:
     panel = window.processing_panel
     updates: list[dict] = []

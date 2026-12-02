@@ -373,6 +373,52 @@ class EmgBatch:
         )
 
 
+@dataclass(slots=True)
+class EmgResampledBatch:
+    """Output of one resampler call, which may include the previous epoch's tail."""
+
+    source_kind: EmgSourceKind
+    device_id: str
+    seq_start: int
+    sample_rate_hz: int
+    t_stream_s: np.ndarray
+    resampled_uv: np.ndarray
+    status_mask: np.ndarray
+    clock_epoch_ids: np.ndarray
+    reset_before_indices: tuple[int, ...] = ()
+
+    @property
+    def sample_count(self) -> int:
+        return len(self.t_stream_s)
+
+
+@dataclass(slots=True)
+class EmgStandardizedBatch:
+    """Session-global output rows from one clock epoch after business filtering."""
+
+    source_kind: EmgSourceKind
+    device_id: str
+    seq_start: int
+    clock_epoch_id: int
+    sample_rate_hz: int
+    t_stream_s: np.ndarray
+    resampled_uv: np.ndarray
+    filtered_uv: np.ndarray | None
+    sample_status: np.ndarray
+
+    @property
+    def sample_count(self) -> int:
+        return len(self.t_stream_s)
+
+
+@dataclass(slots=True)
+class EmgRecordedPacket:
+    """Independently deliver raw arrivals or standardized rows to storage."""
+
+    raw_batch: EmgBatch | None = None
+    standardized_batch: EmgStandardizedBatch | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class EmgQualityMetrics:
     """Immutable EMG stream quality and anomaly snapshot for GUI telemetry and quality.json."""

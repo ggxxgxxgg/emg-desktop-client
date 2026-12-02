@@ -46,6 +46,7 @@ def qapp(monkeypatch: pytest.MonkeyPatch) -> QApplication:
 @pytest.fixture
 def workbench(tmp_path: Path, qapp: QApplication) -> Iterator[EmgMainWindow]:
     cfg = AppConfig(data_root_dir=str(tmp_path / "sessions"))
+    cfg.emg.sample_rate_hz = 2000  # Match the synthetic 2 kHz waveform batches.
     win = EmgMainWindow(cfg)
     win.show()
     qapp.processEvents()
