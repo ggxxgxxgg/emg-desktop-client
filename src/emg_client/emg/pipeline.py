@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Sequence
 from copy import copy
+from dataclasses import replace
+from operator import index
 from typing import Any
 
 import numpy as np
@@ -12,6 +14,14 @@ from scipy import signal
 
 from emg_client.emg.contracts import BleConstants, EmgBatch
 from emg_client.emg.filter_config import EmgPipelineConfig, FilterEpochEvent
+from emg_client.emg.quality_status import (
+    BIT_AFTER_EPOCH_BREAK,
+    BIT_DIRECT_INTERPOLATED,
+    BIT_DROPOUT_FILL,
+    BIT_FILTER_WARMUP,
+    BIT_FIR_INTERP_INFLUENCED,
+    BIT_IIR_INTERP_INFLUENCED,
+)
 from emg_client.emg.stages import (
     BandpassStage,
     EmgStage,
@@ -22,6 +32,9 @@ from emg_client.emg.stages import (
     fuse_sos_stages,
 )
 
+_UPSTREAM_INTERP = BIT_DIRECT_INTERPOLATED | BIT_FIR_INTERP_INFLUENCED
+_FILTER_STATUS = BIT_FILTER_WARMUP | BIT_IIR_INTERP_INFLUENCED
+
 
 class EmgPipeline:
     """Real-time 16-channel EMG preprocessing pipeline without the 40-section SOS limit.
@@ -29,7 +42,7 @@ class EmgPipeline:
     Guarantees:
     - Mathematical equivalence (< 1e-10 double precision) with Android `libemg_filter.so`
       at default 1000 Hz settings;
-    - Dynamic sample-rate linkage across 1000..2000 Hz with Nyquist safety enforcement;
+    - Sample rates from 100 to 2000 Hz with Nyquist safety enforcement;
     - 100% preservation of unfiltered `EmgBatch.raw_uv` (zero warmup sample dropping);
     - Sub-millisecond batch hot-reload (`update_config`) with `FilterEpochEvent` audit trail.
     """
@@ -41,6 +54,7 @@ class EmgPipeline:
         extra_stages: Sequence[EmgStage] = (),
         num_channels: int = BleConstants.EMG_CHANNEL_COUNT,
         clock_fn: Callable[[], int] = time.monotonic_ns,
+        segmented: bool = False,
     ) -> None:
         if num_channels <= 0:
             raise ValueError(f"num_channels must be > 0, got {num_channels}")
@@ -67,9 +81,15 @@ class EmgPipeline:
             self._normalize_stage,
             self._full_sos,
             self._full_zi,
+            self._full_zi_unit,
         ) = self._build_pipeline_components(self._config, preserve_from=None)
 
-        self._warmup_remaining: int = int(self._config.warmup_samples)
+        self._segmented = segmented
+        self._warmup_samples = self._config.warmup_sample_count(segmented=segmented)
+        self._warmup_remaining = self._warmup_samples
+        self._iir_interp_tail = self._interp_tail_samples()
+        self._iir_interp_remaining = 0
+        self._need_segment_reset = True
         self._total_samples_processed: int = 0
         self._last_sample_seq: int = 0
         self._last_process_time_ms: float = 0.0
@@ -82,7 +102,7 @@ class EmgPipeline:
             sample_seq_at_change=0,
             config_snapshot=self._config.to_dict(),
             total_sos_sections=int(self._full_sos.shape[0]),
-            warmup_samples=self._config.warmup_samples,
+            warmup_samples=self._warmup_samples,
         )
         self._epoch_history: list[FilterEpochEvent] = [initial_event]
 
@@ -91,12 +111,16 @@ class EmgPipeline:
         cfg: EmgPipelineConfig,
         *,
         preserve_from: tuple[BandpassStage, NotchStage, RectifyStage, NormalizeStage] | None,
-    ) -> tuple[BandpassStage, NotchStage, RectifyStage, NormalizeStage, np.ndarray, np.ndarray]:
+    ) -> tuple[
+        BandpassStage, NotchStage, RectifyStage, NormalizeStage,
+        np.ndarray, np.ndarray, np.ndarray,
+    ]:
         previous_cfg = getattr(self, "_config", None)
         bp_keys = ("fs", "enable_bandpass", "lowcut_hz", "highcut_hz", "bandpass_order")
         notch_keys = ("fs", "notch_strategy", "notch_freq_hz", "notch_width_mode",
                       "notch_bandwidth_hz", "notch_q", "notch_order", "notch_ripple_db",
-                      "highcut_hz", "nyquist_margin_hz", "comb_max_freq_hz")
+                      "highcut_hz", "nyquist_margin_hz", "comb_max_freq_hz",
+                      "comb_exclude_highcut_edge")
 
         def unchanged(keys: tuple[str, ...]) -> bool:
             return previous_cfg is not None and all(
@@ -143,7 +167,29 @@ class EmgPipeline:
             notch_stage.bind_zi_view(full_zi[cursor:end, :, :])
             cursor = end
 
-        return bp_stage, notch_stage, rectify_stage, normalize_stage, full_sos, full_zi
+        if hasattr(self, "_full_zi_unit") and unchanged(bp_keys + notch_keys):
+            full_zi_unit = self._full_zi_unit
+        elif len(full_sos):
+            full_zi_unit = signal.sosfilt_zi(full_sos)
+        else:
+            full_zi_unit = np.empty((0, 2), dtype=np.float64)
+
+        return (
+            bp_stage, notch_stage, rectify_stage, normalize_stage, full_sos, full_zi, full_zi_unit,
+        )
+
+    def _interp_tail_samples(self) -> int:
+        if self._notch_stage.enabled:
+            tail = round(self._config.fs)
+        elif self._bandpass_stage.enabled:
+            tail = round(0.10 * self._config.fs)
+        else:
+            tail = 0
+        if self._rectify_stage.mode == "rms":
+            tail = max(tail, self._rectify_stage.window_samples)
+        if self._normalize_stage.mode == "zscore":
+            tail = max(tail, self._normalize_stage.window_samples)
+        return tail
 
     @property
     def config(self) -> EmgPipelineConfig:
@@ -242,7 +288,9 @@ class EmgPipeline:
         self._full_zi.fill(0.0)
         for stage in self.stages:
             stage.reset()
-        self._warmup_remaining = int(self._config.warmup_samples)
+        self._warmup_remaining = self._warmup_samples
+        self._iir_interp_remaining = 0
+        self._need_segment_reset = True
 
     def update_config(
         self,
@@ -280,6 +328,7 @@ class EmgPipeline:
             new_normalize,
             new_full_sos,
             new_full_zi,
+            new_full_zi_unit,
         ) = self._build_pipeline_components(validated, preserve_from=preserve_source)
 
         if validated.update_strategy == "reset":
@@ -293,7 +342,15 @@ class EmgPipeline:
         self._normalize_stage = new_normalize
         self._full_sos = new_full_sos
         self._full_zi = new_full_zi
-        self._warmup_remaining = int(validated.warmup_samples)
+        self._full_zi_unit = new_full_zi_unit
+        self._warmup_samples = validated.warmup_sample_count(segmented=self._segmented)
+        self._warmup_remaining = self._warmup_samples
+        self._iir_interp_tail = self._interp_tail_samples()
+        if preserve_source is None:
+            self._need_segment_reset = True
+            self._iir_interp_remaining = 0
+        elif self._iir_interp_tail == 0:
+            self._iir_interp_remaining = 0
 
         self._epoch_id += 1
         event = FilterEpochEvent(
@@ -302,7 +359,7 @@ class EmgPipeline:
             sample_seq_at_change=self._last_sample_seq,
             config_snapshot=validated.to_dict(),
             total_sos_sections=int(new_full_sos.shape[0]),
-            warmup_samples=validated.warmup_samples,
+            warmup_samples=self._warmup_samples,
         )
         self._epoch_history.append(event)
         return event
@@ -313,7 +370,7 @@ class EmgPipeline:
         *,
         clamp_highcut: bool = True,
     ) -> FilterEpochEvent | None:
-        """Dynamically synchronize pipeline `fs` with device sample rate (1000..2000Hz)."""
+        """Dynamically synchronize pipeline `fs` with the input sample rate."""
         target_fs = float(sample_rate_hz)
         if target_fs == self._config.fs:
             return None
@@ -349,6 +406,89 @@ class EmgPipeline:
 
         return working
 
+    def _record_batch(self, start_ns: int, count: int, next_seq: int) -> None:
+        self._total_samples_processed += count
+        self._last_sample_seq = next_seq
+        elapsed_ms = max(0.0, (self._clock_fn() - start_ns) / 1_000_000.0)
+        self._last_process_time_ms = elapsed_ms
+        self._max_process_time_ms = max(self._max_process_time_ms, elapsed_ms)
+
+    def _apply_segment_quality(self, status: np.ndarray) -> None:
+        warmup_count = min(len(status), self._warmup_remaining)
+        status[:warmup_count] |= BIT_FILTER_WARMUP
+        self._warmup_remaining -= warmup_count
+
+        if self._iir_interp_tail:
+            start = 0
+            stop = self._iir_interp_remaining
+            for source in np.flatnonzero(status & _UPSTREAM_INTERP).tolist():
+                status[start:min(source, stop)] |= BIT_IIR_INTERP_INFLUENCED
+                start = source + 1
+                stop = max(stop, start + self._iir_interp_tail)
+            status[start:stop] |= BIT_IIR_INTERP_INFLUENCED
+            self._iir_interp_remaining = max(0, stop - len(status))
+
+    def process_segmented_batch(
+        self,
+        uv: np.ndarray,
+        status_mask: np.ndarray,
+        *,
+        reset_at_start: bool = False,
+        reset_before_indices: Sequence[int] = (),
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Filter valid rows independently across gaps, returning aligned values and status.
+
+        Reset indices refer to batch offsets. An index at the end carries the reset
+        to the next valid row, even when this batch is empty.
+        """
+        start_ns = self._clock_fn()
+        arr = np.asarray(uv, dtype=np.float64)
+        status = np.asarray(status_mask)
+        if arr.ndim != 2 or arr.shape[1] != self._num_channels:
+            raise ValueError(f"uv must have shape (N, {self._num_channels}), got {arr.shape}")
+        count = len(arr)
+        if status.shape != (count,) or status.dtype != np.uint8:
+            raise ValueError("status_mask must be a one-dimensional uint8 array aligned with uv")
+        resets = {index(offset) for offset in reset_before_indices}
+        if any(offset < 0 or offset > count for offset in resets):
+            raise ValueError("reset_before_indices must be within the batch, including its end")
+        if reset_at_start:
+            resets.add(0)
+
+        if not self._segmented:
+            self._segmented = True
+            self._warmup_samples = self._config.warmup_sample_count(segmented=True)
+            if self._last_sample_seq == self.latest_epoch.sample_seq_at_change:
+                self._epoch_history[-1] = replace(
+                    self.latest_epoch, warmup_samples=self._warmup_samples,
+                )
+
+        filtered = np.zeros_like(arr)
+        out_status = status & ~_FILTER_STATUS
+        dropout = (status & BIT_DROPOUT_FILL) != 0
+        out_status[dropout] &= ~_UPSTREAM_INTERP
+        resets.update(np.flatnonzero(status & BIT_AFTER_EPOCH_BREAK).tolist())
+        dropout_edges = np.flatnonzero(dropout[1:] != dropout[:-1]) + 1
+        boundaries = sorted({0, count, *resets, *dropout_edges.tolist()})
+        for start, stop in zip(boundaries[:-1], boundaries[1:], strict=True):
+            if dropout[start]:
+                self._need_segment_reset = True
+                self._warmup_remaining = self._iir_interp_remaining = 0
+                continue
+            if self._need_segment_reset or start in resets:
+                self.reset()
+                if self._config.segment_reset_mode == "steady_init":
+                    np.multiply(self._full_zi_unit[:, :, None], arr[start], out=self._full_zi)
+                self._need_segment_reset = False
+            filtered[start:stop] = self._transform_2d(arr[start:stop])
+            self._apply_segment_quality(out_status[start:stop])
+
+        if count in resets:
+            self._need_segment_reset = True
+            self._warmup_remaining = self._iir_interp_remaining = 0
+        self._record_batch(start_ns, count, self._last_sample_seq + count)
+        return filtered, out_status
+
     def process_array(self, raw_uv: np.ndarray) -> np.ndarray:
         """Filter a `(N, num_channels)` or `(num_channels,)` array and return `filtered_uv`."""
         start_ns = self._clock_fn()
@@ -373,13 +513,7 @@ class EmgPipeline:
         filtered_2d = self._transform_2d(arr_2d)
 
         self._warmup_remaining = max(0, self._warmup_remaining - n_samples)
-        self._total_samples_processed += n_samples
-        self._last_sample_seq += n_samples
-
-        elapsed_ms = max(0.0, (self._clock_fn() - start_ns) / 1_000_000.0)
-        self._last_process_time_ms = elapsed_ms
-        if elapsed_ms > self._max_process_time_ms:
-            self._max_process_time_ms = elapsed_ms
+        self._record_batch(start_ns, n_samples, self._last_sample_seq + n_samples)
 
         return filtered_2d[0] if single_sample else filtered_2d
 
@@ -397,13 +531,7 @@ class EmgPipeline:
             raise ValueError(f"filtered_uv shape {filtered_uv.shape} != {batch.raw_uv.shape}")
 
         self._warmup_remaining = max(0, self._warmup_remaining - n_samples)
-        self._total_samples_processed += n_samples
-        self._last_sample_seq = max(self._last_sample_seq, batch.seq_end)
-
-        elapsed_ms = max(0.0, (self._clock_fn() - start_ns) / 1_000_000.0)
-        self._last_process_time_ms = elapsed_ms
-        if elapsed_ms > self._max_process_time_ms:
-            self._max_process_time_ms = elapsed_ms
+        self._record_batch(start_ns, n_samples, max(self._last_sample_seq, batch.seq_end))
 
         return EmgBatch(
             source_kind=batch.source_kind,

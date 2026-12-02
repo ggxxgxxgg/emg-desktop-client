@@ -389,7 +389,8 @@ def test_nyquist_validation_and_sample_rate_linkage() -> None:
     """Verify Nyquist safety boundary checks and `with_sample_rate(fs)` dynamic clamping."""
     # Out-of-bounds fs
     with pytest.raises(ValueError, match="fs must be within"):
-        EmgPipelineConfig(fs=500.0)
+        EmgPipelineConfig(fs=99.0, highcut_hz=40.0, notch_strategy="none")
+    assert EmgPipelineConfig(fs=100.0, highcut_hz=40.0, notch_strategy="none").fs == 100.0
     with pytest.raises(ValueError, match="fs must be within"):
         EmgPipelineConfig(fs=2500.0)
 

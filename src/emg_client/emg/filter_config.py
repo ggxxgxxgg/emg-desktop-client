@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -16,6 +17,10 @@ NotchWidthMode = Literal["bandwidth", "q"]
 RectifyMode = Literal["none", "full_wave", "rms"]
 NormalizeMode = Literal["none", "scale", "zscore"]
 UpdateStrategy = Literal["reset", "preserve_zi", "warm_start"]
+SegmentResetMode = Literal["steady_init", "zero"]
+
+MIN_PIPELINE_SAMPLE_RATE_HZ = 100
+_LEGACY_WARMUP_SAMPLES = 500
 
 VALID_NOTCH_STRATEGIES: tuple[NotchStrategy, ...] = ("none", "single", "comb")
 VALID_NOTCH_WIDTH_MODES: tuple[NotchWidthMode, ...] = ("bandwidth", "q")
@@ -37,6 +42,26 @@ def _require_int(name: str, value: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an integer, got {value!r}")
     return int(value)
+
+
+def comb_harmonics(
+    fundamental_hz: float,
+    bandwidth_at: Callable[[float], float],
+    *,
+    nyquist_hz: float,
+    upper_limit_hz: float,
+    excluded_highcut_hz: float | None,
+) -> tuple[tuple[float, float], ...]:
+    specs: list[tuple[float, float]] = []
+    freq = fundamental_hz
+    while freq <= upper_limit_hz + 1e-9:
+        if excluded_highcut_hz is not None and freq >= excluded_highcut_hz - 1e-9:
+            break
+        bandwidth = bandwidth_at(freq)
+        if 0.0 < freq - bandwidth / 2.0 and freq + bandwidth / 2.0 < nyquist_hz:
+            specs.append((freq, bandwidth))
+        freq += fundamental_hz
+    return tuple(specs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,14 +93,17 @@ class EmgPipelineConfig:
     scale_factor: float = 100.0
     zscore_window_ms: float = 500.0
     zscore_eps: float = 1e-8
-    warmup_samples: int = 500
+    warmup_samples: int | None = None
     update_strategy: UpdateStrategy = "reset"
+    segment_reset_mode: SegmentResetMode = "steady_init"
+    warmup_seconds: float | None = None
+    comb_exclude_highcut_edge: bool = False
 
     def __post_init__(self) -> None:
         fs = _require_finite_float("fs", self.fs)
-        if not (BleConstants.MIN_SAMPLE_RATE_HZ <= fs <= BleConstants.MAX_SAMPLE_RATE_HZ):
+        if not (MIN_PIPELINE_SAMPLE_RATE_HZ <= fs <= BleConstants.MAX_SAMPLE_RATE_HZ):
             raise ValueError(
-                f"fs must be within [{BleConstants.MIN_SAMPLE_RATE_HZ}, "
+                f"fs must be within [{MIN_PIPELINE_SAMPLE_RATE_HZ}, "
                 f"{BleConstants.MAX_SAMPLE_RATE_HZ}] Hz, got {fs}"
             )
         object.__setattr__(self, "fs", fs)
@@ -173,6 +201,11 @@ class EmgPipelineConfig:
                     f"comb notch_freq_hz ({notch_freq}) exceeds effective upper limit "
                     f"({self.effective_comb_upper_limit_hz})"
                 )
+            if (
+                self.notch_strategy == "comb" and self.comb_exclude_highcut_edge
+                and self.comb_max_freq_hz is None and notch_freq >= highcut - 1e-9
+            ):
+                raise ValueError("Comb notch fundamental must be below the excluded highcut edge")
 
         if self.rectify_mode not in VALID_RECTIFY_MODES:
             raise ValueError(
@@ -203,10 +236,20 @@ class EmgPipelineConfig:
             raise ValueError(f"zscore_eps must be > 0, got {zscore_eps}")
         object.__setattr__(self, "zscore_eps", zscore_eps)
 
-        warmup = _require_int("warmup_samples", self.warmup_samples)
-        if warmup < 0:
-            raise ValueError(f"warmup_samples must be >= 0, got {warmup}")
-        object.__setattr__(self, "warmup_samples", warmup)
+        if self.warmup_samples is not None:
+            warmup = _require_int("warmup_samples", self.warmup_samples)
+            if warmup < 0:
+                raise ValueError(f"warmup_samples must be >= 0, got {warmup}")
+            object.__setattr__(self, "warmup_samples", warmup)
+        if self.warmup_seconds is not None:
+            seconds = _require_finite_float("warmup_seconds", self.warmup_seconds)
+            if seconds < 0.0 or not math.isfinite(seconds * fs):
+                raise ValueError("warmup_seconds must yield a finite nonnegative sample count")
+            object.__setattr__(self, "warmup_seconds", seconds)
+        if self.segment_reset_mode not in ("steady_init", "zero"):
+            raise ValueError(f"Invalid segment_reset_mode: {self.segment_reset_mode!r}")
+        if type(self.comb_exclude_highcut_edge) is not bool:
+            raise ValueError("comb_exclude_highcut_edge must be a boolean")
 
         if self.update_strategy not in VALID_UPDATE_STRATEGIES:
             raise ValueError(
@@ -217,6 +260,18 @@ class EmgPipelineConfig:
     @property
     def nyquist_hz(self) -> float:
         return self.fs / 2.0
+
+    def warmup_sample_count(self, *, segmented: bool) -> int:
+        """Resolve explicit overrides and the warmup policy of the processing entry point."""
+        if self.warmup_seconds is not None:
+            return round(self.warmup_seconds * self.fs)
+        if self.warmup_samples is not None:
+            return self.warmup_samples
+        if not segmented:
+            return _LEGACY_WARMUP_SAMPLES
+        if self.comb_harmonic_specs():
+            return round(self.fs)
+        return round(0.15 * self.fs) if self.enable_bandpass else 0
 
     @property
     def nyquist_limit_hz(self) -> float:
@@ -238,26 +293,23 @@ class EmgPipelineConfig:
     def comb_harmonic_specs(self) -> tuple[tuple[float, float], ...]:
         """Return `(freq_hz, bandwidth_hz)` pairs for all valid comb notch harmonics.
 
-        Strictly enforces `freq <= min(highcut_hz, fs/2 - nyquist_margin_hz)` and
-        `0 < freq - bw/2 < freq + bw/2 < fs/2`.
+        An implicit highcut can exclude the edge harmonic. Explicit comb limits are inclusive.
         """
         if self.notch_strategy == "none":
             return ()
         if self.notch_strategy == "single":
             return ((self.notch_freq_hz, self.notch_bandwidth_at(self.notch_freq_hz)),)
 
-        upper_limit = self.effective_comb_upper_limit_hz
-        nyquist_hz = self.nyquist_hz
-        specs: list[tuple[float, float]] = []
-        freq = self.notch_freq_hz
-        while freq <= upper_limit + 1e-9:
-            bw = self.notch_bandwidth_at(freq)
-            low = freq - (bw / 2.0)
-            high = freq + (bw / 2.0)
-            if low > 0.0 and high < nyquist_hz:
-                specs.append((freq, bw))
-            freq += self.notch_freq_hz
-        return tuple(specs)
+        return comb_harmonics(
+            self.notch_freq_hz,
+            self.notch_bandwidth_at,
+            nyquist_hz=self.nyquist_hz,
+            upper_limit_hz=self.effective_comb_upper_limit_hz,
+            excluded_highcut_hz=(
+                self.highcut_hz
+                if self.comb_exclude_highcut_edge and self.comb_max_freq_hz is None else None
+            ),
+        )
 
     def with_sample_rate(
         self,
@@ -265,7 +317,7 @@ class EmgPipelineConfig:
         *,
         clamp_highcut: bool = True,
     ) -> EmgPipelineConfig:
-        """Return a new config synchronized to `fs` (1000..2000Hz) with Nyquist clamping."""
+        """Return a new config synchronized to `fs` with optional Nyquist clamping."""
         target_fs = _require_finite_float("fs", fs)
         target_nyquist_limit = (target_fs / 2.0) - self.nyquist_margin_hz
         new_highcut = (
@@ -299,15 +351,17 @@ class EmgPipelineConfig:
         *,
         notch_strategy: NotchStrategy | None = None,
         notch_width_mode: NotchWidthMode = "bandwidth",
+        effective_rate: bool = False,
     ) -> EmgPipelineConfig:
-        """Build an `EmgPipelineConfig` from top-level `AppConfig.emg` (`EmgConfig`)."""
+        """Use the hardware rate by default, or the recorded stream rate for segmented filtering."""
         resolved_notch: NotchStrategy = (
             notch_strategy
             if notch_strategy is not None
             else emg_cfg.notch_strategy or ("comb" if emg_cfg.enable_notch else "none")
         )
+        fs = emg_cfg.effective_sample_rate_hz if effective_rate else emg_cfg.sample_rate_hz
         return cls(
-            fs=float(emg_cfg.sample_rate_hz),
+            fs=float(fs),
             enable_bandpass=emg_cfg.enable_bandpass,
             lowcut_hz=emg_cfg.bandpass_low_hz,
             highcut_hz=emg_cfg.bandpass_high_hz,
@@ -320,6 +374,9 @@ class EmgPipelineConfig:
                 emg_cfg.rectify_mode or ("full_wave" if emg_cfg.enable_rectify else "none")
             ),
             normalize_mode="scale" if emg_cfg.enable_normalize else "none",
+            segment_reset_mode=emg_cfg.segment_reset_mode,
+            warmup_seconds=emg_cfg.warmup_seconds,
+            comb_exclude_highcut_edge=effective_rate and emg_cfg.comb_exclude_highcut_edge,
         )
 
 

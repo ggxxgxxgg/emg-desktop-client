@@ -117,6 +117,8 @@ class EmgConfig:
     resampler: EmgResamplerConfig = field(default_factory=EmgResamplerConfig)
     segment_reset_mode: str = "steady_init"
     rate_window_seconds: float = 0.5
+    warmup_seconds: float | None = None
+    comb_exclude_highcut_edge: bool = True
 
     def __post_init__(self) -> None:
         if isinstance(self.resampler, dict):
@@ -154,6 +156,14 @@ class EmgConfig:
         self.resampler.validate(self.sample_rate_hz)
         if self.segment_reset_mode not in ("steady_init", "zero"):
             raise ConfigValidationError("Invalid emg.segment_reset_mode")
+        if self.warmup_seconds is not None and (
+            type(self.warmup_seconds) not in (int, float)
+            or not math.isfinite(self.warmup_seconds * float(self.effective_sample_rate_hz))
+            or self.warmup_seconds < 0.0
+        ):
+            raise ConfigValidationError("emg.warmup_seconds must yield a finite nonnegative count")
+        if type(self.comb_exclude_highcut_edge) is not bool:
+            raise ConfigValidationError("emg.comb_exclude_highcut_edge must be a boolean")
         if (
             type(self.rate_window_seconds) not in (int, float)
             or not 0.25 <= self.rate_window_seconds <= 2.0

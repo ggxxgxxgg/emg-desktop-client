@@ -15,6 +15,7 @@ from emg_client.emg.filter_config import (
     NotchStrategy,
     NotchWidthMode,
     RectifyMode,
+    comb_harmonics,
 )
 
 
@@ -218,6 +219,7 @@ class NotchStage(SosFilterStage):
         highcut_hz: float = 450.0,
         nyquist_margin_hz: float = 5.0,
         comb_max_freq_hz: float | None = None,
+        comb_exclude_highcut_edge: bool = False,
         num_channels: int = BleConstants.EMG_CHANNEL_COUNT,
     ) -> None:
         self._fs = float(fs)
@@ -233,6 +235,7 @@ class NotchStage(SosFilterStage):
         self._comb_max_freq_hz = (
             float(comb_max_freq_hz) if comb_max_freq_hz is not None else None
         )
+        self._comb_exclude_highcut_edge = comb_exclude_highcut_edge
 
         specs = self._compute_harmonic_specs()
         self._harmonic_specs: tuple[tuple[float, float], ...] = specs
@@ -288,17 +291,16 @@ class NotchStage(SosFilterStage):
             if self._comb_max_freq_hz is not None
             else self._highcut_hz
         )
-        upper_limit = min(base_upper, nyquist_hz - self._nyquist_margin_hz)
-        specs: list[tuple[float, float]] = []
-        freq = self._freq_hz
-        while freq <= upper_limit + 1e-9:
-            bw = self._bandwidth_at(freq)
-            low = freq - (bw / 2.0)
-            high = freq + (bw / 2.0)
-            if low > 0.0 and high < nyquist_hz:
-                specs.append((freq, bw))
-            freq += self._freq_hz
-        return tuple(specs)
+        return comb_harmonics(
+            self._freq_hz,
+            self._bandwidth_at,
+            nyquist_hz=nyquist_hz,
+            upper_limit_hz=min(base_upper, nyquist_hz - self._nyquist_margin_hz),
+            excluded_highcut_hz=(
+                self._highcut_hz
+                if self._comb_exclude_highcut_edge and self._comb_max_freq_hz is None else None
+            ),
+        )
 
     @property
     def strategy(self) -> NotchStrategy:
@@ -335,6 +337,7 @@ class NotchStage(SosFilterStage):
             highcut_hz=config.highcut_hz,
             nyquist_margin_hz=config.nyquist_margin_hz,
             comb_max_freq_hz=config.comb_max_freq_hz,
+            comb_exclude_highcut_edge=config.comb_exclude_highcut_edge,
             num_channels=num_channels,
         )
 
