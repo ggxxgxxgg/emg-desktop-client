@@ -330,6 +330,15 @@ def _stylesheet(tokens: dict[str, str]) -> str:
     QSpinBox, QDoubleSpinBox {{
         padding: 2px 29px 2px 9px;
     }}
+    #emgDevicePanel QSpinBox:disabled, #emgDevicePanel QDoubleSpinBox:disabled,
+    #emgDevicePanel QComboBox:disabled {{
+        background: {tokens['surface_subtle']};
+        border-color: {tokens['border_subtle']};
+        color: {tokens['muted']};
+    }}
+    #emgDevicePanel QCheckBox:disabled, #emgDevicePanel QLabel:disabled {{
+        color: {tokens['muted']};
+    }}
     QSpinBox::up-button, QDoubleSpinBox::up-button {{
         subcontrol-origin: border;
         subcontrol-position: top right;

@@ -51,7 +51,11 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
         task = window.task_panel
         device = window.ble_panel
         _wait(task.start_button.isEnabled)
+        assert window.waveform_monitor.sample_rate_hz == 500
         device.sample_rate.spinbox.setValue(1500)
+        device.target_sample_rate.spinbox.setValue(750)
+        device.max_interp_gap.spinbox.setValue(4.5)
+        assert window.waveform_monitor.sample_rate_hz == 750
         device.connect_button.click()
         _wait(lambda: device.connect_button.text() == "断开")
         task.mode.setCurrentIndex(task.mode.findData("discrete"))
@@ -62,9 +66,18 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
         task.generate_button.click()
         assert task.trial_list.swap_rows(0, 2)
         task.start_button.click()
+        core = (device.sample_rate, device.target_sample_rate,
+                device.resampling_enabled, device.max_interp_gap)
+        assert all(not control.isEnabled() for control in core)
         _wait(task.stop_button.isEnabled)
+        started = next(status for status in observed if status.source_role == ProcessRole.P2_EMG
+                       and status.event_type == StatusEventType.SESSION_STARTED)
+        assert started.payload["sample_rate_hz"] == 1500
+        assert started.payload["resampling_quality"]["target_sample_rate_hz"] == 750
+        assert started.payload["filter_epochs"][0]["config_snapshot"]["fs"] == 750
 
         processing = window.processing_panel
+        assert processing.rectify.isEnabled()
         processing.rectify.setCurrentIndex(processing.rectify.findData("rms"))
         _wait(lambda: any(
             status.event_type == StatusEventType.CONFIG_UPDATED
@@ -82,8 +95,14 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
             assert manifest["subject_id"] == "S009-Mock"
             assert manifest["hand_side"] == "left"
             streams = {f["stream"]: f for f in manifest["files"]}
-            assert manifest["sample_rate_hz"] == streams["emg"]["sample_rate_hz"] == 500
+            assert manifest["sample_rate_hz"] == streams["emg"]["sample_rate_hz"] == 750
             assert streams["emg_raw"]["sample_rate_hz"] == 1500
+            assert manifest["resampling"]["max_interp_gap_ms"] == 4.5
+            epochs = json.loads(bundle.read("quality.json"))["filter_epochs"]
+            stopped = next(status for status in observed if status.source_role == ProcessRole.P2_EMG
+                           and status.event_type == StatusEventType.SESSION_STOPPED)
+            assert epochs == json.loads(json.dumps(stopped.payload["filter_epochs"]))
+            assert epochs[-1]["config_snapshot"]["rectify_mode"] == "rms"
             for key in ("emg", "emg_raw", "emg_timing"):
                 descriptor = streams[key]
                 assert descriptor["rows"] == len(bundle.read(descriptor["path"]).splitlines()) - 1
@@ -97,11 +116,18 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
         first_trial = next(snap["current_trial"] for snap in snapshots if snap.get("current_trial"))
         assert first_trial["gesture_name"] == "前"
 
+        assert all(control.isEnabled() for control in core)
+        device.resampling_enabled.setChecked(False)
+        assert window.waveform_monitor.sample_rate_hz == 1500
+        assert not window.filter_warning.isHidden()
         task.mode.setCurrentIndex(task.mode.findData("continuous"))
         window.camera_panel.record.setChecked(True)
         _wait(task.start_button.isEnabled)
         task.start_button.click()
         _wait(task.stop_button.isEnabled)
+        _wait(lambda: window.emg_quality.arrival_text.endswith(" Hz")
+              and "有效输出 1500 Hz" in window.emg_quality.text())
+        assert window.emg_badge.text().endswith(window.emg_quality.arrival_text)
         _wait(lambda: any(
             status.source_role == ProcessRole.P3_VISION
             and status.payload.get("collection_mode") == "continuous"
@@ -109,13 +135,18 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
             for status in observed if status.payload.get("video_recording")
         ))
         task.stop_button.click()
+        assert not device.resampling_enabled.isEnabled()
         _wait(lambda: len(list((tmp_path / "sessions").glob("*.zip"))) == 2)
         _wait(task.start_button.isEnabled)
         for artifact in (tmp_path / "sessions").glob("*.zip"):
             with ZipFile(artifact) as bundle:
-                if json.loads(bundle.read("manifest.json"))["mode"] != "continuous":
+                manifest = json.loads(bundle.read("manifest.json"))
+                if manifest["mode"] != "continuous":
                     continue
+                assert manifest["sample_rate_hz"] == manifest["hardware_sample_rate_hz"] == 1500
+                assert manifest["resampling"]["enabled"] is False
                 quality = json.loads(bundle.read("quality.json"))
+                assert quality["filter_epochs"][0]["config_snapshot"]["fs"] == 1500
                 assert quality["offline_backfill_applied"]
                 assert quality["offline_backfill"]["inferred_frames"] >= 6
                 assert len(bundle.read("hand_landmarks.csv").splitlines()) >= 6
@@ -123,7 +154,11 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
         else:
             raise AssertionError("Continuous session bundle was not written")
         _wait(lambda: AppConfig.load_json(tmp_path / "settings.json").vision.record_raw_video)
-        assert AppConfig.load_json(tmp_path / "settings.json").emg.rectify_mode == "rms"
+        saved = AppConfig.load_json(tmp_path / "settings.json").emg
+        assert saved.rectify_mode == "rms" and not saved.resampler.enabled
+        assert saved.resampler.target_sample_rate_hz == 750
+        assert saved.resampler.max_interp_gap_ms == 4.5
+        assert window.emg_quality.arrival_text == "待采集"
     finally:
         window.close()
         _wait(lambda: not window.isVisible(), timeout=20)

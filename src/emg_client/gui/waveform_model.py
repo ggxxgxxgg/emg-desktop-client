@@ -14,7 +14,7 @@ import numpy as np
 from PySide6.QtCore import QObject, QThread, Signal
 
 from emg_client.emg.contracts import BleConstants, EmgBatch, EmgStandardizedBatch
-from emg_client.emg.quality_status import BIT_FILTER_WARMUP
+from emg_client.emg.quality_status import BIT_AFTER_EPOCH_BREAK, BIT_DROPOUT_FILL, BIT_FILTER_WARMUP
 
 Envelope = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
 
@@ -39,6 +39,7 @@ class EmgRingBufferModel(QObject):
         self.history_seconds = float(history_seconds)
         self.head = self.count = 0
         self.next_seq: int | None = None
+        self._last_clock_epoch: int | None = None
         self.generation = 0
         self.write_batches = 0
         self._allocate(max(1, round(self.sample_rate_hz * self.history_seconds)))
@@ -50,13 +51,15 @@ class EmgRingBufferModel(QObject):
         self.filtered = np.full_like(self.raw, np.nan)
         self.seq = np.full(capacity, -1, dtype=np.int64)
         self.break_before = np.zeros(capacity, dtype=bool)
+        self._standardized_break = np.zeros(capacity, dtype=bool)
         self.sample_status = np.zeros(capacity, dtype=np.uint8)
         self.warmup = np.zeros(capacity, dtype=bool)
 
     @property
     def nbytes(self) -> int:
         return sum(a.nbytes for a in (
-            self.raw, self.filtered, self.seq, self.break_before, self.warmup, self.sample_status,
+            self.raw, self.filtered, self.seq, self.break_before, self._standardized_break,
+            self.warmup, self.sample_status,
         ))
 
     def _require_writer(self) -> None:
@@ -105,6 +108,20 @@ class EmgRingBufferModel(QObject):
         size = original_size - trim
         first_seq = int(batch.seq_start) + trim
         gap = not trim and self.next_seq is not None and int(batch.seq_start) != self.next_seq
+        if isinstance(batch, EmgStandardizedBatch):
+            status = batch.sample_status[trim:]
+            dropout = (status & BIT_DROPOUT_FILL) != 0
+            breaks = (status & BIT_AFTER_EPOCH_BREAK) != 0
+            previous_status = self.sample_status[self.head - 1] if self.count else 0
+            if trim:
+                previous_status = batch.sample_status[trim - 1]
+            breaks[0] |= bool(previous_status & BIT_DROPOUT_FILL) and not dropout[0]
+            breaks[1:] |= dropout[:-1] & ~dropout[1:]
+            breaks[0] |= gap or (
+                not trim and self._last_clock_epoch is not None
+                and batch.clock_epoch_id != self._last_clock_epoch
+            )
+        self._last_clock_epoch = batch.clock_epoch_id
         self.next_seq = int(batch.seq_start) + original_size
         warm_count = min(size, max(0, int(warmup_samples) - trim))
         split = min(size, self.capacity - self.head)
@@ -121,15 +138,22 @@ class EmgRingBufferModel(QObject):
                 np.nan if batch.filtered_uv is None else batch.filtered_uv[source]
             )
             self.seq[target] = np.arange(first_seq + offset, first_seq + offset + length)
-            self.break_before[target] = False
             if isinstance(batch, EmgStandardizedBatch):
-                self.sample_status[target] = batch.sample_status[source]
+                retained = slice(offset, offset + length)
+                self._standardized_break[target] = breaks[retained]
+                self.sample_status[target] = status[retained]
+                missing = dropout[retained]
+                if missing.any():
+                    self.raw[target][missing] = np.nan
+                    self.filtered[target][missing] = np.nan
             else:
+                self._standardized_break[target] = False
                 self.sample_status[target] = 0
                 warm_length = min(length, max(0, warm_count - offset))
                 self.sample_status[dest:dest + warm_length] = BIT_FILTER_WARMUP
             self.warmup[target] = self.sample_status[target] & BIT_FILTER_WARMUP
-        self.break_before[self.head] = gap
+            self.break_before[target] = self._standardized_break[target]
+        self.break_before[self.head] |= gap
         self.head = (self.head + size) % self.capacity
         self.count = min(self.capacity, self.count + size)
         self.write_batches += 1
@@ -140,6 +164,7 @@ class EmgRingBufferModel(QObject):
         self._require_writer()
         self.head = self.count = 0
         self.next_seq = None
+        self._last_clock_epoch = None
         self._changed()
         self.cleared.emit()
 
@@ -152,14 +177,14 @@ class EmgRingBufferModel(QObject):
         if capacity != self.capacity:
             keep = min(self.count, capacity)
             old_arrays = (
-                self.raw, self.filtered, self.seq, self.break_before, self.warmup,
-                self.sample_status,
+                self.raw, self.filtered, self.seq, self.break_before, self._standardized_break,
+                self.warmup, self.sample_status,
             )
             spans = list(self.spans(self.count - keep, self.count))
             self._allocate(capacity)
             for old, new in zip(old_arrays, (
-                self.raw, self.filtered, self.seq, self.break_before, self.warmup,
-                self.sample_status,
+                self.raw, self.filtered, self.seq, self.break_before, self._standardized_break,
+                self.warmup, self.sample_status,
             ), strict=True):
                 for source, offset in spans:
                     new[offset:offset + source.stop - source.start] = old[source]
@@ -216,6 +241,7 @@ class WaveformDecimator:
         warmup_bins = np.zeros(bins, dtype=bool)
         if bins:
             starts = np.arange(bins + 1, dtype=np.int64) * count // bins
+            mixed = np.zeros(bins, dtype=bool)
             source = model.raw if mode == "raw" else model.filtered
             channel_spans: list[slice] = []
             for ch in selected:
@@ -225,9 +251,16 @@ class WaveformDecimator:
                     channel_spans.append(slice(ch, ch + 1))
             for span, offset in model.spans(start, stop):
                 length = span.stop - span.start
-                gap_samples = np.flatnonzero(model.break_before[span]) + offset
-                gap_bins = gap_samples * bins // count
+                breaks = np.flatnonzero(model.break_before[span])
+                standardized = model._standardized_break[span][breaks]
+                gap_bins = (breaks[~standardized] + offset) * bins // count
                 gaps[gap_bins[gap_bins > 0]] = True
+                if standardized.any():
+                    # A pixel straddling two segments cannot represent both envelopes.
+                    positions = breaks[standardized] + offset
+                    columns = np.searchsorted(starts[1:], positions, side="right")
+                    gaps[columns[columns > 0]] = True
+                    mixed[columns[positions != starts[columns]]] = True
                 warm = model.warmup[span]
                 if mode == "filtered" and warm.any():
                     warmup_bins[(np.flatnonzero(warm) + offset) * bins // count] = True
@@ -253,6 +286,8 @@ class WaveformDecimator:
                         self.sample_values_read += values.size
             minima[~np.isfinite(minima)] = np.nan
             maxima[~np.isfinite(maxima)] = np.nan
+            minima[mixed] = np.nan
+            maxima[mixed] = np.nan
         result = (minima, maxima, gaps, warmup_bins)
         for a in result:
             a.setflags(write=False)

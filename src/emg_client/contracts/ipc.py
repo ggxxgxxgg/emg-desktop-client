@@ -39,6 +39,7 @@ class StatusEventType(StrEnum):
     READY = "ready"
     PONG = "pong"
     HEARTBEAT = "heartbeat"
+    EMG_QUALITY = "emg_quality"
     SESSION_STARTED = "session_started"
     SESSION_STOPPING = "session_stopping"
     SESSION_STOPPED = "session_stopped"

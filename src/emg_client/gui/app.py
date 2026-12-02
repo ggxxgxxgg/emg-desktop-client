@@ -39,7 +39,7 @@ from emg_client.cloud.auth_client import AuthClient
 from emg_client.cloud.upload_worker import CloudUploadManager
 from emg_client.config.models import AppConfig, ConfigValidationError
 from emg_client.gui.camera_monitor import CameraMonitor, CameraViewportStage
-from emg_client.gui.components import ActionBanner, MetricBadge, StatusPill
+from emg_client.gui.components import ActionBanner, EmgQualityStatus, MetricBadge, StatusPill
 from emg_client.gui.panels.camera_vision import CameraVisionPanel
 from emg_client.gui.panels.collection import CollectionTaskPanel
 from emg_client.gui.panels.devices import BleDevicePanel
@@ -419,7 +419,7 @@ class EmgMainWindow(QMainWindow):
             SessionLedger(self.config.data_root_dir),
             chunk_size=self.config.cloud.chunk_size_bytes,
         )
-        self.ble_panel.sample_rate_changed.connect(self.processing_panel.set_sample_rate)
+        self.ble_panel.sampling_changed.connect(self._on_sampling_changed)
         self.ble_panel.changed.connect(self.changed)
         self.processing_panel.update_requested.connect(self._on_processing_updated)
         self.camera_panel.changed.connect(self.changed)
@@ -579,10 +579,28 @@ class EmgMainWindow(QMainWindow):
     def camera_display_visible(self) -> bool:
         return self.pages.currentIndex() == 0 and self._focus_target != "emg"
 
+    def _on_sampling_changed(self) -> None:
+        emg = self.config.emg
+        self.processing_panel.refresh_sampling()
+        if self.waveform_monitor.sample_rate_hz != emg.effective_sample_rate_hz:
+            # History belongs to the preceding grid. Both waveform views share this model.
+            self.waveform_monitor.clear()
+            self.waveform_monitor.set_sample_rate(emg.effective_sample_rate_hz)
+        self.emg_quality.set_config(emg)
+        self._refresh_filter_warning()
+
     def _on_processing_updated(self, payload: dict) -> None:
+        self._refresh_filter_warning()
         self.waveform_monitor.set_rectify_mode(payload["pipeline_config"]["rectify_mode"])
         self.waveform_monitor.set_signal_normalized(bool(self.config.emg.enable_normalize))
         self.changed.emit()
+
+    def _refresh_filter_warning(self) -> None:
+        emg = self.config.emg
+        self.filter_warning.setVisible(
+            not emg.resampler.enabled
+            and (emg.enable_bandpass or self.processing_panel.notch.currentData() != "none")
+        )
 
     def _make_header(self) -> QFrame:
         header = QFrame()
@@ -650,6 +668,18 @@ class EmgMainWindow(QMainWindow):
         root.setContentsMargins(12, 10, 12, 12)
         root.setSpacing(10)
         root.addWidget(self.task_panel.task_bar)
+        self.emg_quality = EmgQualityStatus(self.config.emg)
+        root.addWidget(self.emg_quality)
+        self.filter_warning = QLabel(
+            "透传时，无线丢帧会使采样间隔不均，导致频域滤波失真。"
+            "可关闭带通和陷波，或启用重采样并将目标记录采样率设为硬件标称值（1:1）。"
+        )
+        self.filter_warning.setProperty("role", "banner")
+        self.filter_warning.setProperty("tone", "warning")
+        self.filter_warning.setWordWrap(True)
+        self.filter_warning.setMargin(8)
+        root.addWidget(self.filter_warning)
+        self._refresh_filter_warning()
 
         self._workbench_body = QWidget()
         self._body_layout = QHBoxLayout(self._workbench_body)
@@ -686,7 +716,7 @@ class EmgMainWindow(QMainWindow):
         wf_layout.addLayout(wf_header)
 
         self.waveform_monitor = EmgWaveformMonitor(
-            sample_rate_hz=self.config.emg.sample_rate_hz
+            sample_rate_hz=self.config.emg.effective_sample_rate_hz
         )
         self.waveform_monitor.set_signal_normalized(bool(self.config.emg.enable_normalize))
         self.waveform_monitor.set_rectify_mode(

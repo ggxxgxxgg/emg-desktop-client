@@ -11,7 +11,8 @@ from PySide6.QtGui import QFont, QImage, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QStackedWidget, QWidget
 
-from emg_client.emg.contracts import EmgBatch
+from emg_client.emg.contracts import EmgBatch, EmgStandardizedBatch
+from emg_client.emg.quality_status import BIT_DROPOUT_FILL
 from emg_client.gui.app import EmgZoomDialog
 from emg_client.gui.waveform import EmgWaveformMonitor
 
@@ -115,6 +116,45 @@ def test_static_surfaces_survive_new_data_with_same_bounds_and_view(monitor):
     after = m._renderer.stats()
     assert after["static_builds"] == before["static_builds"]
     assert after["trace_builds"] == before["trace_builds"] + 1
+
+
+@pytest.mark.parametrize("mode", ["raw", "filtered"])
+@pytest.mark.parametrize("layout", ["stacked", "overlay"])
+def test_actual_trace_layer_leaves_dropout_blank_and_refreshes_cache(monitor, mode, layout):
+    m = monitor
+    m.clear()
+    m.set_display_mode(mode)
+    m.set_visible_channels((0, 3))
+    m.set_compare_layout(layout)
+    m.set_fixed_scale(125)
+    m.set_sample_rate(500)
+    raw = batch(count=3000).raw_uv
+    status = np.zeros(3000, dtype=np.uint8)
+    data = EmgStandardizedBatch("mock", "mock:s006", 0, 0, 500, np.arange(3000)/500,
+                                raw, raw * .7, status)
+    m.append_batch(data)
+    paint(m)
+    builds = m._renderer.trace_builds
+    data.seq_start = 3000
+    status[600:1500] = BIT_DROPOUT_FILL
+    m.append_batch(data)
+    paint(m)
+    assert m._renderer.trace_builds == builds + 1
+    image = m._renderer._layers["trace"].toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+    pixels = np.frombuffer(image.constBits(), np.uint8).reshape(image.height(), image.width(), 4)
+    x, _, w, _ = m._plot_geometry(m.canvas.width(), m.canvas.height())
+    scale = image.devicePixelRatio()
+
+    def alpha(start, end):
+        return pixels[:, round((x + start*w)*scale):round((x + end*w)*scale), 3]
+
+    assert alpha(.05, .15).any() and alpha(.65, .75).any()
+    assert not alpha(.23, .47).any()
+    status[:] = BIT_DROPOUT_FILL
+    data.seq_start = 6000
+    m.append_batch(data)
+    paint(m)
+    assert m._renderer._message_state() == "dropout"
 
 
 def test_font_hinting_change_invalidates_even_when_qfont_string_is_equal(monitor):

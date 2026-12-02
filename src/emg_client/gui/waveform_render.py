@@ -19,6 +19,8 @@ from PySide6.QtGui import (
     QTextOption,
 )
 
+from emg_client.emg.quality_status import BIT_DROPOUT_FILL
+
 _SOURCE = QPainter.CompositionMode.CompositionMode_Source
 _SOURCE_OVER = QPainter.CompositionMode.CompositionMode_SourceOver
 _RGB32 = QImage.Format.Format_RGB32
@@ -382,8 +384,17 @@ class WaveformRenderer:
             return "empty"
         end = m.sample_count - m.pan_offset_samples
         start = max(0, end - m._visible_count())
+        spans = [span for span, _ in m.model.spans(start, end)]
+        if all(np.all(m.model.sample_status[span] & BIT_DROPOUT_FILL) for span in spans):
+            return "dropout"
         missing = m.display_mode == "filtered" and not any(
-            np.isfinite(m._filtered[span]).any() for span, _ in m.model.spans(start, end))
+            np.isfinite(m._filtered[span]).any() for span in spans)
+        if not missing and any(m.model.break_before[span].any() for span in spans):
+            if m.display_mode == "raw" or any(
+                np.any(np.isfinite(m._filtered[span]) & ~m.model.warmup[span, None])
+                for span in spans
+            ):
+                return "discontinuous"
         return "missing" if missing else "warmup"
 
     def _message(self, p, width, height, state):
@@ -391,6 +402,12 @@ class WaveformRenderer:
         if state == "empty":
             title, subtitle, color = ("等待 EMG 波形数据",
                 "连接 Mock 或蓝牙腕带并点击“开始采集”后，在此展示 16 通道实时信号。", c["text"])
+        elif state == "dropout":
+            title, subtitle, color = ("当前时间窗全部为缺失样本",
+                "收到有效样本后，波形将从新的一段继续绘制。", c["warning"])
+        elif state == "discontinuous":
+            title, subtitle, color = ("当前时间窗的波形被断点分隔",
+                "缩短显示时间窗可查看各段的有效样本。", c["warning"])
         else:
             missing = state == "missing"
             title = "滤波数据等待中" if missing else "滤波预热中（暂不绘制伪平线）"

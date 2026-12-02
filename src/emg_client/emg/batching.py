@@ -27,6 +27,15 @@ class EmgMicroBatcher:
     def remaining(self, now: float) -> float:
         return max(0.0, self.window_seconds - (now - self._started))
 
+    def pending_arrivals(self, start_s: float, end_s: float) -> int:
+        """Count received rows still waiting for their processing micro-batch."""
+        start_ns, end_ns = round(start_s * 1e9), round(end_s * 1e9)
+        return sum(
+            int(np.count_nonzero((batch.t_host_mono_ns > start_ns)
+                                 & (batch.t_host_mono_ns <= end_ns)))
+            for batch in self._pending
+        )
+
     def push(self, batch: EmgBatch, *, now: float, sample_rate_hz: int) -> list[EmgBatch]:
         ready: list[EmgBatch] = []
         if not batch.sample_count:

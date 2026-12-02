@@ -3,6 +3,7 @@
 import csv
 import io
 import queue
+from contextlib import ExitStack
 from dataclasses import replace
 from zipfile import ZipFile
 
@@ -253,6 +254,75 @@ def test_two_clocks_rate_distributions_and_filter_delay_follow_session_boundarie
     delay = audit["delay_calibration_ms"]
     assert delay["filter_epoch_id"] == 1
     assert delay["iir_group_delay_ms_by_frequency_hz"]["75"] < baseline["75"]
+
+
+def test_live_host_window_expires_during_silence_without_adding_audit_observations(
+    monkeypatch, request,
+):
+    origin = 1_000.0
+    monkeypatch.setattr("emg_client.processes.p2_emg.time.monotonic", lambda: origin)
+    cleanup = ExitStack()
+    request.addfinalizer(cleanup.close)
+    owner = EmgWaveformShmWriter.create(1024)
+    cleanup.callback(owner.close)
+    runtime = runtime_for(emg_waveform_spec=owner.spec)
+    cleanup.callback(runtime._waveform.close)
+    start = command(runtime, ControlCommandType.START_SESSION, {"session_id": "radio"})
+    assert start.payload["resampling_quality"]["instant_rate_hz"] is None
+
+    def tick(offset, kind):
+        assert runtime.maybe_emit_heartbeat(origin + offset)
+        event = runtime._status_queue.get_nowait()
+        assert event.event_type == kind
+        assert event.payload["session_active"] and event.payload["session_id"] == "radio"
+        return event.payload["resampling_quality"]
+
+    assert not runtime.maybe_emit_heartbeat(origin + .09)
+    assert tick(.101, StatusEventType.EMG_QUALITY)["instant_rate_hz"] is None
+    empty = tick(.50, StatusEventType.HEARTBEAT)
+    assert empty["instant_rate_hz"] == 0 and empty["standardized_samples_written"] == 0
+    # Two delayed radio notifications; missing device ticks include a short and a large gap.
+    times = np.r_[np.arange(50), np.arange(54, 104), np.arange(126, 226)]
+    hosts = np.repeat(np.array([1_000_520, 1_000_770], dtype=np.int64) * 1_000_000, 100)
+    runtime._process_raw_batch(raw(times, 0, 0, arrivals=hosts))
+    live = tick(.9, StatusEventType.EMG_QUALITY)
+    assert live["instant_rate_hz"] == 400
+    assert live["sample_status_ratios"]["direct_interpolated"] > 0
+    assert live["sample_status_ratios"]["dropout_fill"] > 0
+    assert tick(1.1, StatusEventType.HEARTBEAT)["instant_rate_hz"] == 200
+    stalled = tick(1.28, StatusEventType.EMG_QUALITY)
+    assert stalled["instant_rate_hz"] == 0
+    assert stalled["sample_status_ratios"] == live["sample_status_ratios"]
+    stopped = command(runtime, ControlCommandType.STOP_SESSION)
+    assert stopped.payload["resampling_quality"]["instant_rate_hz_min"] is None
+    assert not runtime.maybe_emit_heartbeat(origin + 1.4)
+
+
+def test_headless_recording_emits_only_regular_heartbeat():
+    runtime = runtime_for()
+    command(runtime, ControlCommandType.START_SESSION)
+    runtime._last_heartbeat_mono = runtime._session_start_mono
+    assert not runtime.maybe_emit_heartbeat(runtime._session_start_mono + .11)
+    assert runtime.maybe_emit_heartbeat(runtime._session_start_mono + .5)
+    assert runtime._status_queue.get_nowait().event_type == StatusEventType.HEARTBEAT
+    command(runtime, ControlCommandType.STOP_SESSION)
+
+
+def test_live_rate_counts_pending_arrivals_once_at_the_host_window_edges():
+    runtime = runtime_for(micro_batch_seconds=1)
+    command(runtime, ControlCommandType.START_SESSION)
+    observe_at = runtime._session_start_mono + 1
+    right = round(observe_at * 1e9)
+    left = right - 500_000_000
+    runtime._accept_raw(raw([0, 1, 2], 0, 0, arrivals=[left, left + 100, right]))
+    before = runtime.build_telemetry_payload(now_mono=observe_at)
+    assert before["pending_micro_batch_samples"] == 3
+    assert before["resampling_quality"]["instant_rate_hz"] == 4
+    runtime.flush_pending_samples()
+    after = runtime.build_telemetry_payload(now_mono=observe_at)
+    assert after["pending_micro_batch_samples"] == 0
+    assert after["resampling_quality"]["instant_rate_hz"] == 4
+    command(runtime, ControlCommandType.STOP_SESSION)
 
 
 def test_physical_events_reach_storage_once_when_a_gap_falls_between_standardized_ticks():

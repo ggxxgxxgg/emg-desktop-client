@@ -142,7 +142,6 @@ class WorkbenchController(QObject):
         window.task_panel.motion_section.save_requested.connect(self._save_motion_defaults)
         window.closing.connect(self.close)
         window.camera_display_visibility_changed.connect(self._set_camera_display_visible)
-        window.ble_panel.sample_rate_changed.connect(self.window.waveform_monitor.set_sample_rate)
         self._refresh_controls()
         self._set_camera_display_visible(window.camera_display_visible)
 
@@ -513,11 +512,15 @@ class WorkbenchController(QObject):
         self._request_device(Command.CONFIGURE_DEVICE, payload)
 
     def _queue_filter(self, payload: dict) -> None:
+        if self._state == "stopping":
+            return
         self._filter_payload = payload
-        self._filter_timer.start()
+        if self._state != "starting":
+            self._filter_timer.start()
 
     def _send_filter(self) -> None:
-        if not self._ready or self._filter_payload is None or self._closing or self._failed_roles:
+        if (not self._ready or self._state not in ("idle", "active")
+                or self._filter_payload is None or self._closing or self._failed_roles):
             return
         if Command.UPDATE_CONFIG in self._pending.values():
             return
@@ -621,6 +624,9 @@ class WorkbenchController(QObject):
             self.window.show_notice("请先等待摄像头预览就绪，失败时点击重试预览。", error=True)
             return
         self.window.show_notice("")
+        # The start snapshot includes all idle edits, even those still being debounced.
+        self._filter_timer.stop()
+        self._filter_payload = None
         self._session = {
             **payload,
             "infer_hand_side": False,
@@ -654,6 +660,8 @@ class WorkbenchController(QObject):
 
     def _finish_session(self, *, abort: bool = False) -> None:
         self._state = "stopping"
+        self._filter_timer.stop()
+        self._filter_payload = None
         self._abort = abort
         self._stops = {}
         self._refresh_controls()
@@ -732,12 +740,22 @@ class WorkbenchController(QObject):
         self.window.live_motion_bar.setFormat("运动检测 · 待采集")
         self.window.live_phase_label.setText("采集已结束，可查看实验数据或继续下一次采集。")
         self._state = "idle"
+        self.window.emg_quality.set_config(self.config.emg)
+        self.window.emg_badge.set_value("—")
         self.window.cloud_upload_manager.set_collection_active(False)
         self._refresh_controls()
 
     def handle_status(self, status: StatusEvent) -> None:
         self.status_received.emit(status)
         role, event, payload = status.source_role, status.event_type, status.payload
+        if (role == Role.P2_EMG and self._state in ("starting", "active", "stopping")
+                and payload.get("session_active")
+                and payload.get("session_id") == self._session.get("session_id")
+                and "resampling_quality" in payload):
+            self.window.emg_quality.update_quality(payload["resampling_quality"])
+            self.window.emg_badge.set_value(self.window.emg_quality.arrival_text)
+        if event == Event.EMG_QUALITY:
+            return
         request = self._pending.get(status.correlation_id)
         if (event == Event.SESSION_STOPPED and request == Command.STOP_SESSION
                 and self._session.get("require_stop_proof")
@@ -829,9 +847,6 @@ class WorkbenchController(QObject):
             self._filter_epochs = payload["filter_epochs"]
         if role == Role.P2_EMG and "is_connected" in payload:
             self.window.ble_panel.update_status(payload)
-            self.window.emg_badge.set_value(
-                self.window.ble_panel.rate.text().removeprefix("到达率 ")
-            )
             drops = payload.get("sample_accounting", {}).get("drop_overflow", 0)
             self.window.drop_badge.set_value(str(drops), "warning" if drops else "neutral")
             self.window.drop_badge.setVisible(bool(drops))
@@ -913,6 +928,7 @@ class WorkbenchController(QObject):
                 self._session_clock = time.monotonic()
                 self._set_preview_session(payload, status.created_mono_ns)
                 self._state = "active"
+                self._send_filter()
                 self._refresh_controls()
         elif event == Event.SESSION_STOPPED:
             if role == Role.P4_STORAGE and request == Command.STOP_SESSION:

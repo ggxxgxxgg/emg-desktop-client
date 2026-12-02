@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QApplication
 
 from emg_client.cloud.auth_client import AuthClient
 from emg_client.cloud.upload_worker import CloudUploadManager
-from emg_client.config.models import AppConfig
+from emg_client.config.models import AppConfig, EmgResamplerConfig
 from emg_client.contracts.ipc import SharedMemoryPreviewHeader
 from emg_client.emg.contracts import EmgBatch
 from emg_client.gui.app import EmgMainWindow
@@ -47,6 +47,7 @@ def qapp(monkeypatch: pytest.MonkeyPatch) -> QApplication:
 def workbench(tmp_path: Path, qapp: QApplication) -> Iterator[EmgMainWindow]:
     cfg = AppConfig(data_root_dir=str(tmp_path / "sessions"))
     cfg.emg.sample_rate_hz = 2000  # Match the synthetic 2 kHz waveform batches.
+    cfg.emg.resampler = EmgResamplerConfig(target_sample_rate_hz=2000)
     win = EmgMainWindow(cfg)
     win.show()
     qapp.processEvents()

@@ -94,6 +94,81 @@ def test_live_emg_controls_round_trip_config(window: EmgMainWindow) -> None:
     assert EmgPipelineConfig.from_emg_config(restored.emg, effective_rate=True) == pipeline
 
 
+def test_sampling_controls_follow_mode_and_round_trip(
+    window: EmgMainWindow, tmp_path: Path,
+) -> None:
+    panel = window.ble_panel
+    filters = window.processing_panel
+    cfg = window.config.emg
+    assert (panel.sample_rate.value(), panel.target_sample_rate.value()) == (1000, 500)
+    assert panel.max_interp_gap.value() == 5.0
+    assert panel.resampling_enabled.isChecked() and filters.bandpass.isChecked()
+    assert filters.notch.currentData() == "none" and window.filter_warning.isHidden()
+
+    panel.sample_rate.spinbox.setValue(2000)
+    panel.target_sample_rate.spinbox.setValue(1800)
+    panel.max_interp_gap.spinbox.setValue(7.5)
+    assert (cfg.effective_sample_rate_hz, filters.highcut.spinbox.maximum()) == (1800, 895)
+    panel.sample_rate.spinbox.setValue(1000)
+    assert panel.target_sample_rate.value() == cfg.effective_sample_rate_hz == 1000
+    assert panel.target_sample_rate.spinbox.maximum() == 1000
+    assert not panel.upsampling_hint.isHidden() and "带宽" in panel.upsampling_hint.text()
+    panel.allow_static_upsampling.click()
+    panel.target_sample_rate.spinbox.setValue(1500)
+    assert cfg.resampler.allow_static_upsampling and cfg.effective_sample_rate_hz == 1500
+    assert not panel.upsampling_hint.isHidden()
+    assert AppConfig.from_dict(window.config.to_dict()).emg == cfg
+    panel.allow_static_upsampling.click()
+    assert not cfg.resampler.allow_static_upsampling and cfg.effective_sample_rate_hz == 1000
+    gap = panel.max_interp_gap.spinbox
+    assert (gap.minimum(), gap.maximum()) == (1, 8)
+
+    panel.target_sample_rate.spinbox.setValue(500)
+    panel.resampling_enabled.setChecked(False)
+    assert cfg.effective_sample_rate_hz == 1000
+    assert filters.highcut.spinbox.maximum() == 495
+    assert not panel.target_sample_rate.isEnabled() and not panel.max_interp_gap.isEnabled()
+    assert window.drawer.isHidden() and window.filter_warning.isVisible()
+    filters.bandpass.setChecked(False)
+    assert window.filter_warning.isHidden()
+    filters.notch.setCurrentIndex(filters.notch.findData("comb"))
+    assert not window.filter_warning.isHidden()
+
+    path = tmp_path / "config.json"
+    window.config.save_json(path)
+    assert AppConfig.load_json(path).emg == cfg
+    assert not cfg.resampler.enabled and cfg.resampler.target_sample_rate_hz == 500
+    assert cfg.resampler.max_interp_gap_ms == 7.5
+    panel.resampling_enabled.setChecked(True)
+    assert window.filter_warning.isHidden()
+    assert filters.highcut.spinbox.maximum() == 245
+    panel.target_sample_rate.spinbox.setValue(100)
+    assert filters.highcut.value() == 45
+    assert cfg.notch_strategy == "none"
+    assert not filters.notch.model().item(filters.notch.findData("single")).isEnabled()
+    assert EmgPipelineConfig.from_emg_config(cfg, effective_rate=True).fs == 100
+
+
+@pytest.mark.parametrize("window", [AppConfig(emg=EmgConfig(
+    resampler=EmgResamplerConfig(allow_static_upsampling=True, target_sample_rate_hz=1500),
+))], indirect=True)
+def test_sampling_lock_and_explicit_upsampling(window: EmgMainWindow) -> None:
+    panel = window.ble_panel
+    filters = window.processing_panel
+    assert panel.target_sample_rate.value() == 1500
+    assert panel.target_sample_rate.spinbox.maximum() == 2000
+    panel.update_status({"is_connected": True, "is_streaming": False})
+    panel.set_locked(True)
+    controls = (panel.sample_rate, panel.target_sample_rate, panel.max_interp_gap,
+                panel.resampling_enabled, panel.allow_static_upsampling)
+    assert all(not control.isEnabled() and "停采后" in control.toolTip() for control in controls)
+    assert not panel.lock_hint.isHidden() and filters.bandpass.isEnabled()
+    panel.set_locked(False)
+    assert panel.lock_hint.isHidden() and all(control.isEnabled() for control in controls)
+    panel.target_sample_rate.spinbox.setValue(750)
+    assert window.config.emg.effective_sample_rate_hz == 750
+
+
 def test_ble_selection_accepts_opaque_core_bluetooth_id(window: EmgMainWindow) -> None:
     panel = window.ble_panel
     panel.source.setCurrentIndex(panel.source.findData("ble"))

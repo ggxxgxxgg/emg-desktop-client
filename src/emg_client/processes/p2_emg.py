@@ -54,6 +54,8 @@ from emg_client.logging_setup import configure_process_logging
 from emg_client.platform_adapters.base import BleAdapter
 from emg_client.platform_adapters.registry import get_platform_bundle
 
+_LIVE_QUALITY_INTERVAL_S = 0.1
+
 
 def build_emg_source_from_config(
     emg_cfg: EmgConfig,
@@ -180,6 +182,8 @@ class P2EmgRuntime:
         self._session_errors: list[dict[str, Any]] = []
         self._recording_complete = True
         self._last_heartbeat_mono: float = time.monotonic()
+        self._session_start_mono = 0.0
+        self._last_live_quality_mono = 0.0
         self._background_mode = False
         self._lifecycle_thread: threading.Thread | None = None
         self._lifecycle_result = True
@@ -206,8 +210,22 @@ class P2EmgRuntime:
     def session_id(self) -> str | None:
         return self._session_id
 
-    def build_telemetry_payload(self, *, full_audit: bool = True, **extra: Any) -> dict[str, Any]:
+    def _live_arrival_rate(self, now: float) -> float | None:
+        monitor = self._recording.rate
+        processed = monitor.live_rate_hz(now, self._session_start_mono)
+        if processed is None:
+            return None
+        pending = self._micro_batcher.pending_arrivals(now - monitor.window_seconds, now)
+        return processed + pending / monitor.window_seconds
+
+    def build_telemetry_payload(
+        self, *, full_audit: bool = True, now_mono: float | None = None, **extra: Any,
+    ) -> dict[str, Any]:
         """Construct a rich telemetry snapshot of stream quality, filter epochs, and queues."""
+        quality = self._recording.quality_snapshot()
+        if self._session_active:
+            now = time.monotonic() if now_mono is None else now_mono
+            quality["instant_rate_hz"] = self._live_arrival_rate(now)
         payload: dict[str, Any] = {
             "platform": self._bundle.platform.value,
             "session_active": self._session_active,
@@ -224,7 +242,7 @@ class P2EmgRuntime:
             "sample_accounting": asdict(self.sample_accounting),
             "standardized_rows": self.standardized_accounting.enqueued,
             "standardized_accounting": asdict(self.standardized_accounting),
-            "resampling_quality": self._recording.quality_snapshot(),
+            "resampling_quality": quality,
             "gui_accounting": asdict(self.gui_accounting),
             "filter_epoch_id": self._pipeline.epoch_id,
             "filter_epoch_count": self._pipeline.epoch_id + 1,
@@ -845,6 +863,8 @@ class P2EmgRuntime:
                     operation = "start_stream"
                     self._source.start_stream()
                 self._session_active = True
+                self._session_start_mono = time.monotonic()
+                self._last_live_quality_mono = self._session_start_mono
                 if self._waveform is not None:
                     self._waveform.reset()
                 self.emit_status(
@@ -984,14 +1004,28 @@ class P2EmgRuntime:
         return True
 
     def maybe_emit_heartbeat(self, now_mono: float | None = None) -> bool:
-        """Emit periodic HEARTBEAT status event if heartbeat_interval_sec has elapsed."""
+        """Publish live quality every 100 ms while preserving the full heartbeat cadence."""
         now = time.monotonic() if now_mono is None else float(now_mono)
         if (now - self._last_heartbeat_mono) >= self._heartbeat_interval_sec:
             self.emit_status(
                 StatusEventType.HEARTBEAT,
-                payload=self.build_telemetry_payload(full_audit=False),
+                payload=self.build_telemetry_payload(full_audit=False, now_mono=now),
             )
             self._last_heartbeat_mono = now
+            self._last_live_quality_mono = now
+            return True
+        if (self._waveform is not None and self._session_active
+                and now - self._last_live_quality_mono >= _LIVE_QUALITY_INTERVAL_S):
+            self.emit_status(
+                StatusEventType.EMG_QUALITY,
+                payload={
+                    "session_id": self._session_id, "session_active": True,
+                    "resampling_quality": self._recording.live_quality_snapshot(
+                        self._live_arrival_rate(now),
+                    ),
+                },
+            )
+            self._last_live_quality_mono = now
             return True
         return False
 

@@ -11,7 +11,13 @@ from PySide6.QtCore import SIGNAL, QCoreApplication, QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
-from emg_client.emg.contracts import EmgBatch
+from emg_client.emg.contracts import EmgBatch, EmgStandardizedBatch
+from emg_client.emg.quality_status import (
+    BIT_AFTER_EPOCH_BREAK,
+    BIT_DIRECT_INTERPOLATED,
+    BIT_DROPOUT_FILL,
+    BIT_FILTER_WARMUP,
+)
 from emg_client.gui.app import EmgZoomDialog
 from emg_client.gui.waveform import EmgWaveformMonitor
 from emg_client.gui.waveform_model import EmgRingBufferModel
@@ -88,6 +94,53 @@ def test_ring_matches_plain_history_through_wrap_trim_resize_and_clear(app):
     model.clear()
     assert model.count == 0 and model.next_seq is None
     assert model.decimator.cache_bytes == 0
+
+
+def standardized(seq, masks, epoch=0):
+    status = np.array(masks, dtype=np.uint8)
+    rows = np.arange(seq, seq + len(status))
+    raw = np.repeat(rows[:, None], 16, axis=1).astype(float)
+    raw[(status & BIT_DROPOUT_FILL) != 0] = 0.
+    return EmgStandardizedBatch("mock", "mock:s006", seq, epoch, 500, rows / 500,
+                                raw, -raw, status)
+
+
+def test_quality_breaks_cross_batch_and_ring_boundaries_without_changing_input(app):
+    model = EmgRingBufferModel(sample_rate_hz=500, history_seconds=.02)
+    first = standardized(0, [0] * 7 + [BIT_DROPOUT_FILL | BIT_FILTER_WARMUP])
+    second = standardized(8, [BIT_DROPOUT_FILL, BIT_DROPOUT_FILL, 0, BIT_DIRECT_INTERPOLATED])
+    third = standardized(12, [BIT_AFTER_EPOCH_BREAK, 0], epoch=1)
+    model.append_batch(first)
+    cached = model.decimator.envelope(0, 8, 8, "raw")
+    model.append_batch(second)
+    model.append_batch(third)
+    idx = model.ordered_indices()
+    assert model.seq[idx].tolist() == list(range(4, 14))
+    assert model.seq[idx][model.break_before[idx]].tolist() == [10, 12]
+    for array in (model.raw, model.filtered):
+        assert np.isnan(array[idx]).all(axis=1).tolist() == [False] * 3 + [True] * 3 + [False] * 4
+    assert (first.resampled_uv[-1] == 0.).all()
+    assert (second.filtered_uv[:2] == 0.).all()
+    assert model.decimator.envelope(0, 8, 8, "raw") is not cached
+    model.append_batch(standardized(14, [0, 0], epoch=2))
+    assert model.break_before[model.ordered_indices()[-2]]
+    model.clear()
+    model.append_batch(standardized(0, [0]))
+    assert not model.break_before[model.ordered_indices()].any()
+
+
+@pytest.mark.parametrize("mode", ["raw", "filtered"])
+def test_dense_columns_never_combine_values_across_a_standardized_break(app, mode):
+    model = EmgRingBufferModel()
+    # The three columns contain [0,3), [3,6), [6,10). Breaks can fall on an
+    # exact boundary (keep the first value) or inside a pixel (omit the column).
+    model.append_batch(standardized(0, [0] * 3))
+    model.append_batch(standardized(3, [BIT_AFTER_EPOCH_BREAK, 0, 0, 0, BIT_DROPOUT_FILL, 0, 0],
+                                    epoch=1))
+    low, high, gaps, _ = model.decimator.envelope(0, 10, 3, mode)
+    assert gaps.tolist() == [False, True, True]
+    assert np.isnan(low[2]).all() and np.isnan(high[2]).all()
+    assert (low[1, 0], high[1, 0]) == ((3., 5.) if mode == "raw" else (-5., -3.))
 
 
 @pytest.mark.parametrize("mode", ["raw", "filtered"])

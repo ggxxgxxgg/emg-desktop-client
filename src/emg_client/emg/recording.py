@@ -86,3 +86,13 @@ class EmgRecordingStream:
         })
         return {**snapshot, **self.rate.snapshot(), "instant_rate_hz": self.rate.rate_hz,
                 "device_window_rates": self.device_rates.snapshot()}
+
+    def live_quality_snapshot(self, arrival_rate: float | None) -> dict[str, Any]:
+        return {
+            "hardware_sample_rate_hz": self.resampler.hardware_sample_rate_hz,
+            "target_sample_rate_hz": self.resampler.target_sample_rate_hz,
+            "rate_window_seconds": self.rate.window_seconds,
+            "instant_rate_hz": arrival_rate,
+            "standardized_samples_written": self.quality.standardized_samples_written,
+            "sample_status_ratios": self.quality.snapshot()["sample_status_ratios"],
+        }

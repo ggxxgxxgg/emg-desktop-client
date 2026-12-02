@@ -653,3 +653,13 @@ class SlidingRateMonitor:
                 self.rate_below_target_duration_s / monitored if monitored else 0.0
             ),
         }
+
+    def live_rate_hz(self, now_s: float, session_start_s: float) -> float | None:
+        """Read the host window between notifications without advancing the sample audit."""
+        cutoff = now_s - self.window_seconds + _TIME_EPSILON_S
+        if session_start_s > cutoff:
+            return None
+        if self._last is None or self._last <= cutoff:
+            return 0.0
+        samples = sum(count for arrival, count in self._arrivals if cutoff < arrival <= now_s)
+        return samples / self.window_seconds

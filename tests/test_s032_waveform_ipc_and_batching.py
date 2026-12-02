@@ -19,7 +19,7 @@ from emg_client.emg.batching import EmgMicroBatcher
 from emg_client.emg.contracts import EmgBatch, EmgStandardizedBatch
 from emg_client.emg.filter_config import EmgPipelineConfig
 from emg_client.emg.pipeline import EmgPipeline
-from emg_client.emg.quality_status import BIT_FILTER_WARMUP
+from emg_client.emg.quality_status import BIT_DROPOUT_FILL, BIT_FILTER_WARMUP
 from emg_client.emg.ring_ipc import EmgWaveformShmReader, EmgWaveformShmWriter
 from emg_client.processes.p2_emg import P2EmgRuntime
 from emg_client.processes.supervisor import ProcessSupervisor
@@ -145,8 +145,13 @@ def test_standardized_ring_wrap_exact_masks_and_waveform_history(shm):
     np.testing.assert_array_equal(model.sample_status[kept], source.sample_status[-10:])
     expected_warmup = (source.sample_status[-10:] & BIT_FILTER_WARMUP) != 0
     np.testing.assert_array_equal(model.warmup[kept], expected_warmup)
-    np.testing.assert_array_equal(model.raw[kept], source.resampled_uv[-10:])
-    np.testing.assert_array_equal(model.filtered[kept], source.filtered_uv[-10:])
+    dropout = (source.sample_status[-10:, None] & BIT_DROPOUT_FILL) != 0
+    np.testing.assert_array_equal(
+        model.raw[kept], np.where(dropout, np.nan, source.resampled_uv[-10:]),
+    )
+    np.testing.assert_array_equal(
+        model.filtered[kept], np.where(dropout, np.nan, source.filtered_uv[-10:]),
+    )
 
     with writer.spec.lock:
         writer.reset()

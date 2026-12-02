@@ -1,9 +1,9 @@
 """BLE and mock selection with worker-driven status."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 from PySide6.QtCore import QSignalBlocker, Signal
-from PySide6.QtWidgets import QFormLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy
+from PySide6.QtWidgets import QCheckBox, QFormLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy
 
 from emg_client.config.models import EmgConfig
 from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID
@@ -22,10 +22,11 @@ class BleDevicePanel(CollapsibleSectionCard):
     scan_requested = Signal()
     cancel_scan_requested = Signal()
     connection_requested = Signal(object)
-    sample_rate_changed = Signal(int)
+    sampling_changed = Signal()
 
     def __init__(self, config: EmgConfig):
         super().__init__("EMG 设备", "未连接", expanded=True)
+        self.setObjectName("emgDevicePanel")
         self.config = config
         self._connected = False
         self._busy = False
@@ -48,12 +49,33 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.device_row = DeviceSelectorRow("EMG 设备")
         self.device_row.refresh.setText("扫描设备")
         self.sample_rate = LabeledSliderSpin(
-            "目标采样率", 1000, 2000, config.sample_rate_hz, suffix=" Hz"
+            "硬件标称采样率", 1000, 2000, config.sample_rate_hz, suffix=" Hz"
         )
+        self.resampling_enabled = QCheckBox("启用重采样")
+        self.resampling_enabled.setChecked(config.resampler.enabled)
+        self.allow_static_upsampling = QCheckBox("允许静态上采样兼容模式")
+        self.allow_static_upsampling.setChecked(config.resampler.allow_static_upsampling)
+        self.target_sample_rate = LabeledSliderSpin(
+            "目标记录采样率", 100, self._target_rate_limit(),
+            config.resampler.target_sample_rate_hz, suffix=" Hz",
+        )
+        self.max_interp_gap = LabeledSliderSpin(
+            "允许插值的最大缺失时长", 1, 8, config.resampler.max_interp_gap_ms,
+            decimals=1, suffix=" ms",
+        )
+        self.upsampling_hint = QLabel(
+            "上采样仅增加记录点数，有效带宽仍受硬件限制。"
+            "可在「高级采样与链路诊断」中设置。"
+        )
+        self.upsampling_hint.setProperty("role", "caption")
+        self.upsampling_hint.setWordWrap(True)
+        self.target_sample_rate.setToolTip(self.upsampling_hint.text())
+        self.lock_hint = QLabel("采集期间锁定，停采后可修改")
+        self.lock_hint.setProperty("role", "caption")
         self.connect_button = QPushButton("连接")
         self.connect_button.setProperty("role", "accent")
         self.connect_button.setToolTip("连接或断开选中的 EMG 设备")
-        self.rate = MetricBadge("到达率")
+        self.rate = MetricBadge("设备均率")
         self.drops = MetricBadge("丢包")
         self.ticks = MetricBadge("异常 tick")
 
@@ -74,7 +96,12 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.scan_status.setWordWrap(True)
         self.scan_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.body_layout.addWidget(self.scan_status)
+        self.body_layout.addWidget(self.lock_hint)
         self.body_layout.addWidget(self.sample_rate)
+        self.body_layout.addWidget(self.resampling_enabled)
+        self.body_layout.addWidget(self.target_sample_rate)
+        self.body_layout.addWidget(self.upsampling_hint)
+        self.body_layout.addWidget(self.max_interp_gap)
         self.body_layout.addWidget(self.connect_button)
 
         self.link_summary = QLabel("连接后自动保活，停止采集保持长连接。")
@@ -85,13 +112,14 @@ class BleDevicePanel(CollapsibleSectionCard):
 
         # Keep detailed protocol metrics and tick unit cleanly tucked in an expandable section.
         self.diagnostics_section = CollapsibleSectionCard(
-            "链路诊断与时间戳单位", expanded=False, subtle=True
+            "高级采样与链路诊断", expanded=False, subtle=True
         )
         diag_form = QFormLayout()
         diag_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         diag_form.setSpacing(6)
         diag_form.addRow("时间戳单位", self.tick_unit)
         self.diagnostics_section.body_layout.addLayout(diag_form)
+        self.diagnostics_section.body_layout.addWidget(self.allow_static_upsampling)
         self.link_status = QLabel("尚未建立连接。")
         self.link_status.setProperty("role", "caption")
         self.link_status.setWordWrap(True)
@@ -110,10 +138,35 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.tick_unit.currentIndexChanged.connect(self._tick_unit_changed)
         self.device_row.device.currentIndexChanged.connect(self._device_changed)
         self.device_row.refresh.clicked.connect(self.scan_requested)
-        self.sample_rate.value_changed.connect(
-            lambda value: self.sample_rate_changed.emit(int(value))
-        )
+        self.sample_rate.value_changed.connect(self._sampling_edited)
+        self.resampling_enabled.toggled.connect(self._sampling_edited)
+        self.allow_static_upsampling.toggled.connect(self._sampling_edited)
+        self.target_sample_rate.value_changed.connect(self._sampling_edited)
+        self.max_interp_gap.value_changed.connect(self._gap_edited)
         self.connect_button.clicked.connect(self._connect_clicked)
+
+    def _target_rate_limit(self) -> int:
+        if self.allow_static_upsampling.isChecked() or not self.resampling_enabled.isChecked():
+            return 2000
+        return int(self.sample_rate.value())
+
+    def _sampling_edited(self) -> None:
+        self.config.sample_rate_hz = int(self.sample_rate.value())
+        self.target_sample_rate.set_range(100, self._target_rate_limit())
+        self.config.resampler = replace(
+            self.config.resampler,
+            enabled=self.resampling_enabled.isChecked(),
+            allow_static_upsampling=self.allow_static_upsampling.isChecked(),
+            target_sample_rate_hz=int(self.target_sample_rate.value()),
+        )
+        self._refresh_enabled()
+        self.sampling_changed.emit()
+        self.changed.emit()
+
+    def _gap_edited(self, value: float) -> None:
+        self.config.resampler = replace(self.config.resampler, max_interp_gap_ms=value)
+        self.sampling_changed.emit()
+        self.changed.emit()
 
     def _source_changed(self) -> None:
         self.config.source_kind = self.source.currentData()
@@ -218,6 +271,16 @@ class BleDevicePanel(CollapsibleSectionCard):
 
     def set_locked(self, locked: bool) -> None:
         self._locked = locked
+        for control in (
+            self.sample_rate, self.target_sample_rate, self.max_interp_gap, self.resampling_enabled,
+            self.source, self.tick_unit, self.allow_static_upsampling,
+        ):
+            control.setToolTip(self.lock_hint.text() if locked else "")
+        if not locked:
+            self.target_sample_rate.setToolTip(self.upsampling_hint.text())
+        self.device_row.device.setToolTip(
+            self.lock_hint.text() if locked else self.device_details.text()
+        )
         self.scan_dialog.set_busy(locked or self._busy or self._connected or self._maintaining)
         self._refresh_enabled()
 
@@ -236,7 +299,17 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.tick_unit.setEnabled(editable and not self._scanning)
         self.device_row.device.setEnabled(editable and is_ble)
         self.device_row.refresh.setEnabled(editable and is_ble)
-        self.sample_rate.setEnabled(editable and not self._scanning)
+        self.lock_hint.setVisible(self._locked)
+        sampling_editable = idle and not self._scanning
+        self.sample_rate.setEnabled(sampling_editable)
+        self.resampling_enabled.setEnabled(sampling_editable)
+        self.target_sample_rate.setEnabled(sampling_editable and self.config.resampler.enabled)
+        self.max_interp_gap.setEnabled(sampling_editable and self.config.resampler.enabled)
+        self.allow_static_upsampling.setEnabled(sampling_editable and self.config.resampler.enabled)
+        self.upsampling_hint.setVisible(
+            self.config.resampler.enabled
+            and self.target_sample_rate.value() >= self.sample_rate.value()
+        )
         self.connect_button.setEnabled(
             idle
             and (

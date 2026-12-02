@@ -9,6 +9,7 @@ from emg_client.gui.components.controls import (
     MetricBadge,
     StatusPill,
 )
+from emg_client.gui.components.emg_quality import EmgQualityStatus
 from emg_client.gui.components.trial_list import DraggableTrialListWidget
 from emg_client.gui.theme import DARK_THEME_QSS, LIGHT_THEME_QSS
 
@@ -19,6 +20,7 @@ __all__ = [
     "CollapsibleSectionCard",
     "DeviceSelectorRow",
     "DraggableTrialListWidget",
+    "EmgQualityStatus",
     "KeyValueGrid",
     "LabeledSliderSpin",
     "MetricBadge",

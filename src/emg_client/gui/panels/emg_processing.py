@@ -1,6 +1,8 @@
 """Live controls for the EMG pipeline."""
 
-from PySide6.QtCore import Signal
+from math import ceil, floor
+
+from PySide6.QtCore import QSignalBlocker, Signal
 from PySide6.QtWidgets import QCheckBox, QFormLayout, QHBoxLayout, QLabel
 
 from emg_client.config.models import EmgConfig
@@ -78,35 +80,49 @@ class EmgProcessingPanel(CollapsibleSectionCard):
             control.currentIndexChanged.connect(self._update)
         for control in (self.bandpass, self.normalize):
             control.toggled.connect(self._update)
-        self._set_limits()
+        self.refresh_sampling()
 
-    def set_sample_rate(self, rate: int) -> None:
-        self.config.sample_rate_hz = rate
-        self._update()
-
-    def _set_limits(self) -> None:
+    def refresh_sampling(self) -> None:
+        """Constrain filter settings before the new acquisition configuration is saved."""
         notch = self.notch.currentData()
         hz = self.notch_freq.currentData()
         limit = self.config.effective_sample_rate_hz / 2 - 5.0
-        min_high = min(hz, limit) if notch == "comb" else 0.2
+        # The filter uses a 4 Hz stopband and, by default, excludes the highcut edge.
+        single_allowed = 2.0 < hz <= limit
+        comb_min = (
+            (floor(hz * 10) + 1) / 10 if self.config.comb_exclude_highcut_edge
+            else ceil(hz * 10) / 10
+        )
+        comb_allowed = single_allowed and comb_min <= limit
+        self.notch.model().item(self.notch.findData("single")).setEnabled(single_allowed)
+        self.notch.model().item(self.notch.findData("comb")).setEnabled(comb_allowed)
+        if (notch == "single" and not single_allowed) or (notch == "comb" and not comb_allowed):
+            with QSignalBlocker(self.notch):
+                self.notch.setCurrentIndex(self.notch.findData("none"))
+            notch = "none"
+        min_high = comb_min if notch == "comb" else 0.2
         if self.lowcut.value() >= limit:
             self.lowcut.set_range(0.1, limit - 0.1)
         self.highcut.set_range(max(min_high, round(self.lowcut.value() + 0.1, 1)), limit)
         self.lowcut.set_range(0.1, round(self.highcut.value() - 0.1, 1))
         self.highcut.set_range(max(min_high, round(self.lowcut.value() + 0.1, 1)), limit)
-        self.notch_freq.setEnabled(notch != "none")
+        # Keep the frequency selector available if a different fundamental would fit.
+        self.notch_freq.setEnabled(notch != "none" or not comb_allowed)
+        self.notch.setToolTip(f"当前输出率允许的最高滤波频率为 {limit:g} Hz")
         for control in (self.order, self.lowcut, self.highcut):
             control.setEnabled(self.bandpass.isChecked())
 
+        cfg = self.config
+        cfg.bandpass_low_hz = float(self.lowcut.value())
+        cfg.bandpass_high_hz = float(self.highcut.value())
+        cfg.notch_strategy = notch
+        cfg.enable_notch = notch != "none"
+
     def _update(self) -> None:
-        self._set_limits()
+        self.refresh_sampling()
         cfg = self.config
         cfg.enable_bandpass = self.bandpass.isChecked()
         cfg.bandpass_order = int(self.order.value())
-        cfg.bandpass_low_hz = float(self.lowcut.value())
-        cfg.bandpass_high_hz = float(self.highcut.value())
-        cfg.notch_strategy = self.notch.currentData()
-        cfg.enable_notch = cfg.notch_strategy != "none"
         cfg.notch_freq_hz = self.notch_freq.currentData()
         cfg.rectify_mode = self.rectify.currentData()
         cfg.enable_rectify = cfg.rectify_mode != "none"
