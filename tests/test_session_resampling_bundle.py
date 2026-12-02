@@ -8,7 +8,8 @@ from zipfile import ZipFile
 
 import numpy as np
 
-from emg_client.config.models import AppConfig
+from emg_client.acceptance.evidence import inspect_bundle
+from emg_client.config.models import AppConfig, EmgConfig
 from emg_client.contracts.ipc import ControlCommand
 from emg_client.contracts.ipc import ControlCommandType as Command
 from emg_client.contracts.ipc import ProcessRole as Role
@@ -94,10 +95,51 @@ def test_two_sessions_persist_their_own_configuration_terminal_audit_and_filtere
         assert audit["standardized_samples_written"] == output_rows
         for key, expected in json.loads(json.dumps(end["resampling_quality"])).items():
             assert audit[key] == expected
+        inspected = inspect_bundle(tmp_path / f"{session}.zip")
+        assert all(inspected["checks"].values()), inspected["check_errors"]
+        if enabled:
+            _assert_review_detects_corruption(tmp_path, tmp_path / f"{session}.zip")
         cumulative_raw += raw_rows
         cumulative_output += output_rows
         assert terminal["emg_samples_enqueued"] == cumulative_raw
         assert terminal["standardized_rows"] == cumulative_output
+
+
+def _assert_review_detects_corruption(tmp_path, path):
+    corrupted = tmp_path / "corrupted.zip"
+    with ZipFile(path) as source:
+        quality = json.loads(source.read("quality.json"))
+        quality["resampling_quality"]["sample_status_counts"]["native_clean"] += 1
+        timing = source.read("emg_timing.csv").splitlines()
+        first = timing[1].rsplit(b",", 1)[0]
+        timing[1] = first + b",999.123456789"
+        intervals = source.read("emg_quality_intervals.csv").splitlines()
+        warmup = next(i for i, row in enumerate(intervals) if b",filter_warmup," in row)
+        fields = intervals[warmup].split(b",")
+        # Shift a full target tick on-grid and keep its duration and the epoch unchanged.
+        fields[0:2] = [f"{float(value) + .001:.9f}".encode() for value in fields[0:2]]
+        intervals[warmup] = b",".join(fields)
+        for name, data, expected_failure in (
+            ("quality.json", json.dumps(quality), "standardized_status_grid"),
+            ("emg_timing.csv", b"\n".join(timing), "raw_timing_aligned"),
+            ("emg_status.rle.csv", None, "standardized_status_grid"),
+            ("emg_quality_intervals.csv", b"\n".join(intervals), "quality_intervals_aligned"),
+        ):
+            with ZipFile(corrupted, "w") as target:
+                for member in source.namelist():
+                    if member != name:
+                        target.writestr(member, source.read(member))
+                    elif data is not None:
+                        target.writestr(member, data)
+            result = inspect_bundle(corrupted)
+            assert not result["checks"][expected_failure]
+            assert expected_failure in result["check_errors"]
+
+    wrong_product = inspect_bundle(path, expected_emg=EmgConfig(sample_rate_hz=1000))
+    wrong_clock = EmgConfig(sample_rate_hz=2000, tick_unit="ms")
+    wrong_clock.resampler = replace(wrong_clock.resampler, target_sample_rate_hz=1000)
+    assert not inspect_bundle(path, expected_emg=wrong_clock)["checks"]["raw_timing_aligned"]
+    assert not wrong_product["checks"]["dual_stream_rates"]
 
 
 def test_late_interval_only_packet_is_consumed_before_finalization(tmp_path):

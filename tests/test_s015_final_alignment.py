@@ -166,6 +166,8 @@ def test_boundaries_and_fallback_are_explicit(tmp_path, anchors, host, expected,
 
 
 def test_duplicate_notification_host_uses_first_sample_even_across_batch_split(tmp_path):
+    from emg_client.acceptance.evidence import inspect_bundle
+
     writer = SessionBundleWriter(data_root_dir=tmp_path, session_id="duplicate")
     writer.write_emg_batch(batch(10, 100, 0))
     writer.write_emg_batch(batch(10, 100.0045, 9))
@@ -175,6 +177,8 @@ def test_duplicate_notification_host_uses_first_sample_even_across_batch_split(t
     with ZipFile(result.zip_path) as bundle:
         assert float(read_csv(bundle, "hand_landmarks.csv")[0]["timestamp"]) == 100
         assert read_csv(bundle, "alignment_anchors.csv")[0]["sample_seq"] == "0"
+    review = inspect_bundle(tmp_path / "duplicate.zip")
+    assert all(review["checks"].values()), review["check_errors"]
 
 
 def test_disabling_backfill_alignment_is_preserved(tmp_path):

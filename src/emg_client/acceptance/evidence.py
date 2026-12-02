@@ -17,10 +17,15 @@ import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from importlib.metadata import version
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
+from emg_client.acceptance.resampling_review import (
+    has_dual_stream_contract,
+    inspect_dual_stream,
+)
+from emg_client.config.models import EmgConfig
 from emg_client.storage.bundle_writer import compute_file_sha256
 from emg_client.storage.sqlite_repo import DB_FILENAME
 
@@ -161,13 +166,19 @@ def _inspect_timestamps(bundle: ZipFile, name: str) -> dict[str, Any]:
             "nonfinite": nonfinite, "valid": not (regressions or invalid or nonfinite)}
 
 
-def inspect_bundle(path: Path) -> dict[str, Any]:
+def inspect_bundle(
+    path: Path, *, expected_emg: EmgConfig | None = None,
+) -> dict[str, Any]:
     """Stream CSV row counts; preserve diagnostic values without inventing hardware thresholds."""
     size, digest = compute_file_sha256(path)
     with ZipFile(path) as bundle:
         manifest = json.loads(bundle.read("manifest.json"))
         quality = json.loads(bundle.read("quality.json"))
         files = bundle.namelist()
+        names = set(files)
+        dual_stream = has_dual_stream_contract(manifest, quality, names)
+        alignment = quality.get("cross_stream_alignment", {})
+        alignment_valid = alignment.get("valid", not dual_stream)
         required = {"manifest.json", "quality.json", "emg.csv", "emg_raw.csv"}
         if "emg_timing.csv" in files:
             required.add("emg_timing.csv")
@@ -177,7 +188,8 @@ def inspect_bundle(path: Path) -> dict[str, Any]:
         for name in ("emg.csv", "emg_raw.csv", "hand_landmarks.csv", "events.csv"):
             if name in files:
                 timing[name] = _inspect_timestamps(bundle, name)
-        for name in required & set(files):
+        counts.update((name, item["rows"]) for name, item in timing.items())
+        for name in (required & names) - counts.keys():
             if name.endswith(".csv"):
                 with bundle.open(name) as stream:
                     counts[name] = sum(1 for _ in csv.DictReader(
@@ -185,8 +197,8 @@ def inspect_bundle(path: Path) -> dict[str, Any]:
                     ))
         checks = {
             "timestamps_valid": all(item["valid"] for item in timing.values()),
-            "final_alignment_valid": quality.get("cross_stream_alignment", {}).get("valid", True),
-            "required_files": required <= set(files),
+            "final_alignment_valid": alignment_valid,
+            "required_files": required <= names and len(names) == len(files),
             "flat_zip": all("/" not in name for name in files),
             "emg_row_counts_valid": all(
                 counts.get(name, 0) > 0 and counts[name] == quality.get(field, counts[name])
@@ -197,7 +209,13 @@ def inspect_bundle(path: Path) -> dict[str, Any]:
                 name.lower().endswith((".avi", ".mkv", ".mp4")) for name in files
             ),
         }
-    if "emg_timing.csv" in files:
+        errors = {}
+        if dual_stream or expected_emg is not None:
+            dual_checks, errors = inspect_dual_stream(
+                bundle, manifest, quality, counts, expected_emg,
+            )
+            checks.update(dual_checks)
+    if "emg_timing.csv" in names:
         checks["timing_rows_equal"] = counts["emg_timing.csv"] == counts.get("emg_raw.csv")
     return {
         "path": str(path.resolve()),
@@ -208,13 +226,39 @@ def inspect_bundle(path: Path) -> dict[str, Any]:
         "csv_rows": counts,
         "timestamp_checks": timing,
         "checks": checks,
+        "check_errors": errors,
     }
 
 
 def review_run(path: Path) -> dict[str, Any]:
     """Read finalized data and available upload IDs without BLE, HTTP or credential access."""
+    path = path.resolve()
+    report_path = path / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+    emg = report.get("product_config", {}).get("emg", {})
+    expected_emg = EmgConfig(**emg) if "resampler" in emg else None
+
+    sessions = path / "sessions"
+    bundles = sorted(sessions.glob("*.zip"))
+    artifacts = []
+    for bundle in bundles:
+        try:
+            artifacts.append(inspect_bundle(bundle, expected_emg=expected_emg))
+        except (BadZipFile, OSError, KeyError, TypeError, ValueError, csv.Error) as exc:
+            artifacts.append({
+                "path": str(bundle),
+                "checks": {"bundle_readable": False},
+                "check_errors": {"bundle_readable": str(exc)},
+            })
+    recorded = {PureWindowsPath(item["path"]).name for item in report.get("artifacts", [])}
+    for missing in sorted(recorded - {bundle.name for bundle in bundles}):
+        artifacts.append({
+            "path": str(sessions / missing),
+            "checks": {"bundle_readable": False},
+            "check_errors": {"bundle_readable": "Bundle listed in report.json is missing"},
+        })
     result: dict[str, Any] = {
-        "artifacts": [inspect_bundle(p) for p in sorted((path / "sessions").glob("*.zip"))],
+        "artifacts": artifacts,
         "upload_jobs": [],
         "cloud_mirrors": [],
         "platform_validation": "not_run",

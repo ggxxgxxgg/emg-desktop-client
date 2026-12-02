@@ -246,7 +246,9 @@ def run_product(
                 wait(task.start_button.isEnabled)
                 stopped = latest[(ProcessRole.P2_EMG, StatusEventType.SESSION_STOPPED)]
                 stored = latest[(ProcessRole.P4_STORAGE, StatusEventType.SESSION_STOPPED)]
-                artifact = inspect_bundle(Path(stored["bundle_summary"]["zip_path"]))
+                artifact = inspect_bundle(
+                    Path(stored["bundle_summary"]["zip_path"]), expected_emg=config.emg,
+                )
                 p2_count = (
                     stopped["sample_accounting"]["enqueued"]
                     - started["sample_accounting"]["enqueued"]
@@ -306,9 +308,12 @@ def run_product(
                     artifact_path=artifact["path"],
                 )
                 evidence.report["artifacts"].append(artifact)
-                if not all(artifact["checks"].values()):
+                failed = [key for key, passed in artifact["checks"].items() if not passed]
+                if failed:
+                    detail = artifact["check_errors"].get(failed[0], "")
                     raise AcceptanceFailure(
-                        "artifact_invalid", "Bundle structure, timestamps or counters differ"
+                        "artifact_invalid", "Bundle checks failed: " + ", ".join(failed)
+                        + (f" ({detail})" if detail else ""),
                     )
 
         if keep_open:

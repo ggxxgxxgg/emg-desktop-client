@@ -110,3 +110,17 @@ def test_mock_cli_four_process_bundles_and_read_only_review(tmp_path):
     reviewed = json.loads(reviewed_path.read_text())
     assert len(reviewed["artifacts"]) == 3 and reviewed["upload_jobs"] == []
     assert reviewed["platform_validation"] == "not_run"
+
+
+    missing = Path(report["artifacts"][0]["path"])
+    missing.rename(missing.with_suffix(".backup"))
+    review_missing = subprocess.run(
+        [sys.executable, str(repo / "scripts/ble_acceptance.py"), "--review-run",
+         str(report_path.parent)],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert review_missing.returncode == 2
+    review_path = sorted(report_path.parent.glob("review-*.json"))[-1]
+    failed = json.loads(review_path.read_text())["artifacts"][-1]
+    assert failed["path"] == str(missing)
+    assert failed["checks"] == {"bundle_readable": False}

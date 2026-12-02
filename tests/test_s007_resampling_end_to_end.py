@@ -24,6 +24,7 @@ from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+from emg_client.acceptance.evidence import inspect_bundle
 from emg_client.config.models import AppConfig
 from emg_client.contracts.ipc import ProcessRole, StatusEventType
 from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID, MockEmgSource
@@ -259,6 +260,8 @@ def test_s007_workbench_resampling_matrix(tmp_path, monkeypatch, mode, hardware,
         assert stopped[ProcessRole.P2_EMG]["session_success"]
         path = Path(stopped[ProcessRole.P4_STORAGE]["bundle_summary"]["zip_path"])
         _verify_bundle(path, mode, hardware, target, stopped[ProcessRole.P2_EMG])
+        inspected = inspect_bundle(path, expected_emg=config.emg)
+        assert all(inspected["checks"].values()), inspected["check_errors"]
     finally:
         window.close()
         _wait(lambda: not window.isVisible(), timeout=20)

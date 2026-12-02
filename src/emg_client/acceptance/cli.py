@@ -93,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--review-run",
         type=Path,
-        help="Review an existing run's ZIPs/upload ledger only; never scans BLE",
+        help="Validate recorded ZIPs and read the upload ledger; no device I/O",
     )
     return parser
 
@@ -110,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
         output = path / ("review-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ") + ".json")
         write_json(output, result)
         print(f"Review saved: {output}")
-        return 0
+        return 0 if all(all(item["checks"].values()) for item in result["artifacts"]) else 2
     if args.mode == "real" and args.suite == "product" and not args.device_id:
         parser.error("real product suite requires --device-id (from the link report)")
     if args.probe_before_product:
