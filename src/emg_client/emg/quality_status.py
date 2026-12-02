@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import math
 import operator
+from collections.abc import Iterator
 from typing import Any, TextIO
 
 import numpy as np
@@ -76,8 +77,8 @@ class RleStatusWriter:
             self._closed = True
 
 
-def decode_rle_status(stream: TextIO, expected_rows: int) -> np.ndarray:
-    """Decode a status sidecar and enforce its exact alignment with emg.csv."""
+def iter_rle_status(stream: TextIO, expected_rows: int) -> Iterator[tuple[int, int, int, int]]:
+    """Validate and yield contiguous runs without materializing the output stream."""
     expected_rows = operator.index(expected_rows)
     if expected_rows < 0:
         raise ValueError("Expected EMG row count must be nonnegative")
@@ -86,7 +87,6 @@ def decode_rle_status(stream: TextIO, expected_rows: int) -> np.ndarray:
         if tuple(next(reader, ())) != STATUS_RLE_COLUMNS:
             raise ValueError("Invalid EMG status RLE header")
 
-        status = np.empty(expected_rows, dtype=np.uint8)
         offset = 0
         for line, row in enumerate(reader, start=2):
             try:
@@ -99,13 +99,20 @@ def decode_rle_status(stream: TextIO, expected_rows: int) -> np.ndarray:
                 or not 0 <= mask < BIT_RESERVED or epoch < 0
             ):
                 raise ValueError(f"Invalid EMG status RLE run at line {line}")
-            status[start:end] = mask
+            yield start, count, mask, epoch
             offset = end
     except csv.Error as exc:
         raise ValueError(f"Malformed EMG status RLE CSV at line {reader.line_num}") from exc
 
     if offset != expected_rows:
         raise ValueError(f"EMG status RLE covers {offset} samples, expected {expected_rows}")
+
+
+def decode_rle_status(stream: TextIO, expected_rows: int) -> np.ndarray:
+    """Decode a status sidecar and enforce its exact alignment with emg.csv."""
+    status = np.empty(expected_rows, dtype=np.uint8)
+    for start, count, mask, _epoch in iter_rle_status(stream, expected_rows):
+        status[start:start + count] = mask
     return status
 
 
@@ -117,6 +124,7 @@ class ResamplingQualityAccumulator:
         self.standardized_samples_written = 0
         self.clock_epoch_breaks = 0
         self.dropout_interval_count = 0
+        self.dropout_total_duration_s = 0.0
         self.max_single_gap_ms = 0.0
         self._gap_buckets = dict.fromkeys(("(0,5]", "(5,20]", "(20,100]", ">100"), 0)
         self._status_counts = dict.fromkeys(("native_clean", *_STATUS_BITS), 0)
@@ -126,7 +134,9 @@ class ResamplingQualityAccumulator:
         if not math.isfinite(missing_ms) or missing_ms <= 0.0:
             raise ValueError("Missing duration must be finite and positive")
         self.max_single_gap_ms = max(self.max_single_gap_ms, missing_ms)
-        self.dropout_interval_count += int(dropout)
+        if dropout:
+            self.dropout_interval_count += 1
+            self.dropout_total_duration_s += missing_ms / 1000
         # Round off subtraction noise at exact hardware-grid bucket boundaries.
         missing_ms = round(missing_ms, 8)
         if missing_ms <= 5:
@@ -145,6 +155,14 @@ class ResamplingQualityAccumulator:
         for name, bit in _STATUS_BITS.items():
             self._status_counts[name] += int(np.count_nonzero(status_mask & bit))
 
+    def observe_run(self, mask: int, count: int) -> None:
+        """Count a validated RLE run without expanding it."""
+        self.standardized_samples_written += count
+        self._status_counts["native_clean"] += count if mask == 0 else 0
+        for name, bit in _STATUS_BITS.items():
+            if mask & int(bit):
+                self._status_counts[name] += count
+
     def snapshot(self) -> dict[str, Any]:
         total = self.standardized_samples_written
         return {
@@ -152,6 +170,7 @@ class ResamplingQualityAccumulator:
             "standardized_samples_written": total,
             "clock_epoch_breaks": self.clock_epoch_breaks,
             "dropout_interval_count": self.dropout_interval_count,
+            "dropout_total_duration_s": self.dropout_total_duration_s,
             "max_single_gap_ms": self.max_single_gap_ms,
             "raw_gap_buckets_ms": self._gap_buckets.copy(),
             "sample_status_counts": self._status_counts.copy(),

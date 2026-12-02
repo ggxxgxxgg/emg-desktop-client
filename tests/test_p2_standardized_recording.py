@@ -1,7 +1,10 @@
 """Session locks, source-arrival clocks and FIR/filter boundaries through P2 commands."""
 
+import csv
+import io
 import queue
 from dataclasses import replace
+from zipfile import ZipFile
 
 import numpy as np
 import pytest
@@ -23,9 +26,11 @@ from emg_client.emg.quality_status import (
     BIT_IIR_INTERP_INFLUENCED,
     BIT_RATE_DEGRADED,
     ResamplingQualityAccumulator,
+    decode_rle_status,
 )
 from emg_client.emg.ring_ipc import EmgWaveformShmReader, EmgWaveformShmWriter
 from emg_client.processes.p2_emg import P2EmgRuntime
+from emg_client.storage.bundle_writer import SessionBundleWriter
 
 
 def command(runtime, kind, payload=None):
@@ -121,7 +126,7 @@ def test_filter_only_commands_use_next_output_row_and_reset_session_audit(wrappe
     assert list(runtime._emg_data_queue.queue)[-1].standardized_batch.seq_start == 0
 
 
-def test_mixed_epoch_output_final_status_and_shm_share_grid():
+def test_mixed_epoch_output_final_status_and_shm_share_grid(tmp_path):
     owner = EmgWaveformShmWriter.create(1024)
     reader = EmgWaveformShmReader(owner.spec)
     runtime = runtime_for(emg_waveform_spec=owner.spec)
@@ -152,6 +157,25 @@ def test_mixed_epoch_output_final_status_and_shm_share_grid():
         assert metrics["sample_status_counts"] == final.snapshot()["sample_status_counts"]
         assert metrics["raw_samples_received"] == len(first) + len(second)
         assert metrics["clock_epoch_breaks"] == metrics["dropout_interval_count"] == 1
+        writer = SessionBundleWriter(
+            data_root_dir=tmp_path, session_id="radio-gaps", emg_config=runtime.config.emg,
+        )
+        for packet in packets:
+            writer.write_emg_batch(packet)
+        summary = writer.finalize(resampling_quality=metrics,
+                                  filter_epochs=stopped.payload["filter_epochs"])
+        with ZipFile(summary.zip_path) as bundle:
+            with bundle.open("emg_status.rle.csv") as stream:
+                decoded = decode_rle_status(io.TextIOWrapper(stream), summary.emg_rows)
+            assert decoded.tobytes() == status.tobytes()
+            with bundle.open("emg_quality_intervals.csv") as stream:
+                events = list(csv.DictReader(io.TextIOWrapper(stream)))
+            by_type = {kind: [event for event in events if event["interval_type"] == kind]
+                       for kind in ("dropout_gap", "epoch_break", "filter_warmup")}
+            assert len(by_type["dropout_gap"]) == len(by_type["epoch_break"]) == 1
+            assert by_type["filter_warmup"]
+            assert int(by_type["dropout_gap"][0]["clock_epoch"]) == 0
+            assert float(by_type["dropout_gap"][0]["duration_ms"]) == pytest.approx(25.0)
         shown = [batch for batch, _ in reader.read(max_batches=32)]
         assert all(batch.sample_rate_hz == 500 for batch in shown)
         np.testing.assert_array_equal(np.concatenate([b.sample_status for b in shown]), status)
@@ -198,3 +222,53 @@ def test_full_recording_queue_marks_incomplete_even_if_only_fir_tail_dropped():
     runtime._emg_data_queue.get_nowait()
     command(runtime, ControlCommandType.START_SESSION)
     assert command(runtime, ControlCommandType.STOP_SESSION).payload["session_success"]
+
+
+def test_two_clocks_rate_distributions_and_filter_delay_follow_session_boundaries():
+    runtime = runtime_for()
+    start = command(runtime, ControlCommandType.START_SESSION)
+    audit = start.payload["resampling_quality"]
+    assert audit["effective_arrival_hz_mean"] is audit["instant_rate_hz_p05"] is None
+    assert audit["device_window_rates"]["complete_window_count"] == 0
+    delay = audit["delay_calibration_ms"]
+    assert delay["resampler_lookahead_ms"] == 24
+    assert delay["resampler_residual_delay_ms"] == 0
+    baseline = delay["iir_group_delay_ms_by_frequency_hz"]
+    assert 0 < baseline["75"] < 10
+
+    # The device samples are continuous at 1 kHz, the notifications arrive at 500 Hz.
+    times = np.arange(1501)
+    host = times * 2_000_000
+    for seq in range(0, len(times), 21):
+        part = slice(seq, seq + 21)
+        runtime._process_raw_batch(raw(times[part], 1, seq, arrivals=host[part]))
+    event = command(runtime, ControlCommandType.UPDATE_CONFIG, {"bandpass_order": 2})
+    assert event.event_type == StatusEventType.CONFIG_UPDATED
+    audit = command(runtime, ControlCommandType.SHUTDOWN).payload["resampling_quality"]
+    assert audit["effective_arrival_hz_mean"] == pytest.approx(500)
+    assert audit["instant_rate_hz_p05"] == audit["instant_rate_hz_median"] == 500
+    device = audit["device_window_rates"]
+    assert device["complete_window_count"] == 3
+    assert device["p05_window_rate_hz"] == device["p50_window_rate_hz"] == 1000
+    delay = audit["delay_calibration_ms"]
+    assert delay["filter_epoch_id"] == 1
+    assert delay["iir_group_delay_ms_by_frequency_hz"]["75"] < baseline["75"]
+
+
+def test_physical_events_reach_storage_once_when_a_gap_falls_between_standardized_ticks():
+    config = AppConfig(emg=EmgConfig(
+        bandpass_high_hz=30, resampler=EmgResamplerConfig(target_sample_rate_hz=100),
+    ))
+    runtime = runtime_for(config)
+    command(runtime, ControlCommandType.START_SESSION)
+    runtime._process_raw_batch(raw([0, 7, 8], 0, 0))
+    runtime._process_raw_batch(raw([1000, 1001], 1, 3))
+    stopped = command(runtime, ControlCommandType.STOP_SESSION).payload["resampling_quality"]
+    packets = list(runtime._emg_data_queue.queue)
+    intervals = [event for packet in packets for event in packet.raw_quality_intervals]
+    assert [event.interval_type for event in intervals] == ["dropout_gap", "epoch_break"]
+    assert [event.clock_epoch for event in intervals] == [0, 1]
+    assert [event.start_s for event in intervals] == pytest.approx([.001, .008])
+    assert [event.end_s for event in intervals] == pytest.approx([.007, 1.])
+    assert stopped["dropout_interval_count"] == stopped["clock_epoch_breaks"] == 1
+    assert stopped["sample_status_counts"]["dropout_fill"] == 0

@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import replace
+from functools import cached_property
 from operator import index
 from typing import Any
 
@@ -229,6 +230,27 @@ class EmgPipeline:
             *self._extra_stages,
         )
 
+    @cached_property
+    def iir_group_delay_ms_by_frequency_hz(self) -> dict[str, float]:
+        """Theoretical delay of the active SOS cascade at passband reference frequencies."""
+        cfg = self.config
+        low, high = (cfg.lowcut_hz, cfg.highcut_hz) if cfg.enable_bandpass else (0, cfg.fs / 2)
+        probes = [hz for hz in (30, 75, 125, 175, 275, 375) if low < hz < high]
+        if not probes:
+            probes = [(low + high) / 2]
+        frequencies = [hz for hz in probes if all(
+            abs(hz - center) > width / 2 for center, width in self.notch_stage.harmonic_specs
+        )]
+        delay = np.zeros(len(frequencies))
+        if frequencies:
+            for section in self.full_sos:
+                _, samples = signal.group_delay(
+                    (section[:3], section[3:]), w=frequencies, fs=cfg.fs,
+                )
+                delay += samples
+        return {f"{hz:g}": float(samples * 1000 / cfg.fs)
+                for hz, samples in zip(frequencies, delay, strict=True)}
+
     @property
     def full_sos(self) -> np.ndarray:
         return self._full_sos
@@ -341,6 +363,7 @@ class EmgPipeline:
         self._rectify_stage = new_rectify
         self._normalize_stage = new_normalize
         self._full_sos = new_full_sos
+        self.__dict__.pop("iir_group_delay_ms_by_frequency_hz", None)
         self._full_zi = new_full_zi
         self._full_zi_unit = new_full_zi_unit
         self._warmup_samples = validated.warmup_sample_count(segmented=self._segmented)

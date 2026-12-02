@@ -11,7 +11,13 @@ import numpy as np
 from scipy.signal import firwin
 
 from emg_client.config.models import EmgResamplerConfig
-from emg_client.emg.contracts import BleConstants, EmgBatch, EmgResampledBatch, EmgSourceKind
+from emg_client.emg.contracts import (
+    BleConstants,
+    EmgBatch,
+    EmgResampledBatch,
+    EmgSourceKind,
+    RawQualityInterval,
+)
 from emg_client.emg.quality_status import (
     BIT_AFTER_EPOCH_BREAK,
     BIT_DIRECT_INTERPOLATED,
@@ -20,6 +26,7 @@ from emg_client.emg.quality_status import (
     BIT_RATE_DEGRADED,
     ResamplingQualityAccumulator,
 )
+from emg_client.emg.rate_audit import WindowSampleCounts
 
 _CHANNELS = BleConstants.EMG_CHANNEL_COUNT
 _GRID_EPSILON = 1e-9
@@ -69,6 +76,26 @@ class EmgResampler(ABC):
         self._seq = 0
         self._flushed = False
         self._quality = ResamplingQualityAccumulator()
+        self._intervals: list[RawQualityInterval] = []
+
+    def take_raw_quality_intervals(self) -> tuple[RawQualityInterval, ...]:
+        """Consume physical intervals from the latest push or terminal flush exactly once."""
+        intervals = tuple(self._intervals)
+        self._intervals.clear()
+        return intervals
+
+    def _record_gap(self, end_s: float, separation_s: float, dropout: bool) -> None:
+        missing_s = separation_s - self._period_s
+        self._quality.observe_gap(missing_s * 1000, dropout=dropout)
+        if dropout:
+            assert self._epoch_id is not None
+            self._intervals.append(
+                RawQualityInterval(end_s - missing_s, end_s, self._epoch_id, "dropout_gap")
+            )
+
+    def _record_epoch_break(self, previous_s: float, start_s: float, new_epoch: int) -> None:
+        self._quality.clock_epoch_breaks += 1
+        self._intervals.append(RawQualityInterval(previous_s, start_s, new_epoch, "epoch_break"))
 
     @abstractmethod
     def push(
@@ -271,6 +298,7 @@ class GridPolyphaseResampler(EmgResampler):
     def push(
         self, batch: EmgBatch, *, rate_degraded: bool | np.ndarray = False,
     ) -> EmgResampledBatch | None:
+        self._intervals.clear()
         if not batch.sample_count:
             return None
         rate = _rate_flags(rate_degraded, batch.sample_count)
@@ -278,8 +306,9 @@ class GridPolyphaseResampler(EmgResampler):
         blocks: list[_OutputBlock] = []
         if self._epoch_id != batch.clock_epoch_id:
             if self._epoch_id is not None:
-                self._finish_epoch(blocks, next_epoch_start=float(times[0]))
-                self._quality.clock_epoch_breaks += 1
+                start = float(times[0])
+                previous = self._finish_epoch(blocks, next_epoch_start=start)
+                self._record_epoch_break(previous, start, batch.clock_epoch_id)
                 self._mark_epoch_break = True
             self._epoch_id = batch.clock_epoch_id
             self._origin_s = float(times[0])
@@ -292,6 +321,7 @@ class GridPolyphaseResampler(EmgResampler):
         return self._pack(blocks)
 
     def flush_session(self) -> EmgResampledBatch | None:
+        self._intervals.clear()
         blocks: list[_OutputBlock] = []
         if not self._flushed and self._epoch_id is not None:
             self._finish_epoch(blocks)
@@ -300,12 +330,14 @@ class GridPolyphaseResampler(EmgResampler):
 
     def _finish_epoch(
         self, blocks: list[_OutputBlock], *, next_epoch_start: float | None = None,
-    ) -> None:
+    ) -> float:
         pending = self._ticks.drain(next_epoch_start)
         if pending is not None:
             self._consume(*pending, blocks)
         self._ticks.clear()
+        last_time = float(self._raw_times[-1])
         self._finish_segment(blocks)
+        return last_time
 
     def _consume(
         self, times: np.ndarray, uv: np.ndarray, rate: np.ndarray, blocks: list[_OutputBlock],
@@ -325,7 +357,7 @@ class GridPolyphaseResampler(EmgResampler):
         for index in np.flatnonzero(dt > 1.5 * self._period_s + _TIME_EPSILON_S):
             gap_s = dt[index]
             dropout = gap_s > self._macro_gap_s + _TIME_EPSILON_S
-            self._quality.observe_gap((gap_s - self._period_s) * 1000, dropout=dropout)
+            self._record_gap(float(times[index]), float(gap_s), dropout)
             if dropout:
                 self._append_raw(times[start:index], uv[start:index], rate[start:index], blocks)
                 self._finish_segment(blocks)
@@ -502,6 +534,7 @@ class PassthroughResampler(EmgResampler):
     def push(
         self, batch: EmgBatch, *, rate_degraded: bool | np.ndarray = False,
     ) -> EmgResampledBatch | None:
+        self._intervals.clear()
         if not batch.sample_count:
             return None
         rate = _rate_flags(rate_degraded, batch.sample_count)
@@ -510,7 +543,8 @@ class PassthroughResampler(EmgResampler):
         status = rate.astype(np.uint8) * BIT_RATE_DEGRADED
         if self._epoch_id != batch.clock_epoch_id:
             if self._epoch_id is not None:
-                self._quality.clock_epoch_breaks += 1
+                assert previous is not None
+                self._record_epoch_break(previous, float(times[0]), batch.clock_epoch_id)
                 status[0] |= BIT_AFTER_EPOCH_BREAK
             previous = None
             self._epoch_id = batch.clock_epoch_id
@@ -518,14 +552,16 @@ class PassthroughResampler(EmgResampler):
         dt = np.diff(times, prepend=times[0] if previous is None else previous)
         if dt[0] < 0:
             raise ValueError("EMG sample times regressed within a clock epoch")
+        resets = dt > self._reset_gap_s + _TIME_EPSILON_S
         for index in np.flatnonzero(dt > 1.5 * self._period_s + _TIME_EPSILON_S):
-            self._quality.observe_gap((dt[index] - self._period_s) * 1000)
-        reset_indices = tuple(np.flatnonzero(dt > self._reset_gap_s + _TIME_EPSILON_S).tolist())
+            self._record_gap(float(times[index]), float(dt[index]), bool(resets[index]))
+        reset_indices = tuple(np.flatnonzero(resets).tolist())
         self._last_time = float(times[-1])
         block = _OutputBlock(times, batch.raw_uv, status, self._epoch_id, reset_indices)
         return self._pack([block])
 
     def flush_session(self) -> EmgResampledBatch | None:
+        self._intervals.clear()
         self._flushed = True
         return None
 
@@ -548,10 +584,11 @@ class SlidingRateMonitor:
         self.rate_hz: float | None = None
         self.rate_degraded = False
         self.rate_below_target_duration_s = 0.0
-        self._min: float | None = None
-        self._max: float | None = None
-        self._sum = 0.0
-        self._observations = 0
+        self._counts = WindowSampleCounts(self.window_seconds)
+        self._samples_after_start = 0
+        self._low_windows = 0
+        self._low_events = 0
+        self._previous_low = False
 
     def observe(self, arrival_host_s: float, sample_count: int) -> bool:
         """Add arrivals at a monotonic host time and return the current degradation flag."""
@@ -564,9 +601,20 @@ class SlidingRateMonitor:
             raise ValueError("Arrival time must be monotonic and sample count nonnegative")
         if self._started is None:
             self._started = arrival_host_s
-        if self.rate_degraded:
-            assert self._last is not None
-            self.rate_below_target_duration_s += arrival_host_s - self._last
+        if arrival_host_s > self._started:
+            self._samples_after_start += sample_count
+        if arrival_host_s != self._last:
+            self._previous_low = self.rate_degraded
+            if self.rate_degraded:
+                assert self._last is not None
+                self.rate_below_target_duration_s += arrival_host_s - self._last
+        elif self.rate_hz is not None:
+            # A notification may be split between batches. Replace its partial window.
+            self._counts.frequencies[self._samples] -= 1
+            if self._counts.frequencies[self._samples] == 0:
+                del self._counts.frequencies[self._samples]
+            self._low_windows -= int(self.rate_degraded)
+            self._low_events -= int(self.rate_degraded and not self._previous_low)
         self._last = arrival_host_s
 
         cutoff = arrival_host_s - self.window_seconds + _TIME_EPSILON_S
@@ -583,23 +631,25 @@ class SlidingRateMonitor:
         rate = self._samples / self.window_seconds
         self.rate_hz = rate
         self.rate_degraded = rate < self.target_sample_rate_hz
-        self._min = rate if self._min is None else min(self._min, rate)
-        self._max = rate if self._max is None else max(self._max, rate)
-        self._sum += rate
-        self._observations += 1
+        self._counts.frequencies[self._samples] += 1
+        self._low_windows += int(self.rate_degraded)
+        self._low_events += int(self.rate_degraded and not self._previous_low)
         return self.rate_degraded
 
     def snapshot(self) -> dict[str, float | None]:
         elapsed = 0.0
         if self._last is not None and self._started is not None:
-            elapsed = max(0.0, self._last - self._started - self.window_seconds)
+            elapsed = self._last - self._started
+        monitored = max(0.0, elapsed - self.window_seconds)
+        distribution = self._counts.distribution()
         return {
             "rate_window_seconds": self.window_seconds,
-            "instant_rate_hz_min": self._min,
-            "instant_rate_hz_max": self._max,
-            "instant_rate_hz_mean": self._sum / self._observations if self._observations else None,
+            "effective_arrival_hz_mean": self._samples_after_start / elapsed if elapsed else None,
+            **{f"instant_rate_hz_{name}": value for name, value in distribution.items()},
+            "rate_below_target_window_count": self._low_windows,
+            "rate_below_target_event_count": self._low_events,
             "rate_below_target_duration_s": self.rate_below_target_duration_s,
             "rate_below_target_ratio": (
-                self.rate_below_target_duration_s / elapsed if elapsed else 0.0
+                self.rate_below_target_duration_s / monitored if monitored else 0.0
             ),
         }

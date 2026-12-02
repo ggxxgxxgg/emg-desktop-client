@@ -11,6 +11,7 @@ from emg_client.config.models import EmgConfig
 from emg_client.emg.contracts import EmgBatch, EmgResampledBatch, EmgStandardizedBatch
 from emg_client.emg.pipeline import EmgPipeline
 from emg_client.emg.quality_status import ResamplingQualityAccumulator
+from emg_client.emg.rate_audit import DeviceWindowRates
 from emg_client.emg.resampler import (
     GridPolyphaseResampler,
     PassthroughResampler,
@@ -29,6 +30,9 @@ class EmgRecordingStream:
         self.rate = SlidingRateMonitor(
             self.resampler.target_sample_rate_hz, window_seconds=emg.rate_window_seconds,
         )
+        self.device_rates = DeviceWindowRates(
+            self.rate.target_sample_rate_hz, emg.rate_window_seconds,
+        )
         self.quality = ResamplingQualityAccumulator()
 
     def push(self, raw: EmgBatch) -> EmgResampledBatch | None:
@@ -44,7 +48,9 @@ class EmgRecordingStream:
             for stop in [*boundaries.tolist(), raw.sample_count]:
                 degraded[start:stop] = self.rate.observe(int(arrivals[start]) / 1e9, stop - start)
                 start = stop
-        return self.resampler.push(raw, rate_degraded=degraded)
+        output = self.resampler.push(raw, rate_degraded=degraded)
+        self.device_rates.observe(raw.t_stream_s, raw.clock_epoch_id)
+        return output
 
     def filter(self, batch: EmgResampledBatch) -> Iterator[EmgStandardizedBatch]:
         filtered, status = self.pipeline.process_segmented_batch(
@@ -73,4 +79,10 @@ class EmgRecordingStream:
         final = self.quality.snapshot()
         for key in ("sample_status_counts", "sample_status_ratios"):
             snapshot[key] = final[key]
-        return {**snapshot, **self.rate.snapshot(), "instant_rate_hz": self.rate.rate_hz}
+        group_delay = self.pipeline.iir_group_delay_ms_by_frequency_hz
+        snapshot["delay_calibration_ms"].update({
+            "filter_epoch_id": self.pipeline.epoch_id,
+            "iir_group_delay_ms_by_frequency_hz": group_delay.copy(),
+        })
+        return {**snapshot, **self.rate.snapshot(), "instant_rate_hz": self.rate.rate_hz,
+                "device_window_rates": self.device_rates.snapshot()}

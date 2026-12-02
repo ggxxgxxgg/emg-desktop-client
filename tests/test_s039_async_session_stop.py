@@ -555,6 +555,30 @@ def gui_controller(tmp_path):
     app.processEvents()
 
 
+def test_controller_freezes_one_capture_configuration_for_all_start_commands(gui_controller):
+    from dataclasses import replace
+
+    from emg_client.contracts.ipc import StatusEvent
+
+    controller, sent = gui_controller
+    controller._state = "idle"
+    controller.config.emg.sample_rate_hz = 2000
+    emg = controller.config.emg
+    emg.resampler = replace(emg.resampler, max_interp_gap_ms=3.0)
+    controller.start_session({"collection_mode": "continuous"})
+    stored = sent[-1][2]["config"]
+    assert stored["emg"]["sample_rate_hz"] == 2000
+    assert stored["emg"]["resampler"]["max_interp_gap_ms"] == 3.0
+    # P4 starts before the producers; subsequent UI changes apply to the next run.
+    emg.resampler = replace(emg.resampler, max_interp_gap_ms=4.0)
+    for role, correlation in ((R.P4_STORAGE, "1"), (R.P2_EMG, "2")):
+        controller.handle_status(StatusEvent(
+            E.SESSION_STARTED, role, 1, correlation_id=correlation,
+        ))
+    assert [role for role, _, _ in sent] == [R.P4_STORAGE, R.P2_EMG, R.P3_VISION]
+    assert all(message["config"] == stored for _, _, message in sent)
+
+
 def test_controller_keeps_stop_pending_until_identity_checked_producers_and_storage_finish(
     gui_controller,
 ):
@@ -575,12 +599,14 @@ def test_controller_keeps_stop_pending_until_identity_checked_producers_and_stor
     assert controller._pending["1"] == C.STOP_SESSION
     controller.handle_status(StatusEvent(E.SESSION_STOPPED, R.P2_EMG, 1,
         correlation_id="1", payload={"session_id": "current",
-            "quality_metrics": {"stop_ack_missing": True}}))
+            "quality_metrics": {"stop_ack_missing": True},
+            "resampling_quality": {"sample_status_counts": {"native_clean": 7}}}))
     assert controller._state == "stopping"
     controller.handle_status(StatusEvent(E.SESSION_STOPPED, R.P3_VISION, 1,
         correlation_id="2", payload={"session_id": "current", "session_success": True}))
     assert sent[-1][:2] == (R.P4_STORAGE, C.STOP_SESSION)
     assert sent[-1][2]["producers_complete"] is True
+    assert sent[-1][2]["resampling_quality"] == {"sample_status_counts": {"native_clean": 7}}
     assert controller._state == "stopping"
     controller.handle_status(StatusEvent(E.SESSION_STOPPED, R.P4_STORAGE, 1,
         correlation_id="3", payload={"session_id": "previous"}))
@@ -717,6 +743,7 @@ def test_normal_qt_controller_close_cancels_recording_or_backfill_and_preserves_
         proof = json.loads((recovery / "recovery.json").read_text())["stop_payload"]
         assert proof["emg_samples_enqueued"] == raw_rows
         assert proof["standardized_rows"] == output_rows
+        assert proof["resampling_quality"] == emg_stop["resampling_quality"]
         for name, expected in (("emg.csv", output_rows), ("emg_raw.csv", raw_rows),
                                ("emg_timing.csv", raw_rows)):
             with (recovery / name).open() as stream:
@@ -731,3 +758,132 @@ def test_normal_qt_controller_close_cancels_recording_or_backfill_and_preserves_
         window.deleteLater()
         QCoreApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
         app.processEvents()
+
+
+def test_streaming_storage_failure_drains_to_terminal_audit_and_allows_next_session(
+    tmp_path, monkeypatch,
+):
+    from emg_client.emg.mock_source import MockEmgSource
+
+    cfg = AppConfig(data_root_dir=str(tmp_path))
+    data, commands, statuses = queue.Queue(), queue.Queue(), queue.Queue()
+    runtime = P4StorageRuntime(cfg, commands, statuses, emg_data_queue=data, buffer_rows=1)
+    source = MockEmgSource()
+    source.connect()
+    source.start_stream()
+    batch = source.read_batch()
+    source.disconnect()
+
+    def fail_write(_batch):
+        raise OSError("sidecar staging failed")
+
+    worker = threading.Thread(target=runtime.run_forever)
+    worker.start()
+
+    def next_event(kind):
+        deadline = time.monotonic() + 5
+        while True:
+            event = statuses.get(timeout=max(0, deadline - time.monotonic()))
+            if event.event_type == kind:
+                return event
+
+    try:
+        next_event(E.READY)
+        commands.put(command(C.START_SESSION, payload={
+            "session_id": "disk-failure", "config": cfg.to_dict(),
+        }, role=R.P4_STORAGE))
+        next_event(E.SESSION_STARTED)
+        monkeypatch.setattr(runtime.writer, "write_emg_batch", fail_write)
+        data.put(batch)
+        failure = next_event(E.ERROR)
+        assert failure.payload["session_terminal"]
+        assert failure.payload["session_id"] == "disk-failure"
+        data.put(batch)
+        proof = {
+            "session_id": "disk-failure", "emg_samples_enqueued": 2 * batch.sample_count,
+            "standardized_rows": 2 * batch.sample_count, "resampling_quality": {"example": 1},
+        }
+        commands.put(command(C.STOP_SESSION, payload=proof, role=R.P4_STORAGE))
+        recovery = Path(next_event(E.ERROR).payload["recovery_path"])
+        preserved = json.loads((recovery / "recovery.json").read_text())
+        assert "sidecar staging failed" in preserved["error"]
+        assert preserved["stop_payload"] == proof
+        assert not (tmp_path / "disk-failure.zip").exists()
+
+        commands.put(command(C.START_SESSION, payload={"session_id": "another"}, role=R.P4_STORAGE))
+        next_event(E.SESSION_STARTED)
+        commands.put(command(C.STOP_SESSION, payload={}, role=R.P4_STORAGE))
+        assert next_event(E.SESSION_STOPPED).payload["bundle_summary"]["emg_rows"] == 0
+    finally:
+        commands.put(command(C.SHUTDOWN, role=R.P4_STORAGE))
+        worker.join(5)
+    assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("stop", [C.STOP_SESSION, C.SHUTDOWN])
+@pytest.mark.parametrize("metadata_full", [False, True])
+def test_recovery_retains_closed_prefix_when_rle_seal_and_metadata_fail(
+    tmp_path, monkeypatch, stop, metadata_full,
+):
+    cfg, statuses = AppConfig(data_root_dir=str(tmp_path)), queue.Queue()
+    storage = P4StorageRuntime(cfg, queue.Queue(), statuses, buffer_rows=1)
+    storage.handle_command(command(C.START_SESSION, payload={"session_id": "full"}))
+    assert statuses.get_nowait().event_type == E.SESSION_STARTED
+    times = np.arange(4) / 1000
+    storage.ingest_emg_batch(EmgBatch("mock", "mock:recovery", 0, (times * 1e9).astype(np.int64),
+                                      times, np.ones((4, 16))))
+    handles = (storage.writer._status_fh, storage.writer._emg_filtered_fh)
+    def full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(storage.writer, "_finish_rle", full)
+    if metadata_full:
+        write = Path.write_text
+        def write_text(path, *args, **kwargs):
+            if path.name == "recovery.json":
+                full()
+            return write(path, *args, **kwargs)
+        monkeypatch.setattr(Path, "write_text", write_text)
+
+    assert storage.handle_command(command(stop, payload={"session_id": "full"})) == (
+        stop == C.STOP_SESSION
+    )
+    event = statuses.get_nowait()
+    assert event.event_type == E.ERROR
+    recovery = Path(event.payload["recovery_path"])
+    assert recovery.suffix == ".recovery"
+    assert "unsealed" in event.payload["error"]
+    if metadata_full:
+        assert "recovery.json" in event.payload["error"]
+    else:
+        note = json.loads((recovery / "recovery.json").read_text())
+        assert "unsealed" in note["error"]
+    assert all(handle.closed for handle in handles)
+    P4StorageRuntime(cfg, queue.Queue(), queue.Queue())
+    assert len((recovery / "emg.csv").read_bytes().splitlines()) == 5
+    assert not (tmp_path / "full.zip").exists()
+
+
+def test_failed_recovery_rename_protects_marked_partial_across_restart(tmp_path, monkeypatch):
+    cfg, statuses = AppConfig(data_root_dir=str(tmp_path)), queue.Queue()
+    runtime = P4StorageRuntime(cfg, queue.Queue(), statuses)
+    runtime.handle_command(command(C.START_SESSION, payload={"session_id": "retained"}))
+    assert statuses.get_nowait().event_type == E.SESSION_STARTED
+    partial = runtime.writer.partial_dir
+    rename = Path.rename
+
+    def no_rename(path, target):
+        if path == partial:
+            raise PermissionError("directory is locked")
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", no_rename)
+    runtime.handle_command(command(C.STOP_SESSION, payload={"producers_complete": False}))
+    error = statuses.get_nowait()
+    assert "directory is locked" in error.payload["error"]
+    assert Path(error.payload["recovery_path"]) == partial
+    assert (partial / "recovery.json").is_file()
+    fresh_status = queue.Queue()
+    fresh = P4StorageRuntime(cfg, queue.Queue(), fresh_status)
+    assert partial.is_dir()
+    fresh.handle_command(command(C.START_SESSION, payload={"session_id": "retained"}))
+    assert fresh_status.get_nowait().event_type == E.ERROR

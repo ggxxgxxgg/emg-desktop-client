@@ -625,6 +625,7 @@ class WorkbenchController(QObject):
             **payload,
             "infer_hand_side": False,
             "session_id": uuid.uuid4().hex,
+            "config": self.config.to_dict(),
             "sample_rate_hz": self.config.emg.sample_rate_hz,
             "rate_hint_fps": self.config.vision.target_fps,
             "data_root_dir": self.config.data_root_dir,
@@ -641,11 +642,8 @@ class WorkbenchController(QObject):
         self._request_start(Role.P4_STORAGE)
 
     def _request_start(self, role: Role) -> None:
-        payload = dict(self._session)
-        if role in (Role.P2_EMG, Role.P3_VISION):
-            payload["config"] = self.config.to_dict()
         try:
-            self._request(role, Command.START_SESSION, payload)
+            self._request(role, Command.START_SESSION, dict(self._session))
         except (RuntimeError, queue.Full) as exc:
             self.window.show_notice(f"启动失败。{exc}", error=True)
             self._finish_session(abort=True)
@@ -695,6 +693,7 @@ class WorkbenchController(QObject):
             )),
             "backfill_required": vision.get("backfill_required", False),
             "backfill_results_dir": vision.get("backfill_results_dir"),
+            "emg_batches_enqueued": (emg.get("data_accounting") or {}).get("enqueued"),
             "emg_samples_enqueued": (emg.get("sample_accounting") or {}).get("enqueued"),
             "standardized_rows": emg.get("standardized_rows"),
             "vision_frames_enqueued": (vision.get("data_accounting") or {}).get("enqueued"),
@@ -702,6 +701,7 @@ class WorkbenchController(QObject):
                 "enqueued",
             ),
             "emg_quality_metrics": emg.get("quality_metrics"),
+            "resampling_quality": emg.get("resampling_quality"),
             "filter_epochs": emg.get("filter_epochs"),
             "vision_diagnostics": {
                 **(vision.get("diagnostics") or {}),
@@ -888,19 +888,19 @@ class WorkbenchController(QObject):
             )
             if request == Command.START_SESSION and self._state == "starting":
                 self._finish_session(abort=True)
-            elif (role == Role.P2_EMG and payload.get("session_terminal")
+            elif (role in (Role.P2_EMG, Role.P4_STORAGE) and payload.get("session_terminal")
                   and payload.get("session_id") == self._session.get("session_id")
-                  and self._state == "active"):
+                  and self._state in ("starting", "active")):
                 self._session_error = True
-                # Preserve everything already received; startup failure alone aborts an empty ZIP.
-                self._finish_session()
+                self._finish_session(abort=self._state == "starting")
             elif request == Command.STOP_SESSION and role == Role.P4_STORAGE:
                 self._return_to_idle()
             elif self._state == "stopping":
                 self._session_error = True
         elif event == Event.DEVICES_DISCOVERED and role == Role.P2_EMG:
             self.window.ble_panel.set_devices(payload.get("devices", []))
-        elif event == Event.SESSION_STARTED and request == Command.START_SESSION:
+        elif (event == Event.SESSION_STARTED and request == Command.START_SESSION
+                and self._state == "starting"):
             if self._closing:
                 self._finish_session(abort=True)
             elif role == Role.P4_STORAGE:

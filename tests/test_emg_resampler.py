@@ -260,7 +260,8 @@ def test_passthrough_keeps_arrivals_and_explicit_same_epoch_reset_indices():
     out = engine.push(_raw(np.array([0.5]), [9.0], epoch=2))
     assert out.reset_before_indices == ()
     assert out.status_mask[0] == BIT_AFTER_EPOCH_BREAK
-    assert engine.quality_snapshot()["dropout_interval_count"] == 0
+    assert engine.quality_snapshot()["dropout_interval_count"] == 2
+    assert engine.quality_snapshot()["dropout_total_duration_s"] == pytest.approx(.028)
     assert engine.flush_session() is None
 
 
@@ -357,3 +358,58 @@ def test_rate_flags_follow_raw_notification_rows_across_tick_ties(passthrough):
     if (tail := engine.flush_session()) is not None:
         outputs.append(tail)
     np.testing.assert_array_equal(_flatten(outputs)[2] & BIT_RATE_DEGRADED != 0, flags)
+
+
+def test_host_rate_distribution_replaces_split_notifications_and_counts_low_runs():
+    monitor = SlidingRateMonitor(10)
+    for at, count in [(0, 10), (.5, 1), (.5, 9), (1., 2), (1.5, 5), (2., 1)]:
+        monitor.observe(at, count)
+    audit = monitor.snapshot()
+    expected = np.array([20, 4, 10, 2])
+    assert audit["instant_rate_hz_min"] == expected.min()
+    assert audit["instant_rate_hz_p05"] == pytest.approx(np.percentile(expected, 5))
+    assert audit["instant_rate_hz_median"] == np.median(expected)
+    assert audit["instant_rate_hz_mean"] == expected.mean()
+    assert audit["rate_below_target_window_count"] == audit["rate_below_target_event_count"] == 2
+    assert audit["rate_below_target_duration_s"] == .5
+    assert audit["effective_arrival_hz_mean"] == 9
+    monitor.reset()
+    assert monitor.snapshot()["instant_rate_hz_p05"] is None
+
+
+def test_device_rate_audit_excludes_epoch_breaks_and_counts_complete_empty_intervals():
+    from emg_client.emg.rate_audit import DeviceWindowRates
+
+    rates = DeviceWindowRates(8, .5)
+    # Epoch 3 has complete window sample counts [4, 0, 0, 0, 1], and an unfinished tail.
+    times = np.array([10., 10.1, 10.2, 10.3, 12., 12.5])
+    for part in np.array_split(times, 3):
+        rates.observe(part, 3)
+    # The full gap between epochs is excluded. Epoch 4 contributes a new low event.
+    rates.observe(np.array([100., 100.5]), 4)
+    snapshot = rates.snapshot()
+    assert snapshot["complete_window_count"] == 6
+    assert snapshot["min_window_range_s"] == {"clock_epoch": 3, "start_s": 10.5, "end_s": 11.}
+    assert snapshot["below_target_window_count"] == 5 and snapshot["below_target_event_count"] == 2
+    expected = np.array([8, 0, 0, 0, 2, 2])
+    assert snapshot["mean_arrival_hz"] == expected.mean()
+    assert snapshot["p05_window_rate_hz"] == np.percentile(expected, 5)
+    assert snapshot["p50_window_rate_hz"] == np.median(expected)
+    assert snapshot["below_target_ratio"] == 5 / 6
+
+
+def test_physical_gap_boundaries_follow_expanded_millisecond_ticks_and_epoch_drain():
+    engine = GridPolyphaseResampler(2000)
+    engine.push(_raw(np.array([0., 0.]), [1., 2.], unit="ms"))
+    assert engine.take_raw_quality_intervals() == ()
+    engine.push(_raw(np.array([.009, .009]), [3., 4.], unit="ms"))
+    gap, = engine.take_raw_quality_intervals()
+    assert (gap.interval_type, gap.clock_epoch) == ("dropout_gap", 0)
+    assert gap.start_s == pytest.approx(.001) and gap.end_s == pytest.approx(.009)
+    assert engine.take_raw_quality_intervals() == ()
+    engine.push(_raw(np.array([1.]), [5.], unit="ms", epoch=1))
+    epoch, = engine.take_raw_quality_intervals()
+    assert (epoch.interval_type, epoch.clock_epoch) == ("epoch_break", 1)
+    assert epoch.start_s == pytest.approx(.0095) and epoch.end_s == 1.
+    engine.flush_session()
+    assert engine.take_raw_quality_intervals() == ()

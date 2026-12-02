@@ -12,12 +12,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
+import sqlite3
 import time
 import zipfile
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field
+from copy import copy
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import chain
 from pathlib import Path
@@ -25,8 +28,22 @@ from typing import Any, BinaryIO, TextIO
 
 import numpy as np
 
-from emg_client.emg.contracts import BleConstants, EmgBatch, EmgRecordedPacket
+from emg_client import __producer__
+from emg_client.config.models import EmgConfig, EmgResamplerConfig
+from emg_client.emg.contracts import BleConstants, EmgBatch, EmgRecordedPacket, RawQualityInterval
+from emg_client.emg.quality_status import (
+    BIT_RESERVED,
+    STATUS_RLE_COLUMNS,
+    ResamplingQualityAccumulator,
+    RleStatusWriter,
+    iter_rle_status,
+)
 from emg_client.storage.final_alignment import TIMING_COLUMNS, FinalAlignmentSpool, StagedFrame
+from emg_client.storage.quality_intervals import (
+    QUALITY_INTERVAL_COLUMNS,
+    finalize_quality_intervals,
+    write_raw_interval,
+)
 from emg_client.vision.contracts import (
     HAND_LANDMARK_COUNT,
     HAND_LANDMARK_CSV_COLUMNS,
@@ -49,7 +66,7 @@ BUNDLE_FILE_FORMAT = "emg_session_bundle_v1"
 QUALITY_SCHEMA = "emg-session-quality"
 QUALITY_SCHEMA_VERSION = "1.0"
 
-DEFAULT_PRODUCER = "EMGDesktopClient/1.0.0"
+DEFAULT_PRODUCER = __producer__
 DEFAULT_SOURCE = "desktop"
 DEFAULT_TIME_BASE = "seconds"
 
@@ -59,6 +76,8 @@ SIDECAR_RAW_EMG_FILENAME = "emg_raw.csv"
 HAND_LANDMARKS_FILENAME = "hand_landmarks.csv"
 EVENTS_FILENAME = "events.csv"
 QUALITY_FILENAME = "quality.json"
+EMG_STATUS_FILENAME = "emg_status.rle.csv"
+EMG_INTERVALS_FILENAME = "emg_quality_intervals.csv"
 EMG_TIMING_FILENAME = "emg_timing.csv"
 EMG_TIMING_COLUMNS = ("seq", "host_mono_ns", "clock_epoch", "tick_raw", "tick_unit",
                       "device_seconds", "stream_seconds")
@@ -154,6 +173,9 @@ class BundleFileDescriptor:
     has_confidence: bool | None = None
     kinds: list[str] | None = None
     columns: list[str] | None = None
+    encoding: str | None = None
+    status_bitmask_version: str | None = None
+    decoded_samples: int | None = None
     rows: int | None = None
     size_bytes: int | None = None
     sha256: str | None = None
@@ -183,6 +205,9 @@ class BundleManifest:
     sample_rate_hz: int = 2000
     rate_hint_fps: int = 60
     files: list[BundleFileDescriptor] = field(default_factory=list)
+    hardware_sample_rate_hz: int | None = None
+    time_grid_semantics: str | None = None
+    resampling: dict[str, Any] | None = None
     notes: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -203,6 +228,9 @@ class BundleManifest:
             "rate_hint_fps": self.rate_hint_fps,
             "files": [fd.to_dict() for fd in self.files],
         }
+        if self.hardware_sample_rate_hz is not None:
+            payload.update(hardware_sample_rate_hz=self.hardware_sample_rate_hz,
+                           time_grid_semantics=self.time_grid_semantics, resampling=self.resampling)
         if self.subject_id is not None:
             payload["subject_id"] = self.subject_id
         if self.notes is not None:
@@ -236,6 +264,7 @@ class QualityReport:
     vision_quality_counts: dict[str, int] = field(default_factory=dict)
     time_anchor_count: int = 0
     offline_backfill_applied: bool = False
+    resampling_quality: dict[str, Any] = field(default_factory=dict)
     emg_quality_metrics: dict[str, Any] = field(default_factory=dict)
     filter_epochs: list[dict[str, Any]] = field(default_factory=list)
     vision_diagnostics: dict[str, Any] = field(default_factory=dict)
@@ -306,7 +335,8 @@ class SessionBundleWriter:
         data_root_dir: str | Path,
         session_id: str,
         mode: str = "continuous",
-        sample_rate_hz: int = 2000,
+        sample_rate_hz: int | None = None,
+        emg_config: EmgConfig | None = None,
         rate_hint_fps: int = 60,
         producer: str = DEFAULT_PRODUCER,
         source: str = DEFAULT_SOURCE,
@@ -331,6 +361,13 @@ class SessionBundleWriter:
             raise ValueError(
                 f"Invalid mode={mode!r}; expected one of {sorted(VALID_COLLECTION_MODES)}"
             )
+        if emg_config is not None:
+            emg_config.validate()
+            if sample_rate_hz is not None and sample_rate_hz != emg_config.sample_rate_hz:
+                raise ValueError("Writer hardware rate disagrees with EMG configuration")
+            sample_rate_hz = emg_config.sample_rate_hz
+        if sample_rate_hz is None:
+            sample_rate_hz = 2000
         if sample_rate_hz <= 0:
             raise ValueError(f"sample_rate_hz must be > 0, got {sample_rate_hz}")
         if rate_hint_fps <= 0:
@@ -346,7 +383,28 @@ class SessionBundleWriter:
         self._session_id = clean_session_id
         self._mode = clean_mode
         self._raw_sample_rate_hz = int(sample_rate_hz)
-        self._sample_rate_hz = int(sample_rate_hz)
+        self._resampler_config = (
+            emg_config.resampler if emg_config else
+            EmgResamplerConfig(enabled=False, target_sample_rate_hz=sample_rate_hz)
+        )
+        self._sample_rate_hz = emg_config.effective_sample_rate_hz if emg_config else sample_rate_hz
+        self._explicit_config = emg_config is not None
+        self._rate_window_seconds = emg_config.rate_window_seconds if emg_config else 0.5
+        self._frequency_filter_enabled = False
+        self._configured_filter_enabled = False
+        if emg_config is not None:
+            notch = emg_config.notch_strategy or ("comb" if emg_config.enable_notch else "none")
+            rectify = emg_config.rectify_mode or (
+                "full_wave" if emg_config.enable_rectify else "none"
+            )
+            self._frequency_filter_enabled = emg_config.enable_bandpass or notch != "none"
+            self._configured_filter_enabled = (
+                self._frequency_filter_enabled or rectify != "none" or emg_config.enable_normalize
+            )
+        self._legacy_emg = False
+        self._standardized_emg = False
+        self._has_filtered = False
+        self._has_unfiltered = False
         self._rate_hint_fps = int(rate_hint_fps)
         self._producer = str(producer).strip() or DEFAULT_PRODUCER
         self._source = str(source).strip() or DEFAULT_SOURCE
@@ -385,6 +443,13 @@ class SessionBundleWriter:
         self._emg_filtered_fh: TextIO | None = None
         self._emg_raw_fh: TextIO | None = None
         self._emg_timing_fh: TextIO | None = None
+        self._status_fh: TextIO | None = None
+        self._intervals_fh: TextIO | None = None
+        self._rle: RleStatusWriter | None = None
+        self._raw_interval_count = 0
+        self._raw_interval_bytes = 0
+        self._dropout_count = 0
+        self._epoch_break_count = 0
         self._events_fh: TextIO | None = None
         self._motion_fh: TextIO | None = None
         self._motion_rows = 0
@@ -393,6 +458,9 @@ class SessionBundleWriter:
 
         self._raw_rows = np.empty((self._buffer_rows, len(EMG_CSV_COLUMNS)), dtype=np.float64)
         self._filtered_rows = np.empty_like(self._raw_rows)
+        self._status_rows = np.empty(self._buffer_rows, dtype=np.uint8)
+        self._epoch_runs: list[tuple[int, int]] = []
+        self._pending_intervals: list[RawQualityInterval] = []
         self._pending_emg_rows = 0
         self._pending_raw_rows = 0
         self._pending_timing_blocks: list[str] = []
@@ -410,8 +478,12 @@ class SessionBundleWriter:
         self._event_rows_written = 0
         self._events_received = 0
 
-        self._source_kind: str = "mock"
-        self._device_id: str = "mock:00"
+        self._source_kind = emg_config.source_kind if emg_config else "mock"
+        self._device_id = (emg_config.target_device_id if emg_config else None) or (
+            "mock:00" if self._source_kind == "mock" else "unknown"
+        )
+        self._last_raw_epoch: int | None = None
+        self._nonuniform_arrivals = False
         self._first_emg_ts: float | None = None
         self._last_emg_ts: float | None = None
         self._first_emg_host_ns: int | None = None
@@ -499,6 +571,15 @@ class SessionBundleWriter:
             "w", encoding="utf-8", buffering=_CSV_BUFFER_BYTES,
         )
         self._emg_timing_fh.write(",".join(EMG_TIMING_COLUMNS) + "\n")
+        self._status_fh = (self._partial_dir / EMG_STATUS_FILENAME).open(
+            "w", encoding="utf-8", newline="", buffering=_CSV_BUFFER_BYTES,
+        )
+        self._rle = RleStatusWriter(self._status_fh)
+        self._intervals_fh = (self._partial_dir / EMG_INTERVALS_FILENAME).open(
+            "w", encoding="utf-8", newline="", buffering=_CSV_BUFFER_BYTES,
+        )
+        self._intervals_fh.write(",".join(QUALITY_INTERVAL_COLUMNS) + "\n")
+        self._raw_interval_bytes = self._intervals_fh.tell()
 
         if self._mode == "discrete":
             event_header = ",".join(EVENT_CSV_COLUMNS) + "\n"
@@ -534,25 +615,75 @@ class SessionBundleWriter:
         if self._emg_write_incomplete:
             raise OSError("An incomplete EMG write requires session recovery")
 
+        status = times = values = None
+        epoch = 0
+        intervals = ()
+        has_filter = False
         if isinstance(batch, EmgRecordedPacket):
-            raw = batch.raw_batch
-            standardized = batch.standardized_batch
-            times = values = None
-            if standardized is not None:
-                self._sample_rate_hz = standardized.sample_rate_hz
-                times = standardized.t_stream_s
-                values = standardized.filtered_uv
-                if values is None:
-                    values = standardized.resampled_uv
+            if self._legacy_emg:
+                raise ValueError("Cannot mix legacy and standardized EMG in one session")
+            raw, standard = batch.raw_batch, batch.standardized_batch
+            intervals = batch.raw_quality_intervals
+            for event in intervals:
+                if (not isinstance(event, RawQualityInterval)
+                        or event.interval_type not in ("dropout_gap", "epoch_break")
+                        or event.clock_epoch < 0 or not math.isfinite(event.start_s)
+                        or not math.isfinite(event.end_s) or event.end_s < event.start_s):
+                    raise ValueError("Invalid raw EMG quality interval")
+            if standard is not None:
+                times = standard.t_stream_s
+                has_filter = standard.filtered_uv is not None
+                values = standard.filtered_uv if has_filter else standard.resampled_uv
+                status, epoch = standard.sample_status, standard.clock_epoch_id
+                if (not isinstance(times, np.ndarray) or times.ndim != 1
+                        or not isinstance(values, np.ndarray)
+                        or values.shape != (len(times), EMG_CHANNEL_COUNT)
+                        or not isinstance(status, np.ndarray) or status.shape != times.shape
+                        or status.dtype != np.uint8
+                        or (status.size and status.max() >= BIT_RESERVED)
+                        or not isinstance(epoch, (int, np.integer)) or epoch < 0
+                        or standard.seq_start != self.emg_rows_written):
+                    raise ValueError("Invalid standardized EMG sequence, waveform or sample status")
+                if standard.sample_rate_hz <= 0 or (
+                    (self._explicit_config or self._standardized_emg)
+                    and standard.sample_rate_hz != self._sample_rate_hz
+                ):
+                    raise ValueError("Standardized EMG rate disagrees with session configuration")
+                if not self._explicit_config and not self._standardized_emg:
+                    self._sample_rate_hz = standard.sample_rate_hz
+                    self._resampler_config = replace(
+                        self._resampler_config,
+                        enabled=self._sample_rate_hz != self._raw_sample_rate_hz,
+                        target_sample_rate_hz=self._sample_rate_hz,
+                    )
+                self._standardized_emg = True
         else:
+            if self._standardized_emg:
+                raise ValueError("Cannot mix standardized and legacy EMG in one session")
             raw = batch
             times = batch.t_stream_s
             values = batch.filtered_uv if batch.filtered_uv is not None else batch.raw_uv
+            has_filter = batch.filtered_uv is not None
+            epoch = batch.clock_epoch_id
+            if not self._legacy_emg:
+                self._sample_rate_hz = self._raw_sample_rate_hz
+                self._resampler_config = replace(self._resampler_config, enabled=False)
+                self._legacy_emg = True
 
         try:
+            if times is not None and len(times):
+                self._has_filtered |= has_filter
+                self._has_unfiltered |= not has_filter
             if raw is not None and raw.sample_count:
                 self._record_raw_anchors(raw)
-            self._buffer_emg_rows(raw, times, values)
+            self._buffer_emg_rows(raw, times, values, status, epoch)
+            # Attach physical events only after accepting the corresponding packet.
+            # Event-only packets also make progress without pending waveform rows.
+            for event in intervals:
+                self._pending_intervals.append(event)
+                if len(self._pending_intervals) >= self._buffer_rows:
+                    self._flush_emg_buffers()
+            self.maybe_flush()
         except OSError:
             # A failed ingest may have committed a prefix of either input.
             self._emg_write_incomplete = True
@@ -567,6 +698,18 @@ class SessionBundleWriter:
 
         t_dev = batch.t_stream_s
         t_host = batch.t_host_mono_ns
+        if not self._resampler_config.enabled and not self._nonuniform_arrivals:
+            period = 1.0 / self._raw_sample_rate_hz
+            tolerance = min(0.25 * period, 0.0002) + 1e-10
+            previous = self._last_emg_ts if self._last_raw_epoch == batch.clock_epoch_id else None
+            for start in range(0, n, _CSV_BLOCK_ROWS):
+                block = t_dev[start:start + _CSV_BLOCK_ROWS]
+                dt = np.diff(block, prepend=block[0] - period if previous is None else previous)
+                if np.any(np.abs(dt - period) > tolerance):
+                    self._nonuniform_arrivals = True
+                    break
+                previous = block[-1]
+        self._last_raw_epoch = batch.clock_epoch_id
         if self._first_emg_ts is None:
             self._first_emg_ts = float(t_dev[0])
             self._first_emg_host_ns = int(t_host[0])
@@ -598,6 +741,8 @@ class SessionBundleWriter:
         raw: EmgBatch | None,
         times: np.ndarray | None,
         values: np.ndarray | None,
+        status: np.ndarray | None,
+        epoch: int,
     ) -> None:
         raw_total = raw.sample_count if raw is not None else 0
         output_total = len(times) if times is not None else 0
@@ -620,13 +765,18 @@ class SessionBundleWriter:
                 src = slice(output_pos, output_pos + count)
                 self._filtered_rows[start:start + count, 0] = times[src]
                 self._filtered_rows[start:start + count, 1:] = values[src]
+                self._status_rows[start:start + count] = status[src] if status is not None else 0
+                # Preserve the full integer epoch identifier from legacy timing metadata.
+                if self._epoch_runs and self._epoch_runs[-1][1] == epoch:
+                    self._epoch_runs[-1] = (start + count, epoch)
+                else:
+                    self._epoch_runs.append((start + count, epoch))
                 self._pending_emg_rows += count
                 output_pos += count
             if max(self._pending_raw_rows, self._pending_emg_rows) == self._buffer_rows:
                 self._flush_emg_buffers()
                 assert self._alignment is not None
                 self._alignment.flush()
-        self.maybe_flush()
 
     def _stage_emg_timing(self, batch: EmgBatch, start: int, end: int) -> None:
         # Epoch and unit are constant within a batch. Escape literal percent signs
@@ -792,20 +942,36 @@ class SessionBundleWriter:
         return self._hand_rows_written
 
     def _flush_emg_buffers(self) -> None:
-        if self._emg_write_incomplete or not (self._pending_raw_rows or self._pending_emg_rows):
+        if self._emg_write_incomplete or not (
+            self._pending_raw_rows or self._pending_emg_rows or self._pending_intervals
+        ):
             return
         filtered, raw, timing = self._emg_filtered_fh, self._emg_raw_fh, self._emg_timing_fh
         assert filtered is not None and raw is not None and timing is not None
-        streams = (filtered, raw, timing)
+        status, intervals = self._status_fh, self._intervals_fh
+        assert status is not None and intervals is not None and self._rle is not None
+        streams = (filtered, raw, timing, status, intervals)
         offsets = [stream.tell() for stream in streams]
+        # The encoder stores only scalar counters and one open run. A shallow copy
+        # keeps their pre-flush state and the same underlying CSV writer.
+        rle_checkpoint = copy(self._rle)
         try:
             self._write_waveform_blocks(filtered, self._filtered_rows, self._pending_emg_rows)
             self._write_waveform_blocks(raw, self._raw_rows, self._pending_raw_rows)
             timing.write("".join(self._pending_timing_blocks))
+            start = 0
+            for stop, epoch in self._epoch_runs:
+                self._rle.append(self._status_rows[start:stop], epoch)
+                start = stop
+            for event in self._pending_intervals:
+                write_raw_interval(
+                    intervals, event, resampling_enabled=self._resampler_config.enabled,
+                )
             for stream in streams:
                 stream.flush()
+            interval_end = intervals.tell()
         except OSError as error:
-            # Retrying a flush is safe only if all three files return to the same checkpoint.
+            self._rle = rle_checkpoint
             for stream, offset in zip(streams, offsets, strict=True):
                 try:
                     stream.seek(offset)
@@ -815,6 +981,11 @@ class SessionBundleWriter:
                     error.add_note(f"Cannot restore EMG staging offset: {rollback_error}")
             raise
 
+        self._raw_interval_bytes = interval_end
+        self._raw_interval_count += len(self._pending_intervals)
+        for event in self._pending_intervals:
+            self._dropout_count += int(event.interval_type == "dropout_gap")
+            self._epoch_break_count += int(event.interval_type == "epoch_break")
         self._emg_rows_written += self._pending_emg_rows
         self._emg_raw_rows_written += self._pending_raw_rows
         self._discard_emg_buffers()
@@ -824,6 +995,8 @@ class SessionBundleWriter:
         self._pending_emg_rows = 0
         self._pending_raw_rows = 0
         self._pending_timing_blocks.clear()
+        self._pending_intervals.clear()
+        self._epoch_runs.clear()
 
     @staticmethod
     def _write_waveform_blocks(stream: TextIO, rows: np.ndarray, count: int) -> None:
@@ -878,17 +1051,39 @@ class SessionBundleWriter:
                 return best_side
         return self._default_hand_side
 
+    def _finish_rle(self) -> None:
+        if self._status_fh is None or self._status_fh.closed or self._rle is None:
+            return
+        checkpoint = copy(self._rle)
+        offset = self._status_fh.tell()
+        try:
+            self._rle.finish()
+            self._status_fh.flush()
+        except OSError:
+            self._rle = checkpoint
+            self._status_fh.seek(offset)
+            self._status_fh.truncate()
+            raise
+
     def _close_staging_streams(self) -> None:
         self.flush()
-        for fh in (self._emg_filtered_fh, self._emg_raw_fh, self._emg_timing_fh,
-                   self._events_fh, self._motion_fh):
-            if fh is not None:
-                fh.close()
-        self._emg_filtered_fh = None
-        self._emg_raw_fh = None
-        self._emg_timing_fh = None
-        self._events_fh = None
-        self._motion_fh = None
+        self._finish_rle()
+        self._close_csv_handles()
+
+    def _close_csv_handles(self) -> None:
+        first_error = None
+        for name in ("_emg_filtered_fh", "_emg_raw_fh", "_emg_timing_fh", "_status_fh",
+                     "_intervals_fh", "_events_fh", "_motion_fh"):
+            handle = getattr(self, name)
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError as exc:
+                    first_error = first_error or exc
+                finally:
+                    setattr(self, name, None)
+        if first_error is not None:
+            raise first_error
 
     def _compute_effective_emg_metrics(
         self,
@@ -921,10 +1116,81 @@ class SessionBundleWriter:
             metrics["effective_hz"] = round(eff_hz, 3)
         return metrics
 
+    def _resampling_metadata(self) -> dict[str, Any]:
+        parameters = asdict(self._resampler_config)
+        lookahead_ms = 0.0
+        if parameters["enabled"] and self._sample_rate_hz != self._raw_sample_rate_hz:
+            # The centered FIR uses n_half periods of the slower of its two grids.
+            lookahead_ms = 1000 * parameters["n_half"] / min(
+                self._sample_rate_hz, self._raw_sample_rate_hz,
+            )
+        return {**parameters, "lookahead_ms": lookahead_ms}
+
+    def _signal_stage(self) -> str:
+        source = "resampled" if self._resampler_config.enabled else "passthrough"
+        if self._has_filtered and self._has_unfiltered:
+            return f"{source}_mixed"
+        filtered = self._has_filtered or (
+            not self._has_unfiltered and self._configured_filter_enabled
+        )
+        return f"{source}_filtered" if filtered else f"{source}_unfiltered"
+
+    def _audit_resampling(
+        self, supplied: dict[str, Any] | None, parameters: dict[str, Any],
+        filter_epochs: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        assert self._rle is not None
+        status = ResamplingQualityAccumulator()
+        runs = 0
+        with (self._partial_dir / EMG_STATUS_FILENAME).open(encoding="utf-8", newline="") as fh:
+            for _, count, mask, _ in iter_rle_status(fh, self._emg_rows_written):
+                runs += 1
+                status.observe_run(mask, count)
+        if runs != self._rle.run_count or self._rle.sample_count != self._emg_rows_written:
+            raise ValueError("On-disk RLE counts disagree with the recorded EMG stream")
+
+        recorded = status.snapshot()
+        evidence = {
+            "sample_status_counts": recorded["sample_status_counts"],
+            "sample_status_ratios": recorded["sample_status_ratios"],
+            "raw_samples_received": self._emg_raw_rows_written,
+            "standardized_samples_written": self._emg_rows_written,
+            "hardware_sample_rate_hz": self._raw_sample_rate_hz,
+            "target_sample_rate_hz": self._sample_rate_hz,
+            "dropout_interval_count": self._dropout_count,
+            "clock_epoch_breaks": self._epoch_break_count,
+            "rate_window_seconds": self._rate_window_seconds,
+        }
+        delay = {"resampler_lookahead_ms": parameters["lookahead_ms"],
+                 "resampler_residual_delay_ms": 0.0}
+        audit = dict(supplied or {})
+        if supplied is not None:
+            for name, actual in evidence.items():
+                if audit.get(name) != actual:
+                    raise ValueError(f"P2 resampling audit disagrees with the bundle: {name}")
+            for name, actual in delay.items():
+                reported = audit.get("delay_calibration_ms", {}).get(name)
+                if reported is None or not math.isclose(reported, actual, abs_tol=1e-10):
+                    raise ValueError(f"P2 resampling audit disagrees with the bundle: {name}")
+
+        frequency_filter = (any(ep.get("total_sos_sections", 0) > 0 for ep in filter_epochs)
+                            if filter_epochs else self._frequency_filter_enabled)
+        audit.update(evidence)
+        audit.setdefault("delay_calibration_ms", delay)
+        audit.update(
+            resampling=parameters,
+            sample_status_source="legacy_default_zero" if self._legacy_emg else "standardized",
+            filter_uniform_grid_guaranteed=parameters["enabled"],
+            filter_frequency_warp_risk=bool(not parameters["enabled"] and frequency_filter
+                                            and self._nonuniform_arrivals),
+        )
+        return audit
+
     def finalize(
         self,
         *,
         emg_quality_metrics: dict[str, Any] | None = None,
+        resampling_quality: dict[str, Any] | None = None,
         filter_epochs: list[dict[str, Any]] | None = None,
         vision_diagnostics: dict[str, Any] | None = None,
         queue_accounting: dict[str, dict[str, Any]] | None = None,
@@ -962,6 +1228,17 @@ class SessionBundleWriter:
             self._offline_backfill_applied = True
 
         resolved_emg_metrics = self._compute_effective_emg_metrics(emg_quality_metrics)
+        filter_epochs = list(filter_epochs or ())
+        parameters = self._resampling_metadata()
+        audit = self._audit_resampling(resampling_quality, parameters, filter_epochs)
+        epochs: list[dict] = []
+        interval_rows = finalize_quality_intervals(
+            self._partial_dir, filter_epochs=filter_epochs, sample_rate_hz=self._sample_rate_hz,
+            expected_rows=self._emg_rows_written, raw_interval_bytes=self._raw_interval_bytes,
+            raw_interval_count=self._raw_interval_count, resampling_enabled=parameters["enabled"],
+            resampling_epochs=epochs,
+        )
+        audit["resampling_epochs"] = epochs
         quality_report = QualityReport(
             session_id=self._session_id,
             mode=self._mode,
@@ -985,7 +1262,8 @@ class SessionBundleWriter:
             cross_stream_alignment=self._final_alignment_quality,
             offline_backfill_applied=self._offline_backfill_applied,
             emg_quality_metrics=resolved_emg_metrics,
-            filter_epochs=list(filter_epochs) if filter_epochs else [],
+            filter_epochs=filter_epochs,
+            resampling_quality=audit,
             vision_diagnostics=dict(vision_diagnostics) if vision_diagnostics else {},
             queue_accounting=dict(queue_accounting) if queue_accounting else {},
             video_recording=video_dict,
@@ -1010,7 +1288,7 @@ class SessionBundleWriter:
                 path=PRIMARY_FILTERED_EMG_FILENAME,
                 sample_rate_hz=self._sample_rate_hz,
                 channel_layout=f"emg_ch0..{EMG_CHANNEL_COUNT - 1}",
-                signal_stage="filtered",
+                signal_stage=self._signal_stage(),
                 columns=list(EMG_CSV_COLUMNS),
                 rows=self._emg_rows_written,
             ),
@@ -1019,12 +1297,24 @@ class SessionBundleWriter:
                 path=SIDECAR_RAW_EMG_FILENAME,
                 sample_rate_hz=self._raw_sample_rate_hz,
                 channel_layout=f"emg_ch0..{EMG_CHANNEL_COUNT - 1}",
-                signal_stage="raw_unfiltered",
+                signal_stage="raw_arrival",
                 columns=list(EMG_CSV_COLUMNS),
                 rows=self._emg_raw_rows_written,
             ),
         ]
 
+        assert self._rle is not None
+        descriptors.extend((
+            BundleFileDescriptor(
+                stream="emg_status", path=EMG_STATUS_FILENAME, encoding="rle_uint8_v1",
+                status_bitmask_version="1.1.0", columns=list(STATUS_RLE_COLUMNS),
+                rows=self._rle.run_count, decoded_samples=self._rle.sample_count,
+            ),
+            BundleFileDescriptor(
+                stream="emg_quality_intervals", path=EMG_INTERVALS_FILENAME,
+                columns=list(QUALITY_INTERVAL_COLUMNS), rows=interval_rows,
+            ),
+        ))
         descriptors.append(BundleFileDescriptor(
             stream="emg_timing", path=EMG_TIMING_FILENAME, columns=list(EMG_TIMING_COLUMNS),
             rows=self._emg_raw_rows_written,
@@ -1078,10 +1368,8 @@ class SessionBundleWriter:
         )
 
         default_notes = (
-            "DEC-011 dual-EMG bundle: emg.csv contains real-time filtered 16-ch waveform; "
-            "emg_raw.csv contains 100% unfiltered raw uV waveform. Vision/event timestamps "
-            "are finalized against complete EMG anchors; timing sidecars preserve source host "
-            "times and distinguish bracket interpolation, boundary extrapolation and fallback."
+            "Use each row's timestamp on the session stream clock. Clock epochs preserve "
+            "disconnection gaps. Vision and event times are aligned to raw arrival anchors."
         )
         manifest = BundleManifest(
             source=self._source,
@@ -1097,6 +1385,10 @@ class SessionBundleWriter:
             sample_rate_hz=self._sample_rate_hz,
             rate_hint_fps=self._rate_hint_fps,
             files=descriptors,
+            hardware_sample_rate_hz=self._raw_sample_rate_hz,
+            time_grid_semantics=("piecewise_uniform_across_clock_epochs" if parameters["enabled"]
+                                 else "raw_arrival_timestamps"),
+            resampling=parameters,
             notes=self._notes if self._notes is not None else default_notes,
         )
         manifest_dict = self._pack_zip(manifest)
@@ -1175,10 +1467,19 @@ class SessionBundleWriter:
                     # uses the same field in 3.12, our minimum supported version.
                     info._compresslevel = self._zip_compresslevel
                     digest = hashlib.sha256()
+                    count_rows = path.name in {
+                        PRIMARY_FILTERED_EMG_FILENAME, SIDECAR_RAW_EMG_FILENAME,
+                        EMG_TIMING_FILENAME, EMG_STATUS_FILENAME, EMG_INTERVALS_FILENAME,
+                    }
+                    line_count = 0
                     with path.open("rb") as source, bundle.open(info, "w") as entry:
                         while chunk := source.read(_CSV_BUFFER_BYTES):
                             entry.write(chunk)
                             digest.update(chunk)
+                            if count_rows:
+                                line_count += chunk.count(b"\n")
+                    if count_rows and line_count != descriptors[path.name].rows + 1:
+                        raise ValueError(f"On-disk row count disagrees with {path.name}")
                     if descriptor := descriptors.get(path.name):
                         descriptor.size_bytes = info.file_size
                         descriptor.sha256 = digest.hexdigest()
@@ -1196,6 +1497,8 @@ class SessionBundleWriter:
 
     def abort(self, *, clean_partial: bool = False) -> None:
         """Close open file handles without finalizing into a `.zip`."""
+        if not clean_partial:
+            self._finish_rle()
         if self._alignment is not None:
             if clean_partial:
                 self._alignment.close()
@@ -1204,18 +1507,10 @@ class SessionBundleWriter:
                 self._flush_hand_buffer()
                 self._alignment.flush()
                 self._close_recovery_alignment()
-        for fh in (self._emg_filtered_fh, self._emg_raw_fh, self._emg_timing_fh,
-                   self._events_fh, self._motion_fh):
-            if fh is not None:
-                try:
-                    fh.close()
-                except Exception:
-                    pass
-        self._emg_filtered_fh = None
-        self._emg_raw_fh = None
-        self._emg_timing_fh = None
-        self._events_fh = None
-        self._motion_fh = None
+        try:
+            self._close_csv_handles()
+        except OSError:
+            _LOG.exception("Could not close all aborted staging files")
         self._discard_emg_buffers()
         self._pending_hand_rows.clear()
         self._pending_event_rows.clear()
@@ -1229,8 +1524,19 @@ class SessionBundleWriter:
         self._ensure_started()
         if self._emg_write_incomplete:
             self._discard_emg_buffers()
-        self._close_staging_streams()
-        self._close_recovery_alignment()
+        try:
+            self._close_staging_streams()
+            self._close_recovery_alignment()
+        except (OSError, sqlite3.Error):
+            # Disk failure may prevent even the final RLE run from being written.
+            # Release handles before P4 moves the already persisted prefix.
+            try:
+                self._close_csv_handles()
+            finally:
+                if self._alignment is not None:
+                    self._alignment.close()
+                    self._alignment = None
+            raise
         # Also sync files whose streams were already closed by a failed finalize attempt.
         for path in self._partial_dir.iterdir():
             if path.is_file():

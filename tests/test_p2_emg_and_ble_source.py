@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import csv
+import hashlib
+import io
+import json
 import multiprocessing as mp
 import queue
 import time
@@ -27,9 +31,11 @@ from emg_client.emg import (
     SimulatedBleGattTransport,
     calculate_reconnect_backoff_ms,
 )
+from emg_client.emg.quality_status import decode_rle_status
 from emg_client.platform_adapters.base import HostPlatform
 from emg_client.platform_adapters.registry import get_platform_bundle
 from emg_client.processes import P2EmgRuntime, P4StorageRuntime, ProcessSupervisor
+from tests.test_s008_p4_storage_bundle_and_gc import _current_rss_mib
 
 
 class VirtualClock:
@@ -308,7 +314,9 @@ def test_ble_watchdog_stall_and_unexpected_disconnect_auto_reconnect_recovers_ph
     source.disconnect()
 
 
-def test_p2_emg_runtime_2000hz_5min_equivalent_conservation_and_hot_reload(tmp_path: Path) -> None:
+def test_p2_emg_runtime_2000hz_5min_equivalent_conservation_and_hot_reload(
+    tmp_path: Path, monkeypatch,
+) -> None:
     """Drive 300 s of Mock FAD3 data through the production P2 and P4 recording queues."""
     cfg = AppConfig(data_root_dir=str(tmp_path))
     cfg.emg.sample_rate_hz = 2000
@@ -330,6 +338,17 @@ def test_p2_emg_runtime_2000hz_5min_equivalent_conservation_and_hot_reload(tmp_p
     assert storage.session_active and runtime.session_active
     assert status_q.get_nowait().event_type == StatusEventType.SESSION_STARTED
 
+    # Hash the filter's output before IPC, independent of P4 and the RLE encoder.
+    expected_status = hashlib.sha256()
+    filter_batch = runtime.pipeline.process_segmented_batch
+
+    def observe_filter_output(*args, **kwargs):
+        signal, status = filter_batch(*args, **kwargs)
+        expected_status.update(status)
+        return signal, status
+
+    monkeypatch.setattr(runtime.pipeline, "process_segmented_batch", observe_filter_output)
+    rss = []
     for i in range(15_000):
         if i == 7_500:
             # The FIR retains lookahead at the midpoint. Audit the first output
@@ -352,7 +371,10 @@ def test_p2_emg_runtime_2000hz_5min_equivalent_conservation_and_hot_reload(tmp_p
         runtime.acquire_and_process_once(read_timeout_s=0)
         if (i + 1) % 100 == 0:
             storage.drain_all_queues()
+        if (i + 1) % 1_000 == 0:
+            rss.append(_current_rss_mib())
 
+    assert max(rss) - rss[0] < 35, f"5-minute RSS samples (MiB): {rss}"
     assert runtime.sample_accounting.enqueued == 600_000
     assert 0 < runtime.standardized_accounting.enqueued < 150_000
     runtime.handle_command(ControlCommand(
@@ -369,12 +391,34 @@ def test_p2_emg_runtime_2000hz_5min_equivalent_conservation_and_hot_reload(tmp_p
     storage.handle_command(ControlCommand(
         ControlCommandType.STOP_SESSION, ProcessRole.P4_STORAGE, "stop",
         {**session, "emg_samples_enqueued": stopped.payload["sample_accounting"]["enqueued"],
-         "standardized_rows": stopped.payload["standardized_rows"]},
+         "standardized_rows": stopped.payload["standardized_rows"],
+         "resampling_quality": stopped.payload["resampling_quality"],
+         "filter_epochs": stopped.payload["filter_epochs"]},
     ))
     summary = storage.last_finalize_summary
     assert summary is not None
     assert (summary.emg_raw_rows, summary.emg_rows) == (600_000, 150_000)
     with ZipFile(summary.zip_path) as bundle:
+        quality = json.loads(bundle.read("quality.json"))
+        assert quality["filter_epochs"] == stopped.payload["filter_epochs"]
+        audit = quality["resampling_quality"]
+        assert audit["raw_samples_received"] == 600_000
+        assert audit["standardized_samples_written"] == 150_000
+        assert audit["sample_status_counts"] == stopped.payload["resampling_quality"][
+            "sample_status_counts"
+        ]
+        assert audit["delay_calibration_ms"]["resampler_lookahead_ms"] == 24.0
+        assert audit["delay_calibration_ms"]["resampler_residual_delay_ms"] == 0.0
+        with bundle.open("emg_status.rle.csv") as stream:
+            status = decode_rle_status(io.TextIOWrapper(stream), summary.emg_rows)
+        assert hashlib.sha256(status).digest() == expected_status.digest()
+        with bundle.open("emg_quality_intervals.csv") as stream:
+            intervals = list(csv.DictReader(io.TextIOWrapper(stream)))
+        reloads = [r for r in intervals if r["interval_type"] == "filter_hot_reload"]
+        assert len(reloads) == 1
+        assert float(reloads[0]["start_s"]) == pytest.approx(1 + next_row / 500, abs=1e-6)
+        with bundle.open("emg_timing.csv") as rows:
+            assert sum(1 for _ in rows) - 1 == summary.emg_raw_rows
         for member, rate, expected in (
             ("emg_raw.csv", 2000, 600_000), ("emg.csv", 500, 150_000),
         ):

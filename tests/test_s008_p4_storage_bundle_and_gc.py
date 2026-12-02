@@ -269,6 +269,8 @@ def test_continuous_bundle_writer_dual_emg_flat_zip_and_offline_backfill(
         names = set(zf.namelist())
         assert names == {
             "emg_timing.csv",
+            "emg_quality_intervals.csv",
+            "emg_status.rle.csv",
             "alignment_anchors.csv",
             "vision_timing.csv",
             MANIFEST_FILENAME,
@@ -294,14 +296,14 @@ def test_continuous_bundle_writer_dual_emg_flat_zip_and_offline_backfill(
         files_by_stream = {fd["stream"]: fd for fd in manifest_data["files"]}
         assert set(files_by_stream.keys()) == {
             "emg", "emg_raw", "emg_timing", "hand_landmarks", "quality",
-            "alignment_anchors", "vision_timing"
+            "alignment_anchors", "vision_timing", "emg_status", "emg_quality_intervals"
         }
         assert files_by_stream["emg"]["path"] == "emg.csv"
         assert files_by_stream["emg"]["sample_rate_hz"] == 1500
-        assert files_by_stream["emg"]["signal_stage"] == "filtered"
+        assert files_by_stream["emg"]["signal_stage"] == "passthrough_filtered"
         assert files_by_stream["emg"]["rows"] == 600
         assert files_by_stream["emg_raw"]["path"] == "emg_raw.csv"
-        assert files_by_stream["emg_raw"]["signal_stage"] == "raw_unfiltered"
+        assert files_by_stream["emg_raw"]["signal_stage"] == "raw_arrival"
         assert files_by_stream["emg_raw"]["rows"] == 600
         assert files_by_stream["hand_landmarks"]["rate_hint_fps"] == 90
         assert files_by_stream["hand_landmarks"]["coord_frame"] == "mediapipe_world"
@@ -428,6 +430,8 @@ def test_discrete_bundle_writer_events_csv_alignment_and_contract(tmp_path: Path
     with zipfile.ZipFile(summary.zip_path, "r") as zf:
         assert set(zf.namelist()) == {
             "emg_timing.csv",
+            "emg_quality_intervals.csv",
+            "emg_status.rle.csv",
             "alignment_anchors.csv",
             "events_timing.csv",
             "motion_diagnostics.jsonl",
@@ -813,6 +817,8 @@ def test_spawn_p2_p3_p4_end_to_end_pipeline_session_bundle_creation(
             # Standard continuous capture has no unrequested per-frame tuning trace.
             assert set(zf.namelist()) == {
                 "emg_timing.csv",
+                "emg_quality_intervals.csv",
+                "emg_status.rle.csv",
                 "alignment_anchors.csv",
                 "vision_timing.csv",
                 MANIFEST_FILENAME,

@@ -79,6 +79,10 @@ def test_shutdown_never_takes_data_from_live_storage_and_saves_all_producer_samp
             assert quality["emg_rows_written"] == rows
             expected_quality = json.loads(json.dumps(final["quality_metrics"]))
             assert quality["emg_quality_metrics"] == expected_quality
+            for key in (
+                "standardized_samples_written", "sample_status_counts", "delay_calibration_ms",
+            ):
+                assert quality["resampling_quality"][key] == final["resampling_quality"][key]
         assert supervisor.shutdown_all() == codes  # deterministic, idempotent cleanup
         assert not mp.active_children()
     finally:

@@ -317,12 +317,17 @@ class P2EmgRuntime:
                 self.gui_accounting.record_put_drop(1)
 
     def _publish_output(self, raw: EmgBatch | None, output: EmgResampledBatch | None) -> None:
+        intervals = self._recording.resampler.take_raw_quality_intervals()
         if output is not None:
             for standard in self._recording.filter(output):
-                self._enqueue_recording(EmgRecordedPacket(raw, standard))
-                raw = None  # A mixed-epoch FIR result can require additional standard-only packets.
-        if raw is not None:
-            self._enqueue_recording(EmgRecordedPacket(raw_batch=raw))
+                self._enqueue_recording(EmgRecordedPacket(raw, standard, intervals))
+                # A mixed-epoch FIR result can require additional standard-only packets.
+                raw = None
+                intervals = ()
+        if raw is not None or intervals:
+            self._enqueue_recording(
+                EmgRecordedPacket(raw_batch=raw, raw_quality_intervals=intervals)
+            )
 
     def _process_raw_batch(self, batch: EmgBatch | None) -> EmgBatch | None:
         if batch is not None and batch.sample_count:

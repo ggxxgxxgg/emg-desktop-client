@@ -17,7 +17,7 @@ import queue
 import sqlite3
 import time
 from collections.abc import Iterator
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -153,6 +153,8 @@ class P4StorageRuntime:
         self._last_usage_report: StorageUsageReport = self._gc.inspect_usage()
         self._last_heartbeat_mono = time.monotonic()
         self._require_stop_proof = False
+        self._require_resampling_audit = False
+        self._write_error: str | None = None
         self._required_backfill = False
         self._expected_camera_id = self._config.vision.camera_id
         self._last_recovery_path: str | None = None
@@ -214,28 +216,42 @@ class P4StorageRuntime:
     def _protected_session_ids(self) -> tuple[str, ...]:
         protected = [p.name.removesuffix(".recovery")
                      for p in self._gc.data_root_dir.glob("*.recovery") if p.is_dir()]
+        protected.extend(note.parent.name.removesuffix(".partial")
+                         for note in self._gc.data_root_dir.glob("*.partial/recovery.json"))
         if self._session_id and self._writer is not None:
             protected.append(self._session_id)
         return tuple(protected)
 
-    def _preserve_failed_session(self, payload: dict[str, Any], error: str) -> None:
+    def _preserve_failed_session(self, payload: dict[str, Any], error: str) -> str:
         writer = self._writer
         if writer is None or writer.is_finalized:
-            return
-        writer.preserve_partial()
-        directory = writer.partial_dir.with_suffix(".recovery")
-        if directory.exists():
-            raise FileExistsError(f"Existing recovery material must be retained: {directory}")
-        writer.partial_dir.rename(directory)
+            return error
+        directory = writer.partial_dir
+        try:
+            writer.preserve_partial()
+        except (OSError, sqlite3.Error) as exc:
+            error += f". Recovery prefix unsealed: {exc}"
+        try:
+            recovery = directory.with_suffix(".recovery")
+            if recovery.exists():
+                raise FileExistsError(f"Recovery path already exists: {recovery}")
+            directory.rename(recovery)
+            directory = recovery
+        except OSError as exc:
+            error += f". Recovery directory rename failed: {exc}"
+        self._last_recovery_path = str(directory)
         metadata = {"session_id": self._session_id, "camera_id": self._expected_camera_id,
                     "error": error, "required_backfill": self._required_backfill,
                     "stop_payload": payload, "mode": self._collection_mode}
-        (directory / "recovery.json").write_text(
-            json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
-        )
-        self._last_recovery_path = str(directory)
+        try:
+            (directory / "recovery.json").write_text(
+                json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+            )
+        except OSError as exc:
+            error += f". Could not write recovery.json in {directory}: {exc}"
         self._writer = None
         self._session_active = False
+        return error
 
     def _build_queue_accounting_snapshot(self) -> dict[str, dict[str, Any]]:
         return {
@@ -470,11 +486,21 @@ class P4StorageRuntime:
 
         session_id = str(payload.get("session_id", "default")).strip() or "default"
         data_root_dir = Path(str(payload.get("data_root_dir", self._config.data_root_dir)))
-        if (data_root_dir / f"{session_id}.recovery").exists():
+        if ((data_root_dir / f"{session_id}.recovery").exists()
+                or (data_root_dir / f"{session_id}.partial/recovery.json").exists()):
             raise FileExistsError("Recovery material already exists for this session")
         raw_mode = str(payload.get("mode", payload.get("collection_mode", "continuous"))).lower()
         mode = "discrete" if raw_mode == "discrete" else "continuous"
-        sample_rate_hz = int(payload.get("sample_rate_hz", self._config.emg.sample_rate_hz))
+        if "config" in payload:
+            capture = AppConfig.from_dict(payload["config"]).emg
+            if payload.get("sample_rate_hz", capture.sample_rate_hz) != capture.sample_rate_hz:
+                raise ValueError("Hardware sample rate disagrees with session configuration")
+        else:
+            # Older IPC callers can override the worker's hardware rate on START.
+            capture = replace(self._config.emg, sample_rate_hz=int(
+                payload.get("sample_rate_hz", self._config.emg.sample_rate_hz)
+            ))
+            capture.validate()
         rate_hint_fps = int(payload.get("rate_hint_fps", self._config.vision.target_fps))
         self._set_data_root(data_root_dir, self._config.gc)
 
@@ -490,7 +516,8 @@ class P4StorageRuntime:
             data_root_dir=data_root_dir,
             session_id=session_id,
             mode=mode,
-            sample_rate_hz=sample_rate_hz,
+            sample_rate_hz=capture.sample_rate_hz,
+            emg_config=capture,
             rate_hint_fps=rate_hint_fps,
             producer=str(payload.get("producer", DEFAULT_PRODUCER)),
             source=str(payload.get("source", self._config.cloud.source or DEFAULT_SOURCE)),
@@ -509,7 +536,10 @@ class P4StorageRuntime:
         self._session_id = session_id
         self._collection_mode = mode
         self._session_active = True
+        self._write_error = None
+        self._last_recovery_path = None
         self._require_stop_proof = bool(payload.get("require_stop_proof", False))
+        self._require_resampling_audit = self._require_stop_proof and "config" in payload
         self._required_backfill = bool(
             payload.get("record_raw_video", self._config.vision.record_raw_video)
             and payload.get("offline_full_frame_backfill",
@@ -522,6 +552,7 @@ class P4StorageRuntime:
             raise ValueError("Storage stop refers to another session")
         self.drain_all_queues()
         expected = [
+            ("emg_batches_enqueued", self.emg_batch_accounting, self._emg_data_queue),
             ("emg_samples_enqueued", self.emg_sample_accounting, self._emg_data_queue),
             ("standardized_rows", self.standardized_accounting, self._emg_data_queue),
             ("vision_frames_enqueued", self.vision_frame_accounting, self._vision_data_queue),
@@ -549,8 +580,13 @@ class P4StorageRuntime:
             raise ValueError("Producer terminal queue counts do not match storage")
         summary: BundleFinalizeSummary | None = None
         if self._writer is not None and not self._writer.is_finalized:
+            if self._write_error is not None:
+                raise OSError(self._write_error)
             if payload.get("abort_session"):
-                self._preserve_failed_session(payload, "Session aborted; received data retained")
+                reason = "Session aborted; received data retained"
+                recovery = self._preserve_failed_session(payload, reason)
+                if recovery != reason:
+                    raise OSError(recovery)
                 return None
             if payload.get("vision_stop_success") is False:
                 raise ValueError("Vision producer failed or was cancelled")
@@ -566,6 +602,10 @@ class P4StorageRuntime:
                 ))
             ):
                 raise ValueError("Complete producer stop proof is required")
+            if self._require_resampling_audit and not isinstance(
+                payload.get("resampling_quality"), dict
+            ):
+                raise ValueError("Missing terminal EMG resampling audit")
             result_dir = payload.get("backfill_results_dir")
             recording = payload.get("video_recording") or {}
             backfill = payload.get("offline_backfill") or {}
@@ -610,6 +650,7 @@ class P4StorageRuntime:
 
             summary = self._writer.finalize(
                 emg_quality_metrics=payload.get("emg_quality_metrics"),
+                resampling_quality=payload.get("resampling_quality"),
                 filter_epochs=payload.get("filter_epochs"),
                 vision_diagnostics=payload.get("vision_diagnostics"),
                 queue_accounting=self._build_queue_accounting_snapshot(),
@@ -686,12 +727,13 @@ class P4StorageRuntime:
                     ),
                 )
             except Exception as exc:
+                error = str(exc)
                 if cmd.payload.get("session_id") in (None, self._session_id):
-                    self._preserve_failed_session(cmd.payload, str(exc))
+                    error = self._preserve_failed_session(cmd.payload, error)
                 self.emit_status(
                     StatusEventType.ERROR,
                     correlation_id=cmd.command_id,
-                    payload={"error": f"Failed to finalize P4 storage session: {exc}",
+                    payload={"error": f"Failed to finalize P4 storage session: {error}",
                              "session_id": self._session_id,
                              "recovery_path": self._last_recovery_path},
                 )
@@ -756,11 +798,10 @@ class P4StorageRuntime:
                 if self._writer is not None:
                     self._stop_and_finalize_session(cmd.payload)
             except Exception as exc:
-                self.drain_all_queues()
-                self._preserve_failed_session(cmd.payload, str(exc))
+                error = self._preserve_failed_session(cmd.payload, str(exc))
                 self.emit_status(
                     StatusEventType.ERROR, correlation_id=cmd.command_id,
-                    payload={"error": f"Shutdown save failed: {exc}",
+                    payload={"error": f"Shutdown save failed: {error}",
                              "session_id": self._session_id,
                              "recovery_path": self._last_recovery_path},
                 )
@@ -824,12 +865,23 @@ class P4StorageRuntime:
             while True:
                 self.maybe_emit_heartbeat()
 
-                if self._session_active:
+                if self._writer is not None:
                     if not self.process_pending_commands(wait_timeout_s=0.0):
                         logger.info("P4 storage worker shutting down cleanly from active session")
                         break
-                    if self._session_active:
-                        emg_n, vis_n = self.drain_and_write_once()
+                    if self._writer is not None:
+                        try:
+                            emg_n, vis_n = self.drain_and_write_once()
+                        except (OSError, sqlite3.Error, ValueError) as exc:
+                            # Keep consuming the producer queues until STOP supplies the
+                            # terminal audit. The staged prefix belongs to recovery.
+                            self._session_active = False
+                            self._write_error = str(exc)
+                            self.emit_status(StatusEventType.ERROR, payload={
+                                "session_id": self._session_id, "session_terminal": True,
+                                "error": f"Storage write failed: {exc}",
+                            })
+                            continue
                         if emg_n == 0 and vis_n == 0:
                             time.sleep(0.002)
                 else:

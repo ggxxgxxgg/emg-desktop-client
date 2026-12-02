@@ -411,12 +411,23 @@ class EmgStandardizedBatch:
         return len(self.t_stream_s)
 
 
+@dataclass(frozen=True, slots=True)
+class RawQualityInterval:
+    """Physical gap or epoch transition on the raw stream clock."""
+
+    start_s: float
+    end_s: float
+    clock_epoch: int
+    interval_type: Literal["dropout_gap", "epoch_break"]
+
+
 @dataclass(slots=True)
 class EmgRecordedPacket:
     """Independently deliver raw arrivals or standardized rows to storage."""
 
     raw_batch: EmgBatch | None = None
     standardized_batch: EmgStandardizedBatch | None = None
+    raw_quality_intervals: tuple[RawQualityInterval, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

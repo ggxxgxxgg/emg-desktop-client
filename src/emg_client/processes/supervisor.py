@@ -390,7 +390,11 @@ class ProcessSupervisor:
                 if event.event_type == StatusEventType.SESSION_STOPPED:
                     final_payloads[event.source_role] = event.payload
                 elif event.event_type == StatusEventType.SHUTTING_DOWN:
-                    final_payloads.setdefault(event.source_role, event.payload)
+                    stopped = final_payloads.get(event.source_role)
+                    if stopped is None or stopped.get("session_id") != event.payload.get(
+                        "session_id"
+                    ):
+                        final_payloads[event.source_role] = event.payload
             self._discard_queue_bytes(self._vision_gui_queue)
             if storage is None or not storage.process.is_alive():
                 self._discard_queue_bytes(self._emg_data_queue)
@@ -427,15 +431,18 @@ class ProcessSupervisor:
         if storage is not None:
             emg = final_payloads.get(ProcessRole.P2_EMG, {})
             vision = final_payloads.get(ProcessRole.P3_VISION, {})
+            same_session = (not emg or not vision
+                            or emg.get("session_id") == vision.get("session_id"))
             send_shutdown(storage, {
                 "session_id": vision.get("session_id") or emg.get("session_id"),
-                "producers_complete": emg.get("session_success", True) and all(
+                "producers_complete": same_session and emg.get("session_success", True) and all(
                     not worker.process.is_alive() and worker.process.exitcode == 0
                     for worker in producers
                 ),
                 "vision_stop_success": vision.get("session_success", None),
                 "backfill_required": vision.get("backfill_required", False),
                 "backfill_results_dir": vision.get("backfill_results_dir"),
+                "emg_batches_enqueued": (emg.get("data_accounting") or {}).get("enqueued"),
                 "emg_samples_enqueued": (emg.get("sample_accounting") or {}).get("enqueued"),
                 "standardized_rows": emg.get("standardized_rows"),
                 "vision_frames_enqueued": (vision.get("data_accounting") or {}).get("enqueued"),
@@ -443,6 +450,7 @@ class ProcessSupervisor:
                     "enqueued",
                 ),
                 "emg_quality_metrics": emg.get("quality_metrics"),
+                "resampling_quality": emg.get("resampling_quality"),
                 "filter_epochs": emg.get("filter_epochs"),
                 "vision_diagnostics": vision.get("diagnostics"),
                 "video_recording": vision.get("video_recording"),
