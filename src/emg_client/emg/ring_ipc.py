@@ -20,16 +20,18 @@ from typing import Any
 
 import numpy as np
 
-from emg_client.emg.contracts import EmgBatch
+from emg_client.emg.contracts import EmgBatch, EmgStandardizedBatch
+from emg_client.emg.quality_status import BIT_FILTER_WARMUP
 
 _HEADER = struct.Struct("<8sIIQQQI")
 _MAGIC = b"EMGWAVE1"
+_VERSION = 2
 _HEADER_BYTES = 2048
 _ROW = np.dtype([
     ("seq", "<u8"), ("host", "<i8"), ("device", "<f8"), ("tick_ms", "<f8"),
     ("tick_raw", "<i8"), ("stream", "<f8"), ("raw", "<f8", (16,)),
     ("filtered", "<f8", (16,)), ("epoch", "<u8"), ("publication", "<u8"),
-    ("warmup", "u1"), ("has_filtered", "u1"),
+    ("status_mask", "u1"), ("sample_rate_hz", "<u4"), ("has_filtered", "u1"),
 ])
 
 
@@ -80,7 +82,7 @@ class EmgWaveformShmWriter:
         lock = mp.get_context("spawn").Lock()
         shm = shared_memory.SharedMemory(create=True, size=_HEADER_BYTES + capacity * _ROW.itemsize)
         try:
-            _HEADER.pack_into(shm.buf, 0, _MAGIC, 1, capacity, 0, 0, 0, 0)
+            _HEADER.pack_into(shm.buf, 0, _MAGIC, _VERSION, capacity, 0, 0, 0, 0)
             return cls(EmgWaveformShmSpec(shm.name, capacity, lock), _owner=shm)
         except BaseException:
             shm.close()
@@ -125,33 +127,45 @@ class EmgWaveformShmWriter:
             finally:
                 self.spec.lock.release()
 
-    def _prepare_rows(self, batch: EmgBatch, skip: int, warmup_samples: int) -> int:
+    def _prepare_rows(
+        self, batch: EmgBatch | EmgStandardizedBatch, skip: int, warmup_samples: int,
+    ) -> int:
         """Prepare only the retained tail, privately and without the shared lock."""
         kept = batch.sample_count - skip
         if len(self._pending) < kept:
             self._pending = np.empty(kept, dtype=_ROW)
             self._pending_bytes = self._pending.view(np.uint8).reshape(kept, _ROW.itemsize)
         rows = self._pending[:kept]
-        rows["seq"] = np.arange(batch.seq_start + skip, batch.seq_end)
-        for field, attr in (("host", "t_host_mono_ns"), ("device", "t_device_s"),
-                            ("tick_ms", "tick_ms"), ("tick_raw", "tick_raw"),
-                            ("stream", "t_stream_s"), ("raw", "raw_uv")):
-            rows[field] = getattr(batch, attr)[skip:]
+        rows["seq"] = np.arange(batch.seq_start + skip, batch.seq_start + batch.sample_count)
+        rows["stream"] = batch.t_stream_s[skip:]
+        if isinstance(batch, EmgStandardizedBatch):
+            rows["sample_rate_hz"] = batch.sample_rate_hz
+            rows["raw"] = batch.resampled_uv[skip:]
+            rows["status_mask"] = batch.sample_status[skip:]
+            for field in ("host", "device", "tick_ms", "tick_raw"):
+                rows[field] = 0
+        else:
+            rows["sample_rate_hz"] = 0
+            rows["raw"] = batch.raw_uv[skip:]
+            for field, attr in (("host", "t_host_mono_ns"), ("device", "t_device_s"),
+                                ("tick_ms", "tick_ms"), ("tick_raw", "tick_raw")):
+                rows[field] = getattr(batch, attr)[skip:]
+            rows["status_mask"] = 0
+            rows["status_mask"][:max(0, warmup_samples - skip)] = BIT_FILTER_WARMUP
         rows["has_filtered"] = batch.filtered_uv is not None
         rows["filtered"] = 0 if batch.filtered_uv is None else batch.filtered_uv[skip:]
         rows["epoch"] = batch.clock_epoch_id
         rows["publication"] = 0  # the shared publication number is assigned under the lock
-        rows["warmup"] = 0
-        rows["warmup"][:max(0, warmup_samples - skip)] = 1
         return kept
 
-    def publish(self, batch: EmgBatch, warmup_samples: int = 0) -> bool:
+    def publish(self, batch: EmgBatch | EmgStandardizedBatch, warmup_samples: int = 0) -> bool:
         if self._closed:
             raise RuntimeError("waveform writer is closed")
         count = batch.sample_count
         if not count:
             return True
-        identity = (batch.source_kind, batch.device_id, batch.tick_unit)
+        tick_unit = batch.tick_unit if isinstance(batch, EmgBatch) else None
+        identity = (batch.source_kind, batch.device_id, tick_unit)
         if identity != self._identity:
             encoded = json.dumps(identity, ensure_ascii=False).encode("utf-8")
             if len(encoded) > _HEADER_BYTES - _HEADER.size:
@@ -181,7 +195,7 @@ class EmgWaveformShmWriter:
                     continue
                 self._row_bytes[dest:dest + length] = self._pending_bytes[offset:offset + length]
                 self._rows["publication"][dest:dest + length] = publication + 1
-            _HEADER.pack_into(self._shm.buf, 0, _MAGIC, 1, self.spec.capacity, total + count,
+            _HEADER.pack_into(self._shm.buf, 0, _MAGIC, _VERSION, self.spec.capacity, total + count,
                               floor, publication + 1, len(self._identity_bytes))
             self._reset_pending = False
             self._committed_identity = self._identity_bytes
@@ -226,7 +240,7 @@ class EmgWaveformShmReader:
         self.overwritten_samples = 0
         self.busy_reads = 0
 
-    def read(self, max_batches: int = 500) -> list[tuple[EmgBatch, int]]:
+    def read(self, max_batches: int = 500) -> list[tuple[EmgBatch | EmgStandardizedBatch, int]]:
         if self._closed:
             raise RuntimeError("waveform reader is closed")
         if max_batches <= 0:
@@ -236,7 +250,7 @@ class EmgWaveformShmReader:
             return []
         try:
             magic, version, capacity, total, floor, _, size = _HEADER.unpack_from(self._shm.buf)
-            if (magic, version, capacity) != (_MAGIC, 1, self.spec.capacity):
+            if (magic, version, capacity) != (_MAGIC, _VERSION, self.spec.capacity):
                 raise ValueError("invalid waveform header")
             start = max(self.cursor, floor, total - capacity)
             if start == total:
@@ -257,19 +271,30 @@ class EmgWaveformShmReader:
         snapshot = self._snapshot[:count]
         source, device, tick_unit = json.loads(identity)
         ends = np.r_[np.flatnonzero(np.diff(snapshot["publication"])) + 1, count]
-        result: list[tuple[EmgBatch, int]] = []
+        result: list[tuple[EmgBatch | EmgStandardizedBatch, int]] = []
         begin = 0
         for end in ends[:max_batches]:
             rows = snapshot[begin:end]
-            result.append((EmgBatch(
-                source_kind=source, device_id=device, seq_start=int(rows["seq"][0]),
-                t_host_mono_ns=rows["host"].copy(), t_device_s=rows["device"].copy(),
-                raw_uv=rows["raw"].copy(), tick_ms=rows["tick_ms"].copy(),
-                filtered_uv=rows["filtered"].copy() if rows["has_filtered"][0] else None,
-                tick_raw=rows["tick_raw"].copy(), tick_unit=tick_unit,
-                clock_epoch_id=int(rows["epoch"][0]), t_stream_s=rows["stream"].copy(),
-                _trusted=True,
-            ), int(np.count_nonzero(rows["warmup"]))))
+            seq_start = int(rows["seq"][0])
+            epoch = int(rows["epoch"][0])
+            values = rows["raw"].copy()
+            filtered = rows["filtered"].copy() if rows["has_filtered"][0] else None
+            times = rows["stream"].copy()
+            if tick_unit is None:
+                batch = EmgStandardizedBatch(
+                    source, device, seq_start, epoch, int(rows["sample_rate_hz"][0]),
+                    times, values, filtered, rows["status_mask"].copy(),
+                )
+            else:
+                batch = EmgBatch(
+                    source_kind=source, device_id=device, seq_start=seq_start,
+                    t_host_mono_ns=rows["host"].copy(), t_device_s=rows["device"].copy(),
+                    raw_uv=values, tick_ms=rows["tick_ms"].copy(), filtered_uv=filtered,
+                    tick_raw=rows["tick_raw"].copy(), tick_unit=tick_unit,
+                    clock_epoch_id=epoch, t_stream_s=times, _trusted=True,
+                )
+            warmup = int(np.count_nonzero(rows["status_mask"] & BIT_FILTER_WARMUP))
+            result.append((batch, warmup))
             begin = int(end)
         self.overwritten_samples += start - self.cursor
         self.consumed_samples += begin

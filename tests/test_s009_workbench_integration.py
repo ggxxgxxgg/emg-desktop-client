@@ -81,8 +81,14 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
             assert manifest["mode"] == "discrete"
             assert manifest["subject_id"] == "S009-Mock"
             assert manifest["hand_side"] == "left"
-            assert manifest["sample_rate_hz"] == 1500
-            assert len(bundle.read("emg_raw.csv").splitlines()) > 2
+            streams = {f["stream"]: f for f in manifest["files"]}
+            assert manifest["sample_rate_hz"] == streams["emg"]["sample_rate_hz"] == 500
+            assert streams["emg_raw"]["sample_rate_hz"] == 1500
+            for key in ("emg", "emg_raw", "emg_timing"):
+                descriptor = streams[key]
+                assert descriptor["rows"] == len(bundle.read(descriptor["path"]).splitlines()) - 1
+            assert streams["emg_raw"]["rows"] == streams["emg_timing"]["rows"]
+            assert streams["emg_raw"]["rows"] > streams["emg"]["rows"] > 0
             assert "events.csv" in bundle.namelist()
         snapshots = [
             status.payload.get("discrete_snapshot", {})

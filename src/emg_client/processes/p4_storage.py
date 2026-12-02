@@ -1,6 +1,6 @@
 """Independent P4 output merger, constant-memory bundle writer, and GC runtime (REQ-006).
 
-Consumes `EmgBatch` items from P2 (`emg_data_queue`) and `HandLandmarkFrame` /
+Consumes dual-stream EMG packets from P2 (`emg_data_queue`) and `HandLandmarkFrame` /
 `DiscreteGestureEvent` items from P3 (`vision_data_queue` / `discrete_event_queue`),
 registers `(t_host_mono_ns, t_device_s)` time anchors into `EmgTimeAnchorBuffer`,
 streams dual-EMG (`emg.csv` filtered + `emg_raw.csv` raw µV) and aligned vision/event rows
@@ -32,7 +32,7 @@ from emg_client.contracts.ipc import (
     StatusEvent,
     StatusEventType,
 )
-from emg_client.emg.contracts import EmgBatch
+from emg_client.emg.contracts import EmgBatch, EmgRecordedPacket
 from emg_client.logging_setup import configure_process_logging
 from emg_client.platform_adapters.registry import get_platform_bundle
 from emg_client.storage.bundle_writer import (
@@ -139,6 +139,7 @@ class P4StorageRuntime:
         self.status_accounting = QueueAccounting(queue_name="P4-STORAGE->P1.status")
         self.emg_batch_accounting = QueueAccounting(queue_name="P4.emg_batches")
         self.emg_sample_accounting = QueueAccounting(queue_name="P4.emg_samples")
+        self.standardized_accounting = QueueAccounting(queue_name="P4.standardized_rows")
         self.vision_frame_accounting = QueueAccounting(queue_name="P4.vision_frames")
         self.vision_tracked_accounting = QueueAccounting(queue_name="P4.tracked_landmarks")
         self.discrete_event_accounting = QueueAccounting(queue_name="P4.discrete_events")
@@ -241,6 +242,7 @@ class P4StorageRuntime:
             "status_accounting": asdict(self.status_accounting),
             "emg_batch_accounting": asdict(self.emg_batch_accounting),
             "emg_sample_accounting": asdict(self.emg_sample_accounting),
+            "standardized_accounting": asdict(self.standardized_accounting),
             "vision_frame_accounting": asdict(self.vision_frame_accounting),
             "vision_tracked_accounting": asdict(self.vision_tracked_accounting),
             "discrete_event_accounting": asdict(self.discrete_event_accounting),
@@ -306,27 +308,31 @@ class P4StorageRuntime:
             self.status_accounting.drop_overflow += 1
         return event
 
-    def ingest_emg_batch(self, batch: EmgBatch) -> int:
-        """Consume a single `EmgBatch`, record time anchors, and stream to active bundle writer."""
-        n = batch.sample_count
+    def ingest_emg_batch(self, batch: EmgBatch | EmgRecordedPacket) -> int:
+        """Account independently for arrivals and standardized rows on the P2 queue."""
+        if isinstance(batch, EmgRecordedPacket):
+            raw, standardized = batch.raw_batch, batch.standardized_batch
+            output_count = standardized.sample_count if standardized is not None else 0
+        else:
+            raw = batch
+            output_count = batch.sample_count
+        raw_count = raw.sample_count if raw is not None else 0
         self.emg_batch_accounting.record_put_success(1)
         self.emg_batch_accounting.record_get(1)
-        self.emg_sample_accounting.record_put_success(n)
-        self.emg_sample_accounting.record_get(n)
-
-        if n > 0:
-            self._time_aligner.record_anchor(
-                int(batch.t_host_mono_ns[0]),
-                float(batch.t_stream_s[0]),
-            )
-            if n > 1 and int(batch.t_host_mono_ns[-1]) != int(batch.t_host_mono_ns[0]):
-                self._time_aligner.record_anchor(
-                    int(batch.t_host_mono_ns[-1]),
-                    float(batch.t_stream_s[-1]),
-                )
+        self.emg_sample_accounting.record_put_success(raw_count)
+        self.emg_sample_accounting.record_get(raw_count)
+        self.standardized_accounting.record_put_success(output_count)
+        self.standardized_accounting.record_get(output_count)
 
         if self._session_active and self._writer is not None and not self._writer.is_finalized:
+            # The writer updates both the shared live aligner and its on-disk anchor spool.
             return self._writer.write_emg_batch(batch)
+        if raw is not None and raw_count:
+            self._time_aligner.record_anchor(int(raw.t_host_mono_ns[0]), float(raw.t_stream_s[0]))
+            if raw.t_host_mono_ns[-1] != raw.t_host_mono_ns[0]:
+                self._time_aligner.record_anchor(
+                    int(raw.t_host_mono_ns[-1]), float(raw.t_stream_s[-1]),
+                )
         return 0
 
     def ingest_vision_item(self, item: Any) -> bool:
@@ -383,7 +389,7 @@ class P4StorageRuntime:
                     batch = self._emg_data_queue.get_nowait()
                 except queue.Empty:
                     break
-                if isinstance(batch, EmgBatch):
+                if isinstance(batch, (EmgBatch, EmgRecordedPacket)):
                     self.ingest_emg_batch(batch)
                     emg_drained += 1
 
@@ -420,7 +426,7 @@ class P4StorageRuntime:
                     batch = self._emg_data_queue.get_nowait()
                 except queue.Empty:
                     break
-                if isinstance(batch, EmgBatch):
+                if isinstance(batch, (EmgBatch, EmgRecordedPacket)):
                     self.ingest_emg_batch(batch)
                     emg_drained += 1
 
@@ -517,6 +523,7 @@ class P4StorageRuntime:
         self.drain_all_queues()
         expected = [
             ("emg_samples_enqueued", self.emg_sample_accounting, self._emg_data_queue),
+            ("standardized_rows", self.standardized_accounting, self._emg_data_queue),
             ("vision_frames_enqueued", self.vision_frame_accounting, self._vision_data_queue),
         ]
         deadline = time.monotonic() + 3.0
@@ -553,6 +560,10 @@ class P4StorageRuntime:
                 payload.get("session_id") != self._session_id
                 or payload.get("vision_stop_success") is not True
                 or payload.get("producers_complete") is not True
+                or (self._emg_data_queue is not None and (
+                    payload.get("emg_samples_enqueued") is None
+                    or payload.get("standardized_rows") is None
+                ))
             ):
                 raise ValueError("Complete producer stop proof is required")
             result_dir = payload.get("backfill_results_dir")

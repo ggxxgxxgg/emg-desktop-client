@@ -25,7 +25,7 @@ from typing import Any, BinaryIO, TextIO
 
 import numpy as np
 
-from emg_client.emg.contracts import BleConstants, EmgBatch
+from emg_client.emg.contracts import BleConstants, EmgBatch, EmgRecordedPacket
 from emg_client.storage.final_alignment import TIMING_COLUMNS, FinalAlignmentSpool, StagedFrame
 from emg_client.vision.contracts import (
     HAND_LANDMARK_COUNT,
@@ -345,6 +345,7 @@ class SessionBundleWriter:
         self._data_root_dir = Path(data_root_dir)
         self._session_id = clean_session_id
         self._mode = clean_mode
+        self._raw_sample_rate_hz = int(sample_rate_hz)
         self._sample_rate_hz = int(sample_rate_hz)
         self._rate_hint_fps = int(rate_hint_fps)
         self._producer = str(producer).strip() or DEFAULT_PRODUCER
@@ -393,7 +394,7 @@ class SessionBundleWriter:
         self._raw_rows = np.empty((self._buffer_rows, len(EMG_CSV_COLUMNS)), dtype=np.float64)
         self._filtered_rows = np.empty_like(self._raw_rows)
         self._pending_emg_rows = 0
-        self._filtered_pending = False
+        self._pending_raw_rows = 0
         self._pending_timing_blocks: list[str] = []
         self._emg_write_incomplete = False
 
@@ -462,7 +463,7 @@ class SessionBundleWriter:
 
     @property
     def emg_raw_rows_written(self) -> int:
-        return self._emg_raw_rows_written + self._pending_emg_rows
+        return self._emg_raw_rows_written + self._pending_raw_rows
 
     @property
     def hand_landmark_rows_written(self) -> int:
@@ -523,15 +524,43 @@ class SessionBundleWriter:
         if not self._started:
             self.start()
 
-    def write_emg_batch(self, batch: EmgBatch) -> int:
-        """Buffer an `EmgBatch` into both `emg.csv` (filtered) and `emg_raw.csv` (raw µV)."""
+    def write_emg_batch(self, batch: EmgBatch | EmgRecordedPacket) -> int:
+        """Stage raw arrivals and standardized output on their respective timelines.
+
+        A legacy EmgBatch supplies both streams at the hardware rate. The return
+        value counts raw arrivals, including zero for a standardized-only tail.
+        """
         self._ensure_started()
         if self._emg_write_incomplete:
             raise OSError("An incomplete EMG write requires session recovery")
-        n = batch.sample_count
-        if n == 0:
-            return 0
 
+        if isinstance(batch, EmgRecordedPacket):
+            raw = batch.raw_batch
+            standardized = batch.standardized_batch
+            times = values = None
+            if standardized is not None:
+                self._sample_rate_hz = standardized.sample_rate_hz
+                times = standardized.t_stream_s
+                values = standardized.filtered_uv
+                if values is None:
+                    values = standardized.resampled_uv
+        else:
+            raw = batch
+            times = batch.t_stream_s
+            values = batch.filtered_uv if batch.filtered_uv is not None else batch.raw_uv
+
+        try:
+            if raw is not None and raw.sample_count:
+                self._record_raw_anchors(raw)
+            self._buffer_emg_rows(raw, times, values)
+        except OSError:
+            # A failed ingest may have committed a prefix of either input.
+            self._emg_write_incomplete = True
+            raise
+        return raw.sample_count if raw is not None else 0
+
+    def _record_raw_anchors(self, batch: EmgBatch) -> None:
+        n = batch.sample_count
         self._source_kind = batch.source_kind
         self._device_id = batch.device_id
         self._emg_batches_written += 1
@@ -557,14 +586,6 @@ class SessionBundleWriter:
         if n > 1 and int(t_host[-1]) != int(t_host[0]):
             self._time_aligner.record_anchor(int(t_host[-1]), float(t_dev[-1]))
 
-        try:
-            self._buffer_emg_batch(batch)
-        except OSError:
-            # An ingest failure can occur after committing only part of the incoming batch.
-            self._emg_write_incomplete = True
-            raise
-        return n
-
     @staticmethod
     def _anchor_changes(hosts: np.ndarray) -> Iterable[int]:
         for start in range(1, len(hosts), _CSV_BLOCK_ROWS):
@@ -572,33 +593,40 @@ class SessionBundleWriter:
             offsets = np.flatnonzero(hosts[start:end] != hosts[start - 1:end - 1])
             yield from (start + offset for offset in offsets.tolist())
 
-    def _buffer_emg_batch(self, batch: EmgBatch) -> None:
-        assert self._alignment is not None
-        n = batch.sample_count
-        filtered_uv = batch.filtered_uv if batch.filtered_uv is not None else batch.raw_uv
-        consumed = 0
-        flushed = False
-        while consumed < n:
-            start = self._pending_emg_rows
-            count = min(n - consumed, self._buffer_rows - start)
-            end = start + count
-            source = slice(consumed, consumed + count)
-            self._raw_rows[start:end, 0] = batch.t_stream_s[source]
-            self._raw_rows[start:end, 1:] = batch.raw_uv[source]
-            self._filtered_rows[start:end, 0] = batch.t_stream_s[source]
-            self._filtered_rows[start:end, 1:] = filtered_uv[source]
-            self._stage_emg_timing(batch, consumed, consumed + count)
-            self._filtered_pending |= batch.filtered_uv is not None
-            self._pending_emg_rows = end
-            consumed += count
-            if end == self._buffer_rows:
+    def _buffer_emg_rows(
+        self,
+        raw: EmgBatch | None,
+        times: np.ndarray | None,
+        values: np.ndarray | None,
+    ) -> None:
+        raw_total = raw.sample_count if raw is not None else 0
+        output_total = len(times) if times is not None else 0
+        raw_pos = output_pos = 0
+        while raw_pos < raw_total or output_pos < output_total:
+            if raw_pos < raw_total:
+                assert raw is not None
+                start = self._pending_raw_rows
+                count = min(raw_total - raw_pos, self._buffer_rows - start)
+                src = slice(raw_pos, raw_pos + count)
+                self._raw_rows[start:start + count, 0] = raw.t_stream_s[src]
+                self._raw_rows[start:start + count, 1:] = raw.raw_uv[src]
+                self._stage_emg_timing(raw, raw_pos, raw_pos + count)
+                self._pending_raw_rows += count
+                raw_pos += count
+            if output_pos < output_total:
+                assert times is not None and values is not None
+                start = self._pending_emg_rows
+                count = min(output_total - output_pos, self._buffer_rows - start)
+                src = slice(output_pos, output_pos + count)
+                self._filtered_rows[start:start + count, 0] = times[src]
+                self._filtered_rows[start:start + count, 1:] = values[src]
+                self._pending_emg_rows += count
+                output_pos += count
+            if max(self._pending_raw_rows, self._pending_emg_rows) == self._buffer_rows:
                 self._flush_emg_buffers()
-                flushed = True
-        if flushed:
-            self._flush_emg_buffers()
-            self._alignment.flush()
-        else:
-            self.maybe_flush()
+                assert self._alignment is not None
+                self._alignment.flush()
+        self.maybe_flush()
 
     def _stage_emg_timing(self, batch: EmgBatch, start: int, end: int) -> None:
         # Epoch and unit are constant within a batch. Escape literal percent signs
@@ -764,14 +792,15 @@ class SessionBundleWriter:
         return self._hand_rows_written
 
     def _flush_emg_buffers(self) -> None:
-        if not self._pending_emg_rows or self._emg_write_incomplete:
+        if self._emg_write_incomplete or not (self._pending_raw_rows or self._pending_emg_rows):
             return
         filtered, raw, timing = self._emg_filtered_fh, self._emg_raw_fh, self._emg_timing_fh
         assert filtered is not None and raw is not None and timing is not None
         streams = (filtered, raw, timing)
         offsets = [stream.tell() for stream in streams]
         try:
-            self._write_waveform_blocks(filtered, raw)
+            self._write_waveform_blocks(filtered, self._filtered_rows, self._pending_emg_rows)
+            self._write_waveform_blocks(raw, self._raw_rows, self._pending_raw_rows)
             timing.write("".join(self._pending_timing_blocks))
             for stream in streams:
                 stream.flush()
@@ -787,30 +816,24 @@ class SessionBundleWriter:
             raise
 
         self._emg_rows_written += self._pending_emg_rows
-        self._emg_raw_rows_written += self._pending_emg_rows
+        self._emg_raw_rows_written += self._pending_raw_rows
         self._discard_emg_buffers()
         self._last_flush_mono = time.monotonic()
 
     def _discard_emg_buffers(self) -> None:
         self._pending_emg_rows = 0
-        self._filtered_pending = False
+        self._pending_raw_rows = 0
         self._pending_timing_blocks.clear()
 
-    def _write_waveform_blocks(self, filtered: TextIO, raw: TextIO) -> None:
-        for start in range(0, self._pending_emg_rows, _CSV_BLOCK_ROWS):
-            end = min(start + _CSV_BLOCK_ROWS, self._pending_emg_rows)
+    @staticmethod
+    def _write_waveform_blocks(stream: TextIO, rows: np.ndarray, count: int) -> None:
+        for start in range(0, count, _CSV_BLOCK_ROWS):
+            end = min(start + _CSV_BLOCK_ROWS, count)
             block_format = (
                 _EMG_BLOCK_FORMAT if end - start == _CSV_BLOCK_ROWS
                 else _EMG_ROW_FORMAT * (end - start)
             )
-            raw_block = block_format % tuple(self._raw_rows[start:end].ravel().tolist())
-            filtered_block = raw_block
-            if self._filtered_pending:
-                filtered_block = block_format % tuple(
-                    self._filtered_rows[start:end].ravel().tolist()
-                )
-            filtered.write(filtered_block)
-            raw.write(raw_block)
+            stream.write(block_format % tuple(rows[start:end].ravel().tolist()))
 
     def _flush_hand_buffer(self) -> None:
         if not self._pending_hand_rows:
@@ -874,8 +897,8 @@ class SessionBundleWriter:
         metrics: dict[str, Any] = dict(provided_metrics) if provided_metrics else {}
         metrics.setdefault("source_kind", self._source_kind)
         metrics.setdefault("device_id", self._device_id)
-        metrics.setdefault("nominal_sample_rate_hz", self._sample_rate_hz)
-        metrics.setdefault("valid_samples", self._emg_rows_written)
+        metrics.setdefault("nominal_sample_rate_hz", self._raw_sample_rate_hz)
+        metrics.setdefault("valid_samples", self._emg_raw_rows_written)
         metrics.setdefault("valid_packets", self._emg_batches_written)
         if "effective_hz" not in metrics or not metrics["effective_hz"]:
             eff_hz = 0.0
@@ -883,18 +906,18 @@ class SessionBundleWriter:
                 self._first_emg_ts is not None
                 and self._last_emg_ts is not None
                 and self._last_emg_ts > self._first_emg_ts
-                and self._emg_rows_written > 1
+                and self._emg_raw_rows_written > 1
             ):
-                eff_hz = (self._emg_rows_written - 1) / (self._last_emg_ts - self._first_emg_ts)
+                eff_hz = (self._emg_raw_rows_written - 1) / (self._last_emg_ts - self._first_emg_ts)
             elif (
                 self._first_emg_host_ns is not None
                 and self._last_emg_host_ns is not None
                 and self._last_emg_host_ns > self._first_emg_host_ns
-                and self._emg_rows_written > 1
+                and self._emg_raw_rows_written > 1
             ):
                 span_s = (self._last_emg_host_ns - self._first_emg_host_ns) / 1_000_000_000.0
                 if span_s > 0.0:
-                    eff_hz = (self._emg_rows_written - 1) / span_s
+                    eff_hz = (self._emg_raw_rows_written - 1) / span_s
             metrics["effective_hz"] = round(eff_hz, 3)
         return metrics
 
@@ -994,7 +1017,7 @@ class SessionBundleWriter:
             BundleFileDescriptor(
                 stream="emg_raw",
                 path=SIDECAR_RAW_EMG_FILENAME,
-                sample_rate_hz=self._sample_rate_hz,
+                sample_rate_hz=self._raw_sample_rate_hz,
                 channel_layout=f"emg_ch0..{EMG_CHANNEL_COUNT - 1}",
                 signal_stage="raw_unfiltered",
                 columns=list(EMG_CSV_COLUMNS),
@@ -1004,7 +1027,7 @@ class SessionBundleWriter:
 
         descriptors.append(BundleFileDescriptor(
             stream="emg_timing", path=EMG_TIMING_FILENAME, columns=list(EMG_TIMING_COLUMNS),
-            rows=self._emg_rows_written,
+            rows=self._emg_raw_rows_written,
         ))
 
         if self._mode == "continuous":

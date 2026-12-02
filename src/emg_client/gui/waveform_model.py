@@ -13,7 +13,8 @@ from collections.abc import Iterator, Sequence
 import numpy as np
 from PySide6.QtCore import QObject, QThread, Signal
 
-from emg_client.emg.contracts import BleConstants, EmgBatch
+from emg_client.emg.contracts import BleConstants, EmgBatch, EmgStandardizedBatch
+from emg_client.emg.quality_status import BIT_FILTER_WARMUP
 
 Envelope = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
 
@@ -49,12 +50,13 @@ class EmgRingBufferModel(QObject):
         self.filtered = np.full_like(self.raw, np.nan)
         self.seq = np.full(capacity, -1, dtype=np.int64)
         self.break_before = np.zeros(capacity, dtype=bool)
+        self.sample_status = np.zeros(capacity, dtype=np.uint8)
         self.warmup = np.zeros(capacity, dtype=bool)
 
     @property
     def nbytes(self) -> int:
         return sum(a.nbytes for a in (
-            self.raw, self.filtered, self.seq, self.break_before, self.warmup,
+            self.raw, self.filtered, self.seq, self.break_before, self.warmup, self.sample_status,
         ))
 
     def _require_writer(self) -> None:
@@ -82,12 +84,20 @@ class EmgRingBufferModel(QObject):
         """Compatibility/inspection helper; the renderer uses spans instead."""
         return (self.head - self.count + np.arange(self.count)) % self.capacity
 
-    def append_batch(self, batch: EmgBatch, *, warmup_samples: int = 0) -> None:
+    def append_batch(
+        self, batch: EmgBatch | EmgStandardizedBatch, *, warmup_samples: int = 0,
+    ) -> None:
         self._require_writer()
-        if not isinstance(batch, EmgBatch):
-            raise TypeError("batch must be an EmgBatch")
-        if batch.raw_uv.shape[1] != self.channels:
-            raise ValueError(f"expected {self.channels} channels, got {batch.raw_uv.shape[1]}")
+        if isinstance(batch, EmgStandardizedBatch):
+            values = batch.resampled_uv
+            if self.sample_rate_hz != batch.sample_rate_hz:
+                self.set_sample_rate(batch.sample_rate_hz)
+        elif isinstance(batch, EmgBatch):
+            values = batch.raw_uv
+        else:
+            raise TypeError("batch must be an EmgBatch or EmgStandardizedBatch")
+        if values.shape[1] != self.channels:
+            raise ValueError(f"expected {self.channels} channels, got {values.shape[1]}")
         original_size = batch.sample_count
         if not original_size:
             return
@@ -106,15 +116,19 @@ class EmgRingBufferModel(QObject):
                 continue
             target = slice(dest, dest + length)
             source = slice(trim + offset, trim + offset + length)
-            self.raw[target] = batch.raw_uv[source]
+            self.raw[target] = values[source]
             self.filtered[target] = (
                 np.nan if batch.filtered_uv is None else batch.filtered_uv[source]
             )
             self.seq[target] = np.arange(first_seq + offset, first_seq + offset + length)
             self.break_before[target] = False
-            self.warmup[target] = False
-            warm_length = min(length, max(0, warm_count - offset))
-            self.warmup[dest:dest + warm_length] = True
+            if isinstance(batch, EmgStandardizedBatch):
+                self.sample_status[target] = batch.sample_status[source]
+            else:
+                self.sample_status[target] = 0
+                warm_length = min(length, max(0, warm_count - offset))
+                self.sample_status[dest:dest + warm_length] = BIT_FILTER_WARMUP
+            self.warmup[target] = self.sample_status[target] & BIT_FILTER_WARMUP
         self.break_before[self.head] = gap
         self.head = (self.head + size) % self.capacity
         self.count = min(self.capacity, self.count + size)
@@ -137,11 +151,15 @@ class EmgRingBufferModel(QObject):
         capacity = max(1, round(self.sample_rate_hz * self.history_seconds))
         if capacity != self.capacity:
             keep = min(self.count, capacity)
-            old_arrays = (self.raw, self.filtered, self.seq, self.break_before, self.warmup)
+            old_arrays = (
+                self.raw, self.filtered, self.seq, self.break_before, self.warmup,
+                self.sample_status,
+            )
             spans = list(self.spans(self.count - keep, self.count))
             self._allocate(capacity)
             for old, new in zip(old_arrays, (
                 self.raw, self.filtered, self.seq, self.break_before, self.warmup,
+                self.sample_status,
             ), strict=True):
                 for source, offset in spans:
                     new[offset:offset + source.stop - source.start] = old[source]

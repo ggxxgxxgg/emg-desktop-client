@@ -87,7 +87,7 @@ class EmgProcessingPanel(CollapsibleSectionCard):
     def _set_limits(self) -> None:
         notch = self.notch.currentData()
         hz = self.notch_freq.currentData()
-        limit = self.config.sample_rate_hz / 2 - 5.0
+        limit = self.config.effective_sample_rate_hz / 2 - 5.0
         min_high = min(hz, limit) if notch == "comb" else 0.2
         if self.lowcut.value() >= limit:
             self.lowcut.set_range(0.1, limit - 0.1)
@@ -111,6 +111,6 @@ class EmgProcessingPanel(CollapsibleSectionCard):
         cfg.rectify_mode = self.rectify.currentData()
         cfg.enable_rectify = cfg.rectify_mode != "none"
         cfg.enable_normalize = self.normalize.isChecked()
-        pipeline = EmgPipelineConfig.from_emg_config(cfg)
+        pipeline = EmgPipelineConfig.from_emg_config(cfg, effective_rate=True)
         self.summary.set_status("归一化" if cfg.enable_normalize else "µV 滤波", "neutral")
         self.update_requested.emit({"pipeline_config": pipeline.to_dict()})

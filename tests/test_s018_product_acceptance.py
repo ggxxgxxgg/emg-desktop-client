@@ -74,6 +74,8 @@ def test_mock_cli_four_process_bundles_and_read_only_review(tmp_path):
     ]
     for artifact in report["artifacts"]:
         assert all(artifact["checks"].values())
+        assert 0 < artifact["csv_rows"]["emg.csv"] < artifact["csv_rows"]["emg_raw.csv"]
+        assert artifact["csv_rows"]["emg_timing.csv"] == artifact["csv_rows"]["emg_raw.csv"]
         assert artifact["quality"]["source_kind"] == "mock"
         assert artifact["quality"]["emg_quality_metrics"]["tick_unit"] == "us"
         if artifact["manifest"]["mode"] == "discrete":
@@ -84,6 +86,7 @@ def test_mock_cli_four_process_bundles_and_read_only_review(tmp_path):
     assert len(product_phases) == 3
     for phase in product_phases:
         assert phase["p2_enqueued_delta"] == phase["p4_consumed_delta"] > 0
+        assert phase["p2_standardized_delta"] == phase["p4_standardized_delta"] > 0
         if sys.platform.startswith("linux"):
             assert phase["p2_start"]["bluez_adapter"] == "hci1"
     assert report["cleanup"]["workers"] == {"P2-EMG": 0, "P3-VISION": 0, "P4-STORAGE": 0}

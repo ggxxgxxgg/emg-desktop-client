@@ -16,9 +16,10 @@ from emg_client.config.models import AppConfig
 from emg_client.contracts.ipc import ControlCommand, ControlCommandType, ProcessRole
 from emg_client.emg import ring_ipc
 from emg_client.emg.batching import EmgMicroBatcher
-from emg_client.emg.contracts import EmgBatch
+from emg_client.emg.contracts import EmgBatch, EmgStandardizedBatch
 from emg_client.emg.filter_config import EmgPipelineConfig
 from emg_client.emg.pipeline import EmgPipeline
+from emg_client.emg.quality_status import BIT_FILTER_WARMUP
 from emg_client.emg.ring_ipc import EmgWaveformShmReader, EmgWaveformShmWriter
 from emg_client.processes.p2_emg import P2EmgRuntime
 from emg_client.processes.supervisor import ProcessSupervisor
@@ -116,6 +117,47 @@ def test_ring_writer_and_reader_never_wait_on_other_side(shm):
     writer.publish(_batch(10))
     assert reader.read()[0][0].seq_start == 10
     assert writer.produced_samples == writer.published_samples + writer.contention_dropped_samples
+
+
+def test_standardized_ring_wrap_exact_masks_and_waveform_history(shm):
+    from emg_client.gui.waveform_model import EmgRingBufferModel
+
+    _, writer, reader = shm
+    raw = _batch(0, 24)
+    source = EmgStandardizedBatch(
+        "mock", "mock:ipc", 0, 3, 500, 2.3 + np.arange(24) / 500, raw.raw_uv,
+        raw.filtered_uv, (np.arange(24, dtype=np.uint8) * 23) % 128,
+    )
+    assert writer.publish(source)
+    (shown, warmup), = reader.read()
+    assert shown.seq_start == 8
+    assert shown.clock_epoch_id == 3
+    assert shown.sample_rate_hz == 500
+    assert reader.overwritten_samples == 8
+    assert warmup == np.count_nonzero(source.sample_status[8:] & BIT_FILTER_WARMUP)
+    for field in ("sample_status", "t_stream_s", "resampled_uv", "filtered_uv"):
+        np.testing.assert_array_equal(getattr(shown, field), getattr(source, field)[8:])
+
+    model = EmgRingBufferModel(history_seconds=.02)
+    model.append_batch(shown, warmup_samples=warmup)
+    assert model.sample_rate_hz == 500 and model.capacity == 10
+    kept = model.ordered_indices()
+    np.testing.assert_array_equal(model.sample_status[kept], source.sample_status[-10:])
+    expected_warmup = (source.sample_status[-10:] & BIT_FILTER_WARMUP) != 0
+    np.testing.assert_array_equal(model.warmup[kept], expected_warmup)
+    np.testing.assert_array_equal(model.raw[kept], source.resampled_uv[-10:])
+    np.testing.assert_array_equal(model.filtered[kept], source.filtered_uv[-10:])
+
+    with writer.spec.lock:
+        writer.reset()
+        assert not writer.publish(source)
+    next_session = replace(source, seq_start=0, clock_epoch_id=0, sample_rate_hz=1000)
+    assert writer.publish(next_session)
+    (restarted, _), = reader.read()
+    assert restarted.sample_rate_hz == 1000 and restarted.clock_epoch_id == 0
+    assert reader.cursor == writer.published_samples == 48
+    assert writer.contention_dropped_samples == 24
+    np.testing.assert_array_equal(shown.sample_status, source.sample_status[-16:])
 
 
 def test_only_owner_unlinks_and_attach_survives_writer_close(shm):
@@ -253,6 +295,7 @@ def _runtime(*, spec=None, config=None):
     data, status = queue.Queue(), queue.Queue()
     cfg = config or AppConfig()
     cfg.emg.sample_rate_hz = 2000
+    cfg.emg.resampler = replace(cfg.emg.resampler, enabled=False)
     runtime = P2EmgRuntime(cfg, queue.Queue(), status, emg_data_queue=data,
                            emg_waveform_spec=spec, micro_batch_seconds=.02,
                            realtime_mock_pacing=False)
@@ -269,19 +312,25 @@ def test_runtime_config_stop_shutdown_flush_and_warmup(shm):
         runtime.handle_command(_command(ControlCommandType.UPDATE_CONFIG, {
             "pipeline_config": {"rectify_mode": "full_wave"},
         }))
-        assert data.get_nowait().sample_count == 10
-        assert reader.read()[0][1] == 10
+        packet = data.get_nowait()
+        assert packet.raw_batch.sample_count == packet.standardized_batch.sample_count == 10
+        shown, warm = reader.read()[0]
+        assert shown.sample_rate_hz == packet.standardized_batch.sample_rate_hz == 2000
+        np.testing.assert_array_equal(shown.sample_status, packet.standardized_batch.sample_status)
+        np.testing.assert_array_equal(shown.filtered_uv, packet.standardized_batch.filtered_uv)
+        assert warm == 10
         assert runtime.pipeline.latest_epoch.sample_seq_at_change == 10
         runtime.acquire_and_process_once(0)
         runtime.handle_command(_command(ControlCommandType.STOP_SESSION))
-        tail = data.get_nowait()
+        tail = data.get_nowait().standardized_batch
         assert tail.seq_start == 10 and tail.sample_count == 10
         assert np.all(tail.filtered_uv >= 0)
         assert reader.read()[0][1] == 10
         runtime.handle_command(_command(ControlCommandType.START_SESSION, {"reset_pipeline": True}))
         runtime.acquire_and_process_once(0)
         runtime.handle_command(_command(ControlCommandType.SHUTDOWN))
-        assert data.get_nowait().seq_start == 20
+        assert data.get_nowait().standardized_batch.seq_start == 0
+        assert runtime.pipeline.latest_epoch.sample_seq_at_change == 0
         assert reader.read()[0][1] == 10
         assert data.empty()
         assert runtime.sample_accounting.produced == 30
@@ -300,7 +349,9 @@ def test_gui_contention_does_not_drop_recording(shm):
         assert runtime.sample_accounting.enqueued == 40
         assert runtime.sample_accounting.drop_overflow == 0
         assert runtime.gui_accounting.drop_overflow >= 1
-        assert sum(data.get_nowait().sample_count for _ in range(data.qsize())) == 40
+        packets = [data.get_nowait() for _ in range(data.qsize())]
+        assert sum(p.raw_batch.sample_count for p in packets) == 40
+        assert sum(p.standardized_batch.sample_count for p in packets) == 40
         assert runtime.build_telemetry_payload()["waveform_transport"][
             "contention_dropped_samples"] == 40
     finally:
@@ -309,7 +360,18 @@ def test_gui_contention_does_not_drop_recording(shm):
 
 def test_micro_window_5min_2000hz_equivalent_no_loss():
     runtime, data, _ = _runtime()
-    consumed = batches = 0
+    consumed = standardized = batches = 0
+
+    def drain():
+        nonlocal consumed, standardized, batches
+        while not data.empty():
+            packet = data.get_nowait()
+            assert packet.raw_batch.seq_start == consumed
+            assert packet.standardized_batch.seq_start == standardized
+            consumed += packet.raw_batch.sample_count
+            standardized += packet.standardized_batch.sample_count
+            batches += 1
+
     for i in range(60_000):
         runtime.process_pending_commands()  # polling must not flush each tiny packet
         runtime.acquire_and_process_once(0)
@@ -318,20 +380,12 @@ def test_micro_window_5min_2000hz_equivalent_no_loss():
                 "pipeline_config": {"rectify_mode": "full_wave"},
             }))
             assert runtime.pipeline.latest_epoch.sample_seq_at_change == 300_020
-        while not data.empty():
-            batch = data.get_nowait()
-            assert batch.seq_start == consumed
-            consumed += batch.sample_count
-            batches += 1
+        drain()
     runtime.handle_command(_command(ControlCommandType.STOP_SESSION))
-    while not data.empty():
-        batch = data.get_nowait()
-        assert batch.seq_start == consumed
-        consumed += batch.sample_count
-        batches += 1
+    drain()
     runtime.sample_accounting.record_get(consumed)
     runtime.data_accounting.record_get(batches)
-    assert consumed == 600_000
+    assert consumed == standardized == 600_000
     assert 15_000 <= batches < 16_000
     assert runtime.sample_accounting.is_conserved()
     assert runtime.data_accounting.is_conserved()

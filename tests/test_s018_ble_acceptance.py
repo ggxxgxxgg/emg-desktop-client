@@ -243,7 +243,7 @@ def test_notification_overflow_discard_and_stop_drain_are_accounted(monkeypatch)
             "stop",
         )
     )
-    batch = output.get_nowait()
+    batch = output.get_nowait().raw_batch
     assert batch.sample_count == 10 and batch.source_kind == "mock"
     assert runtime.sample_accounting.enqueued == 10
     counts = source.notification_accounting()

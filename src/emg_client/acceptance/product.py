@@ -208,6 +208,11 @@ def run_product(
                     .get("emg_sample_accounting", {})
                     .get("consumed", 0)
                 )
+                p4_standardized_before = (
+                    previous.get("queue_accounting", {})
+                    .get("standardized_accounting", {})
+                    .get("consumed", 0)
+                )
                 previous_paths = set((evidence.path / "sessions").glob("*.zip"))
                 task.mode.setCurrentIndex(
                     task.mode.findData("continuous" if label == "continuous" else "discrete")
@@ -249,12 +254,18 @@ def run_product(
                 p4_count = (
                     stored["queue_accounting"]["emg_sample_accounting"]["consumed"] - p4_before
                 )
-                artifact["checks"]["p2_p4_csv_equal"] = (
-                    p2_count == p4_count == artifact["csv_rows"]["emg.csv"]
+                standardized_count = stopped["standardized_rows"] - started["standardized_rows"]
+                stored_standardized = (
+                    stored["queue_accounting"]["standardized_accounting"]["consumed"]
+                    - p4_standardized_before
                 )
-                artifact["checks"]["p2_no_overflow"] = (
-                    stopped["sample_accounting"]["drop_overflow"]
-                    == started["sample_accounting"]["drop_overflow"]
+                artifact["checks"]["p2_p4_csv_equal"] = (
+                    p2_count == p4_count == artifact["csv_rows"]["emg_raw.csv"]
+                    and standardized_count == stored_standardized == artifact["csv_rows"]["emg.csv"]
+                )
+                artifact["checks"]["p2_no_overflow"] = all(
+                    stopped[key]["drop_overflow"] == started[key]["drop_overflow"]
+                    for key in ("sample_accounting", "standardized_accounting")
                 )
                 artifact["checks"]["source_kind"] = (
                     artifact["quality"]["source_kind"] == config.emg.source_kind
@@ -290,6 +301,8 @@ def run_product(
                     p4_stop=stored,
                     p2_enqueued_delta=p2_count,
                     p4_consumed_delta=p4_count,
+                    p2_standardized_delta=standardized_count,
+                    p4_standardized_delta=stored_standardized,
                     artifact_path=artifact["path"],
                 )
                 evidence.report["artifacts"].append(artifact)

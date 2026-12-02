@@ -64,7 +64,7 @@ def test_recovery_rejection_saves_received_samples_and_error_in_the_real_bundle(
         assert storage_status.get_nowait().event_type == Event.SESSION_STARTED
         runtime.handle_command(ControlCommand(Command.START_SESSION, Role.P2_EMG, "start", start))
         statuses.get_nowait()
-        packets = MockEmgSource(tick_unit="us")
+        packets = MockEmgSource(sample_rate_hz=runtime.config.emg.sample_rate_hz, tick_unit="us")
         for _ in range(3):
             transport.push_fad3_packet(packets.build_next_fad3_packet())
         runtime.acquire_and_process_once(0)
@@ -82,7 +82,8 @@ def test_recovery_rejection_saves_received_samples_and_error_in_the_real_bundle(
         assert saved.event_type == Event.SESSION_STOPPED
         with ZipFile(saved.payload["bundle_summary"]["zip_path"]) as bundle:
             quality = json.loads(bundle.read("quality.json"))
-            assert quality["emg_rows_written"] == quality["emg_raw_rows_written"] == 30
+            assert quality["emg_raw_rows_written"] == 30
+            assert quality["emg_rows_written"] == stopped["standardized_rows"] == 15
             errors = quality["emg_quality_metrics"]["session_errors"]
             assert "RHS2116 unavailable" in json.dumps(errors)
     finally:

@@ -35,7 +35,7 @@ def _runtime(config, failure):
     runtime = P2EmgRuntime(config, queue.Queue(), statuses, source=source, emg_data_queue=data)
     runtime.handle_command(ControlCommand(Command.START_SESSION, Role.P2_EMG, "start"))
     assert statuses.get_nowait().event_type == Event.SESSION_STARTED
-    packets = MockEmgSource(tick_unit="us")
+    packets = MockEmgSource(sample_rate_hz=config.emg.sample_rate_hz, tick_unit="us")
     for _ in range(2):
         transport.push_fad3_packet(packets.build_next_fad3_packet())
     write = transport.write_fad1
@@ -69,12 +69,20 @@ def test_p2_stop_preserves_queued_tail_even_when_device_confirmation_fails(tmp_p
         assert [e.event_type for e in events[:-1]] == ([Event.ERROR] if failure == "write" else [])
         assert source.notification_accounting()["pending"] == 0
         assert source.notification_accounting()["discarded"] == 0
-        batches = list(data.queue)
-        assert sum(batch.sample_count for batch in batches) == 200
-        assert [b.seq_start for b in batches] == list(range(0, 200, 20))
-        assert all(b.raw_uv.shape == b.filtered_uv.shape for b in batches)
+        packets = list(data.queue)
+        raw = [p.raw_batch for p in packets if p.raw_batch is not None]
+        output = [p.standardized_batch for p in packets if p.standardized_batch is not None]
+        assert [i for b in raw for i in range(b.seq_start, b.seq_end)] == list(range(200))
+        assert [i for b in output for i in range(b.seq_start, b.seq_start + b.sample_count)] == (
+            list(range(100))
+        )
+        assert packets[-1].raw_batch is None
+        assert packets[-1].standardized_batch.t_stream_s[-1] == pytest.approx(
+            raw[0].t_stream_s[0] + 0.198,
+        )
         stopped = events[-1].payload
         assert stopped["sample_accounting"]["enqueued"] == 200
+        assert stopped["standardized_rows"] == 100
         assert stopped["is_connected"]
         assert not stopped["is_streaming"] and not runtime.session_active
         errors = stopped["quality_metrics"].get("stop_errors", [])
@@ -204,7 +212,9 @@ def test_failed_ble_stop_reaches_real_zip_and_returns_gui_to_idle(workbench, fai
         assert saved.event_type == Event.SESSION_STOPPED
         path = saved.payload["bundle_summary"]["zip_path"]
         with ZipFile(path) as bundle:
-            for name in ("emg.csv", "emg_raw.csv", "emg_timing.csv"):
+            assert payload["standardized_rows"] == 100
+            assert len(bundle.read("emg.csv").splitlines()) == 101
+            for name in ("emg_raw.csv", "emg_timing.csv"):
                 assert len(bundle.read(name).splitlines()) == 201
             metrics = json.loads(bundle.read("quality.json"))["emg_quality_metrics"]
             if failure == "write":

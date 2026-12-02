@@ -33,7 +33,7 @@ from emg_client.emg.ble_source import (
     SimulatedBleGattTransport,
     filter_and_rank_discovered_devices,
 )
-from emg_client.emg.contracts import BleConstants, BleDeviceConfig, EmgBatch
+from emg_client.emg.contracts import BleConstants, BleDeviceConfig, EmgBatch, EmgRecordedPacket
 from emg_client.emg.mock_source import MockEmgSource
 from emg_client.platform_adapters.base import normalize_ble_device_id
 from emg_client.processes.p2_emg import P2EmgRuntime
@@ -332,11 +332,19 @@ class LinkAcceptance:
     def drain(self, samples: WindowSamples | None = None) -> None:
         assert self.runtime is not None
         while not self.data_queue.empty():
-            batch = self.data_queue.get_nowait()
-            if samples is not None:
-                samples.add(batch)
+            packet = self.data_queue.get_nowait()
+            batch = packet
+            if isinstance(packet, EmgRecordedPacket):
+                batch = packet.raw_batch
+                if packet.standardized_batch is not None:
+                    self.runtime.standardized_accounting.record_get(
+                        packet.standardized_batch.sample_count
+                    )
             self.runtime.data_accounting.record_get()
-            self.runtime.sample_accounting.record_get(batch.sample_count)
+            if batch is not None:
+                self.runtime.sample_accounting.record_get(batch.sample_count)
+                if samples is not None:
+                    samples.add(batch)
 
     def read(self, samples: WindowSamples) -> None:
         assert self.source is not None and self.runtime is not None

@@ -68,7 +68,7 @@ def test_gatt_heartbeat_does_not_block_samples_ping_or_stop(tmp_path, terminal):
         packets = MockEmgSource()
         transport.push_fad3_packet(packets.build_next_fad3_packet())
         # Reader must still deliver notifications while cmd4 is waiting.
-        assert data.get(timeout=.5).sample_count == 10
+        assert data.get(timeout=.5).raw_batch.sample_count == 10
         started = time.monotonic()
         commands.put(ControlCommand(Command.PING, Role.P2_EMG, "ping"))
         assert take_event(statuses, Event.PONG, .5).correlation_id == "ping"

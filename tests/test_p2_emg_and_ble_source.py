@@ -5,7 +5,8 @@ from __future__ import annotations
 import multiprocessing as mp
 import queue
 import time
-from typing import Any
+from pathlib import Path
+from zipfile import ZipFile
 
 import numpy as np
 import pytest
@@ -28,7 +29,7 @@ from emg_client.emg import (
 )
 from emg_client.platform_adapters.base import HostPlatform
 from emg_client.platform_adapters.registry import get_platform_bundle
-from emg_client.processes import P2EmgRuntime, ProcessSupervisor
+from emg_client.processes import P2EmgRuntime, P4StorageRuntime, ProcessSupervisor
 
 
 class VirtualClock:
@@ -307,119 +308,85 @@ def test_ble_watchdog_stall_and_unexpected_disconnect_auto_reconnect_recovers_ph
     source.disconnect()
 
 
-def test_p2_emg_runtime_2000hz_5min_equivalent_conservation_and_hot_reload() -> None:
-    """Verify 5-min 2000Hz equivalent (600,000 samples / 60,000 packets) 0-drop & hot reload."""
-    cfg = AppConfig()
-    cfg.emg.source_kind = "mock"
+def test_p2_emg_runtime_2000hz_5min_equivalent_conservation_and_hot_reload(tmp_path: Path) -> None:
+    """Drive 300 s of Mock FAD3 data through the production P2 and P4 recording queues."""
+    cfg = AppConfig(data_root_dir=str(tmp_path))
     cfg.emg.sample_rate_hz = 2000
+    cfg.emg.tick_unit = "us"
 
-    cmd_q: queue.Queue[Any] = queue.Queue()
-    status_q: queue.Queue[Any] = queue.Queue()
-    data_q: queue.Queue[Any] = queue.Queue(maxsize=4096)
-
+    status_q, data_q = queue.Queue(), queue.Queue(maxsize=512)
     runtime = P2EmgRuntime(
-        config=cfg,
-        cmd_queue=cmd_q,
-        status_queue=status_q,
-        emg_data_queue=data_q,
-        realtime_mock_pacing=False,
-        segments_per_packet=10,
+        cfg, queue.Queue(), status_q, emg_data_queue=data_q, realtime_mock_pacing=False,
+        segments_per_packet=40, micro_batch_seconds=.020,
     )
-
-    # Start session
-    cmd_q.put(
-        ControlCommand(
-            command_type=ControlCommandType.START_SESSION,
-            target_role=ProcessRole.P2_EMG,
-            command_id="start-5min",
-            payload={"session_id": "stress-2000hz-5min"},
-        )
+    storage = P4StorageRuntime(cfg, queue.Queue(), queue.Queue(), emg_data_queue=data_q)
+    session = {"session_id": "stress-2000hz-5min"}
+    storage.handle_command(
+        ControlCommand(ControlCommandType.START_SESSION, ProcessRole.P4_STORAGE, "start", session)
     )
-    assert runtime.process_pending_commands() is True
-    assert runtime.session_active is True
-    assert runtime.source.is_connected is True
-    assert runtime.source.is_streaming is True
-
-    total_packets_target = 60_000  # 60,000 packets * 10 samples = 600,000 samples (5 min @ 2000Hz)
-    half_packets = 30_000
-    consumed_batches = 0
-    consumed_samples = 0
-    expected_seq = 0
-
-    for _ in range(half_packets):
-        batch = runtime.acquire_and_process_once(read_timeout_s=0.0)
-        assert batch is not None
-        item = data_q.get_nowait()
-        assert item.seq_start == expected_seq
-        assert item.sample_count == 10
-        assert item.filtered_uv is not None
-        expected_seq += item.sample_count
-        consumed_batches += 1
-        consumed_samples += item.sample_count
-
-    # Hot-reload filter config mid-stream at sample 300,000 and verify latency < 200ms
-    t_reload_start = time.monotonic()
-    cmd_q.put(
-        ControlCommand(
-            command_type=ControlCommandType.UPDATE_CONFIG,
-            target_role=ProcessRole.P2_EMG,
-            command_id="hot-reload-mid",
-            payload={
-                "pipeline_config": {
-                    "lowcut_hz": 25.0,
-                    "highcut_hz": 420.0,
-                    "rectify_mode": "full_wave",
-                    "update_strategy": "preserve_zi",
-                }
-            },
-        )
+    runtime.handle_command(
+        ControlCommand(ControlCommandType.START_SESSION, ProcessRole.P2_EMG, "start", session)
     )
-    assert runtime.process_pending_commands() is True
-    reload_elapsed_ms = (time.monotonic() - t_reload_start) * 1000.0
-    assert reload_elapsed_ms < 200.0
-    assert runtime.pipeline.epoch_id == 1
-    assert runtime.pipeline.latest_epoch.sample_seq_at_change == 300_000
-    assert runtime.pipeline.config.rectify_mode == "full_wave"
+    assert storage.session_active and runtime.session_active
+    assert status_q.get_nowait().event_type == StatusEventType.SESSION_STARTED
 
-    # Run remaining 30,000 packets (second 2.5 minutes at 2000Hz)
-    for _ in range(total_packets_target - half_packets):
-        batch = runtime.acquire_and_process_once(read_timeout_s=0.0)
-        assert batch is not None
-        item = data_q.get_nowait()
-        assert item.seq_start == expected_seq
-        assert item.sample_count == 10
-        assert item.filtered_uv is not None
-        assert np.all(item.filtered_uv >= 0.0)  # full_wave rectification active!
-        expected_seq += item.sample_count
-        consumed_batches += 1
-        consumed_samples += item.sample_count
+    for i in range(15_000):
+        if i == 7_500:
+            # The FIR retains lookahead at the midpoint. Audit the first output
+            # row with the new settings, in the standardized stream's numbering.
+            next_row = runtime.pipeline.total_samples_processed
+            assert 0 < next_row < 75_000
+            t0 = time.monotonic()
+            runtime.handle_command(ControlCommand(
+                ControlCommandType.UPDATE_CONFIG, ProcessRole.P2_EMG, "hot-reload-mid",
+                {"pipeline_config": {
+                    "lowcut_hz": 25.0, "highcut_hz": 190.0,
+                    "rectify_mode": "full_wave", "update_strategy": "preserve_zi",
+                }},
+            ))
+            assert time.monotonic() - t0 < .2
+            assert status_q.get_nowait().event_type == StatusEventType.CONFIG_UPDATED
+            assert runtime.pipeline.epoch_id == 1
+            assert runtime.pipeline.latest_epoch.sample_seq_at_change == next_row
 
-    # Stop session -> source stays connected (persistent link)
-    cmd_q.put(
-        ControlCommand(
-            command_type=ControlCommandType.STOP_SESSION,
-            target_role=ProcessRole.P2_EMG,
-            command_id="stop-5min",
-        )
-    )
-    assert runtime.process_pending_commands() is True
-    assert runtime.session_active is False
-    assert runtime.source.is_streaming is False
-    assert runtime.source.is_connected is True
+        runtime.acquire_and_process_once(read_timeout_s=0)
+        if (i + 1) % 100 == 0:
+            storage.drain_all_queues()
 
-    runtime.data_accounting.record_get(consumed_batches)
-    runtime.sample_accounting.record_get(consumed_samples)
-
-    assert consumed_batches == 60_000
-    assert consumed_samples == 600_000
-    assert runtime.data_accounting.produced == 60_000
-    assert runtime.data_accounting.enqueued == 60_000
-    assert runtime.data_accounting.drop_overflow == 0
-    assert runtime.data_accounting.is_conserved()
-    assert runtime.sample_accounting.produced == 600_000
     assert runtime.sample_accounting.enqueued == 600_000
-    assert runtime.sample_accounting.drop_overflow == 0
-    assert runtime.sample_accounting.is_conserved()
+    assert 0 < runtime.standardized_accounting.enqueued < 150_000
+    runtime.handle_command(ControlCommand(
+        ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "stop", session,
+    ))
+    stopped = status_q.get_nowait()
+    assert stopped.event_type == StatusEventType.SESSION_STOPPED
+    assert stopped.payload["is_connected"] and not stopped.payload["is_streaming"]
+    assert stopped.payload["sample_accounting"]["enqueued"] == 600_000
+    assert stopped.payload["standardized_rows"] == 150_000
+    for account in (runtime.data_accounting, runtime.sample_accounting,
+                    runtime.standardized_accounting):
+        assert account.drop_overflow == 0 and account.is_conserved()
+    storage.handle_command(ControlCommand(
+        ControlCommandType.STOP_SESSION, ProcessRole.P4_STORAGE, "stop",
+        {**session, "emg_samples_enqueued": stopped.payload["sample_accounting"]["enqueued"],
+         "standardized_rows": stopped.payload["standardized_rows"]},
+    ))
+    summary = storage.last_finalize_summary
+    assert summary is not None
+    assert (summary.emg_raw_rows, summary.emg_rows) == (600_000, 150_000)
+    with ZipFile(summary.zip_path) as bundle:
+        for member, rate, expected in (
+            ("emg_raw.csv", 2000, 600_000), ("emg.csv", 500, 150_000),
+        ):
+            with bundle.open(member) as rows:
+                next(rows)  # CSV header
+                count = 0
+                for count, row in enumerate(rows, start=1):
+                    timestamp, _, values = row.partition(b",")
+                    assert float(timestamp) == (rate + count - 1) / rate
+                    if member == "emg.csv" and count > next_row:
+                        assert all(float(value) >= 0 for value in values.split(b","))
+                assert count == expected
 
 
 def test_spawn_p2_emg_process_2000hz_live_streaming_hot_reload_and_clean_exit() -> None:
@@ -476,7 +443,7 @@ def test_spawn_p2_emg_process_2000hz_live_streaming_hot_reload_and_clean_exit() 
         {
             "pipeline_config": {
                 "lowcut_hz": 30.0,
-                "highcut_hz": 400.0,
+                "highcut_hz": 190.0,
                 "rectify_mode": "full_wave",
                 "update_strategy": "preserve_zi",
             }
@@ -560,16 +527,18 @@ def test_spawn_p2_emg_process_2000hz_live_streaming_hot_reload_and_clean_exit() 
     assert supervisor.emg_data_accounting.consumed == p2_data_acc["enqueued"]
     assert supervisor.emg_sample_accounting.consumed == p2_sample_acc["enqueued"]
 
-    # Verify contiguous sequence numbers and dual raw_uv + filtered_uv across all drained batches
+    assert (
+        supervisor.emg_standardized_accounting.consumed == stopped_ev.payload["standardized_rows"]
+    )
+
+    # Raw diagnostics retain the original sequence, sign and full hardware rate.
     expected_seq = 0
     for batch in supervisor.received_emg_batches:
         assert batch.source_kind == "mock"
         assert batch.seq_start == expected_seq
         assert batch.raw_uv.shape == (batch.sample_count, 16)
-        assert batch.filtered_uv is not None
-        assert batch.filtered_uv.shape == (batch.sample_count, 16)
+        assert batch.filtered_uv is None
         assert np.all(np.isfinite(batch.raw_uv))
-        assert np.all(np.isfinite(batch.filtered_uv))
         expected_seq = batch.seq_end
     assert expected_seq == p2_sample_acc["enqueued"]
 

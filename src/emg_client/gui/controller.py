@@ -696,6 +696,7 @@ class WorkbenchController(QObject):
             "backfill_required": vision.get("backfill_required", False),
             "backfill_results_dir": vision.get("backfill_results_dir"),
             "emg_samples_enqueued": (emg.get("sample_accounting") or {}).get("enqueued"),
+            "standardized_rows": emg.get("standardized_rows"),
             "vision_frames_enqueued": (vision.get("data_accounting") or {}).get("enqueued"),
             "discrete_events_enqueued": (vision.get("discrete_event_accounting") or {}).get(
                 "enqueued",

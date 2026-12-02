@@ -9,12 +9,17 @@ import threading
 import time
 import traceback
 from collections import deque
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from emg_client.config.models import AppConfig, ConfigValidationError, EmgConfig
+from emg_client.config.models import (
+    AppConfig,
+    ConfigValidationError,
+    EmgConfig,
+    changed_locked_session_emg_fields,
+)
 from emg_client.contracts.ipc import (
     ControlCommand,
     ControlCommandType,
@@ -32,10 +37,17 @@ from emg_client.emg.ble_source import (
     BleGattTransport,
     filter_and_rank_discovered_devices,
 )
-from emg_client.emg.contracts import BleConstants, BleDeviceConfig, EmgBatch
+from emg_client.emg.contracts import (
+    BleConstants,
+    BleDeviceConfig,
+    EmgBatch,
+    EmgRecordedPacket,
+    EmgResampledBatch,
+)
 from emg_client.emg.filter_config import EmgPipelineConfig, FilterEpochEvent
 from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID, MockEmgSource
 from emg_client.emg.pipeline import EmgPipeline
+from emg_client.emg.recording import EmgRecordingStream
 from emg_client.emg.ring_ipc import EmgWaveformShmSpec, EmgWaveformShmWriter
 from emg_client.emg.source import EmgDeviceSource
 from emg_client.logging_setup import configure_process_logging
@@ -148,9 +160,16 @@ class P2EmgRuntime:
         self._pipeline: EmgPipeline = (
             pipeline
             if pipeline is not None
-            else EmgPipeline(EmgPipelineConfig.from_emg_config(self._config.emg))
+            else EmgPipeline(
+                EmgPipelineConfig.from_emg_config(config.emg, effective_rate=True), segmented=True,
+            )
         )
 
+        self._recording = EmgRecordingStream(
+            config.emg, self._source.sample_rate_hz, self._pipeline,
+        )
+        self._locked_capture_spec: EmgConfig | None = None
+        self.standardized_accounting = QueueAccounting(queue_name="P2-EMG->P4.standardized_rows")
         self.status_accounting = QueueAccounting(queue_name="P2-EMG->P1.status")
         self.data_accounting = QueueAccounting(queue_name="P2-EMG->P4.emg_data")
         self.sample_accounting = QueueAccounting(queue_name="P2-EMG->P4.emg_samples")
@@ -159,6 +178,7 @@ class P2EmgRuntime:
         self._session_active: bool = False
         self._session_id: str | None = None
         self._session_errors: list[dict[str, Any]] = []
+        self._recording_complete = True
         self._last_heartbeat_mono: float = time.monotonic()
         self._background_mode = False
         self._lifecycle_thread: threading.Thread | None = None
@@ -191,6 +211,7 @@ class P2EmgRuntime:
         payload: dict[str, Any] = {
             "platform": self._bundle.platform.value,
             "session_active": self._session_active,
+            "session_success": self._recording_complete,
             "session_id": self._session_id,
             "source_kind": self._source.source_kind,
             "device_id": self._source.device_id,
@@ -201,6 +222,9 @@ class P2EmgRuntime:
             "quality_metrics": asdict(self._source.quality_snapshot(full_audit=full_audit)),
             "data_accounting": asdict(self.data_accounting),
             "sample_accounting": asdict(self.sample_accounting),
+            "standardized_rows": self.standardized_accounting.enqueued,
+            "standardized_accounting": asdict(self.standardized_accounting),
+            "resampling_quality": self._recording.quality_snapshot(),
             "gui_accounting": asdict(self.gui_accounting),
             "filter_epoch_id": self._pipeline.epoch_id,
             "filter_epoch_count": self._pipeline.epoch_id + 1,
@@ -268,35 +292,54 @@ class P2EmgRuntime:
                 self.status_accounting.drop_overflow += 1
             return event
 
-    def _enqueue_processed_batch(self, batch: EmgBatch, warmup_samples: int = 0) -> None:
-        n_samples = batch.sample_count
-        if self._emg_data_queue is not None:
-            try:
-                self._emg_data_queue.put_nowait(batch)
-                self.data_accounting.record_put_success(1)
-                self.sample_accounting.record_put_success(n_samples)
-            except queue.Full:
-                self.data_accounting.record_put_drop(1)
-                self.sample_accounting.record_put_drop(n_samples)
-        else:
-            self.data_accounting.record_put_success(1)
-            self.sample_accounting.record_put_success(n_samples)
+    def _enqueue_recording(self, packet: EmgRecordedPacket) -> None:
+        raw = packet.raw_batch
+        standard = packet.standardized_batch
+        accounts = ((self.data_accounting, 1),
+                    (self.sample_accounting, raw.sample_count if raw else 0),
+                    (self.standardized_accounting, standard.sample_count if standard else 0))
+        try:
+            if self._emg_data_queue is not None:
+                # Allow a busy storage consumer to catch up without holding the
+                # acquisition loop indefinitely if P4 has stopped responding.
+                self._emg_data_queue.put(packet, timeout=0.05)
+            for counter, size in accounts:
+                counter.record_put_success(size)
+        except queue.Full:
+            self._recording_complete = False
+            for counter, size in accounts:
+                counter.record_put_drop(size)
 
-        if self._waveform is not None:
-            if self._waveform.publish(batch, warmup_samples):
+        if standard is not None and self._waveform is not None:
+            if self._waveform.publish(standard):
                 self.gui_accounting.record_put_success(1)
             else:
                 self.gui_accounting.record_put_drop(1)
 
+    def _publish_output(self, raw: EmgBatch | None, output: EmgResampledBatch | None) -> None:
+        if output is not None:
+            for standard in self._recording.filter(output):
+                self._enqueue_recording(EmgRecordedPacket(raw, standard))
+                raw = None  # A mixed-epoch FIR result can require additional standard-only packets.
+        if raw is not None:
+            self._enqueue_recording(EmgRecordedPacket(raw_batch=raw))
+
     def _process_raw_batch(self, batch: EmgBatch | None) -> EmgBatch | None:
-        if batch is None:
-            return None
-        # Use the pipeline's actual state, including session reset, instead of
-        # rescanning an ever-growing epoch history on every GUI publication.
-        warmup = min(batch.sample_count, self._pipeline.warmup_remaining)
-        processed = self._pipeline.process_batch(batch)
-        self._enqueue_processed_batch(processed, warmup)
-        return processed
+        if batch is not None and batch.sample_count:
+            self._publish_output(batch, self._recording.push(batch))
+        return batch
+
+    def _finish_recording(self) -> None:
+        self.flush_pending_samples()
+        self._publish_output(None, self._recording.resampler.flush_session())
+
+    def _accept_raw(self, batch: EmgBatch) -> EmgBatch | None:
+        result = None
+        for ready in self._micro_batcher.push(
+            batch, now=time.monotonic(), sample_rate_hz=self._source.sample_rate_hz,
+        ):
+            result = self._process_raw_batch(ready)
+        return result
 
     def flush_pending_samples(self) -> EmgBatch | None:
         return self._process_raw_batch(self._micro_batcher.flush())
@@ -320,18 +363,14 @@ class P2EmgRuntime:
             return None
         if raw_batch is None or raw_batch.sample_count == 0:
             return self._process_raw_batch(self._micro_batcher.flush_due(time.monotonic()))
-        result = None
-        for ready in self._micro_batcher.push(
-            raw_batch, now=time.monotonic(), sample_rate_hz=self._source.sample_rate_hz,
-        ):
-            result = self._process_raw_batch(ready)
-        return result
+        return self._accept_raw(raw_batch)
 
     def _report_session_failure(
         self, exc: Exception, *, operation: str, correlation_id: str | None = None,
     ) -> None:
         """Publish terminal state immediately and keep the original reply outside aborted ZIPs."""
-        self.flush_pending_samples()
+        self._finish_recording()
+        self._recording_complete = False
         self._session_active = False
         detail: dict[str, Any] = {
             "error": f"Failed to start EMG session ({operation}, {type(exc).__name__}): {exc}",
@@ -365,43 +404,77 @@ class P2EmgRuntime:
         })
         self.emit_status(StatusEventType.ERROR, correlation_id=correlation_id, payload=payload)
 
-    def _resolve_pipeline_update_config(self, payload: dict[str, Any]) -> EmgPipelineConfig:
-        if "pipeline_config" in payload:
-            raw_pipe = payload["pipeline_config"]
-            if isinstance(raw_pipe, EmgPipelineConfig):
-                return raw_pipe
-            if isinstance(raw_pipe, dict):
-                merged = self._pipeline.config.to_dict()
-                merged.update(raw_pipe)
-                return EmgPipelineConfig.from_dict(merged)
-            raise ConfigValidationError(f"Invalid pipeline_config payload: {raw_pipe!r}")
+    def _resolve_pipeline_update_config(
+        self, payload: dict[str, Any],
+    ) -> tuple[AppConfig, EmgPipelineConfig]:
+        """Validate the complete command before mutating the source, filter or micro-window."""
+        app = self._config
+        current = self._pipeline.config
+        wrapped = payload.keys() & {"config", "emg_config", "pipeline_config"}
+        if wrapped and len(payload) != 1:
+            raise ConfigValidationError("Send a single EMG configuration payload")
+        if "config" in wrapped:
+            if not isinstance(payload["config"], dict):
+                raise ConfigValidationError("config must be an application configuration object")
+            app = AppConfig.from_dict(payload["config"])
+            target = EmgPipelineConfig.from_emg_config(app.emg, effective_rate=True)
+        elif "pipeline_config" in wrapped:
+            value = payload["pipeline_config"]
+            target = (value if isinstance(value, EmgPipelineConfig)
+                      else current.with_changes(**value))
+        else:
+            updates = payload.get("emg_config", payload)
+            if isinstance(updates, EmgConfig):
+                emg = updates
+                overrides = {}
+            else:
+                # Flat commands historically use filter field names. Acquisition
+                # fields share the same checks as their nested configuration forms.
+                if not isinstance(updates, dict):
+                    raise ConfigValidationError("emg_config must be an EMG configuration object")
+                emg_changes, overrides, resampler_changes = {}, {}, {}
+                for key, value in updates.items():
+                    if key.startswith("resampler."):
+                        resampler_changes[key.removeprefix("resampler.")] = value
+                    elif key == "target_sample_rate_hz":
+                        resampler_changes[key] = value
+                    elif key == "resampler" and isinstance(value, dict):
+                        resampler_changes.update(value)
+                    elif "emg_config" in wrapped or key not in current.__dataclass_fields__:
+                        emg_changes[key] = value
+                    else:
+                        overrides[key] = value
+                if resampler_changes:
+                    emg_changes["resampler"] = replace(app.emg.resampler, **resampler_changes)
+                emg = replace(app.emg, **emg_changes)
+            emg.validate()
+            app = replace(app, emg=emg)
+            target = (EmgPipelineConfig.from_emg_config(emg, effective_rate=True)
+                      if "emg_config" in wrapped or emg != self._config.emg else current)
+            if overrides:
+                target = target.with_changes(**overrides)
 
-        if "emg_config" in payload:
-            raw_emg = payload["emg_config"]
-            emg_cfg = raw_emg if isinstance(raw_emg, EmgConfig) else EmgConfig(**raw_emg)
-            emg_cfg.validate()
-            self._config.emg = emg_cfg
-            return EmgPipelineConfig.from_emg_config(emg_cfg)
-
-        if "config" in payload:
-            new_app_cfg = AppConfig.from_dict(payload["config"])
-            self._config = new_app_cfg
-            return EmgPipelineConfig.from_emg_config(new_app_cfg.emg)
-
-        # Fallback: treat top-level payload keys matching EmgPipelineConfig as partial overrides
-        merged = self._pipeline.config.to_dict()
-        known_keys = set(merged.keys())
-        overrides = {k: v for k, v in payload.items() if k in known_keys}
-        if overrides:
-            merged.update(overrides)
-            return EmgPipelineConfig.from_dict(merged)
-
-        return EmgPipelineConfig.from_emg_config(self._config.emg)
+        if self._session_active:
+            assert self._locked_capture_spec is not None
+            locked = changed_locked_session_emg_fields(self._locked_capture_spec, app.emg)
+            if self._locked_capture_spec.bluez_adapter != app.emg.bluez_adapter:
+                locked += ("bluez_adapter",)
+            if locked or target.fs != self._recording.resampler.target_sample_rate_hz:
+                fields = ", ".join(locked or ("fs",))
+                raise ConfigValidationError(
+                    f"核心采集与重采样配置仅允许在实验开始前修改 ({fields})"
+                )
+        return app, target
 
     def _configure_source(self, config: EmgConfig) -> None:
         config.validate()
-        self.flush_pending_samples()
-        pipeline_config = EmgPipelineConfig.from_emg_config(config)
+        target = EmgPipelineConfig.from_emg_config(config, effective_rate=True)
+        self._set_source(config)
+        if self._pipeline.config != target:
+            self._pipeline.update_config(target)
+        self._config.emg = config
+
+    def _set_source(self, config: EmgConfig) -> None:
         target_id = config.target_device_id or (
             DEFAULT_MOCK_DEVICE_ID if config.source_kind == "mock" else "AA:BB:CC:DD:EE:01"
         )
@@ -441,9 +514,6 @@ class P2EmgRuntime:
             self._source = candidate
             if self._background_mode and isinstance(candidate, BleakEmgSource):
                 candidate.enable_background_control()
-        if self._pipeline.config != pipeline_config:
-            self._pipeline.update_config(pipeline_config)
-        self._config.emg = config
 
     def _connect_source(
         self, *, gatt_probe=None, scan_seconds=None, on_scan_event=None, on_device_selected=None,
@@ -710,8 +780,9 @@ class P2EmgRuntime:
         if (self._background_mode and threading.current_thread() is not self._lifecycle_thread
                 and cmd.command_type not in (ControlCommandType.PING,
                                              ControlCommandType.CANCEL_DISCOVERY)):
-            if cmd.command_type in (ControlCommandType.STOP_SESSION, ControlCommandType.SHUTDOWN,
-                                    ControlCommandType.CONFIGURE_DEVICE):
+            if (cmd.command_type in (ControlCommandType.STOP_SESSION, ControlCommandType.SHUTDOWN)
+                    or (cmd.command_type == ControlCommandType.CONFIGURE_DEVICE
+                        and not self._session_active)):
                 if isinstance(self._source, BleakEmgSource):
                     self._source.cancel_control()
             self._deferred_commands.append(cmd)
@@ -737,24 +808,34 @@ class P2EmgRuntime:
         if cmd.command_type in (
             ControlCommandType.DISCOVER_DEVICES, ControlCommandType.CONFIGURE_DEVICE
         ):
-            self.flush_pending_samples()
             self._handle_device_command(cmd)
             return True
 
         if cmd.command_type == ControlCommandType.START_SESSION:
-            self.flush_pending_samples()
+            if self._session_active:
+                self.emit_status(StatusEventType.ERROR, correlation_id=cmd.command_id,
+                                 payload={"error": "Stop the active EMG session before starting"})
+                return True
             operation = "connect"
             self._session_id = str(cmd.payload.get("session_id", "default"))
             self._session_errors = []
+            self._recording_complete = True
             try:
                 if self._scan_thread is not None:
                     raise RuntimeError("Stop scanning before starting collection")
                 if "config" in cmd.payload:
                     self._configure_source(AppConfig.from_dict(cmd.payload["config"]).emg)
                 self._connect_source()
-                if cmd.payload.get("reset_pipeline", False):
-                    self._pipeline.reset()
-                self._pipeline.sync_sample_rate(self._source.sample_rate_hz)
+                capture = replace(self._config.emg, sample_rate_hz=self._source.sample_rate_hz)
+                capture.validate()
+                self._config.emg = replace(capture)
+                target = self._pipeline.config.with_sample_rate(capture.effective_sample_rate_hz)
+                self._pipeline = EmgPipeline(target, extra_stages=self._pipeline.extra_stages,
+                                             segmented=True)
+                self._pipeline.reset()
+                self._recording = EmgRecordingStream(capture, self._source.sample_rate_hz,
+                                                     self._pipeline)
+                self._locked_capture_spec = capture
                 if not self._source.is_streaming:
                     operation = "start_stream"
                     self._source.start_stream()
@@ -772,7 +853,6 @@ class P2EmgRuntime:
             return True
 
         if cmd.command_type == ControlCommandType.STOP_SESSION:
-            self.flush_pending_samples()
             # Stop collection while keeping the device connection alive (cmd=5 persistent link)
             stop_errors: list[dict[str, str]] = []
             try:
@@ -793,8 +873,9 @@ class P2EmgRuntime:
                     while self._source.notification_accounting()["pending"]:
                         batch = self._source.drain_buffered_batch()
                         if batch is not None:
-                            self._process_raw_batch(batch)
+                            self._accept_raw(batch)
             except Exception as exc:
+                self._recording_complete = False
                 error = {"error": f"Error draining EMG tail ({type(exc).__name__}): {exc}",
                          "operation": "drain_buffered_stream", "error_type": type(exc).__name__}
                 stop_errors.append(error)
@@ -802,6 +883,7 @@ class P2EmgRuntime:
                     StatusEventType.ERROR, correlation_id=cmd.command_id,
                     payload={**error, "traceback": traceback.format_exc()},
                 )
+            self._finish_recording()
             self._session_active = False
             payload = self.build_telemetry_payload()
             if isinstance(self._source, BleakEmgSource):
@@ -823,9 +905,12 @@ class P2EmgRuntime:
 
         if cmd.command_type == ControlCommandType.UPDATE_CONFIG:
             try:
+                app, target_cfg = self._resolve_pipeline_update_config(cmd.payload)
+                if not self._session_active and app.emg != self._config.emg:
+                    self._set_source(app.emg)
                 self.flush_pending_samples()
-                target_cfg = self._resolve_pipeline_update_config(cmd.payload)
                 epoch_event: FilterEpochEvent = self._pipeline.update_config(target_cfg)
+                self._config = app
                 self.emit_status(
                     StatusEventType.CONFIG_UPDATED,
                     correlation_id=cmd.command_id,

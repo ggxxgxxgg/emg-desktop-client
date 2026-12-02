@@ -6,10 +6,13 @@ from scipy import signal
 
 from emg_client.config import EmgResamplerConfig
 from emg_client.emg.contracts import EmgBatch, EmgResampledBatch
+from emg_client.emg.filter_config import EmgPipelineConfig
+from emg_client.emg.pipeline import EmgPipeline
 from emg_client.emg.quality_status import (
     BIT_AFTER_EPOCH_BREAK,
     BIT_DIRECT_INTERPOLATED,
     BIT_DROPOUT_FILL,
+    BIT_FILTER_WARMUP,
     BIT_FIR_INTERP_INFLUENCED,
     BIT_RATE_DEGRADED,
 )
@@ -313,3 +316,44 @@ def test_grid_keeps_first_support_at_coincident_us_ticks_and_counts_all_arrivals
         engine.push(_raw(np.array([0.003]), [6]))
     engine.reset()
     assert engine.push(_raw(np.array([0.003]), [6])).seq_start == 0
+
+
+@pytest.mark.parametrize("batch_size", [1, 15, 300])
+def test_low_target_dropout_between_ticks_resets_first_valid_iir_row(batch_size):
+    engine = GridPolyphaseResampler(1000, EmgResamplerConfig(target_sample_rate_hz=100))
+    times = np.r_[0, np.arange(7, 261)] / 1000
+    values = np.where(times == 0, 2.0, 100.0)
+    blocks = _collect(engine, times, values, batch_size=batch_size)
+    blocks.append(engine.flush_session())
+    grid, _, masks, _ = _flatten(blocks)
+    np.testing.assert_array_equal(grid, np.arange(27) / 100)
+    assert not masks.any()
+    assert engine.quality_snapshot()["max_single_gap_ms"] == pytest.approx(6.0)
+    assert [block.seq_start + i for block in blocks for i in block.reset_before_indices] == [1]
+
+    pipeline = EmgPipeline(EmgPipelineConfig(
+        fs=100, notch_strategy="none", lowcut_hz=5, highcut_hz=30, warmup_seconds=.02,
+    ), segmented=True)
+    output, status = zip(*(pipeline.process_segmented_batch(
+        block.resampled_uv, block.status_mask, reset_before_indices=block.reset_before_indices,
+    ) for block in blocks), strict=True)
+    np.testing.assert_allclose(np.concatenate(output), 0.0, atol=1e-10)
+    np.testing.assert_array_equal(np.concatenate(status) & BIT_FILTER_WARMUP != 0,
+                                  np.arange(27) < 3)
+
+
+@pytest.mark.parametrize("passthrough", [False, True])
+def test_rate_flags_follow_raw_notification_rows_across_tick_ties(passthrough):
+    config = EmgResamplerConfig(target_sample_rate_hz=2000)
+    engine = PassthroughResampler(2000) if passthrough else GridPolyphaseResampler(2000, config)
+    times = np.repeat(np.arange(4) / 1000, 2)
+    flags = np.array([False, True, True, False, True, True, False, True])
+    outputs = []
+    for start, stop in [(0, 3), (3, 6), (6, 8)]:
+        raw = _raw(times[start:stop], np.ones(stop-start), unit="ms")
+        out = engine.push(raw, rate_degraded=flags[start:stop])
+        if out is not None:
+            outputs.append(out)
+    if (tail := engine.flush_session()) is not None:
+        outputs.append(tail)
+    np.testing.assert_array_equal(_flatten(outputs)[2] & BIT_RATE_DEGRADED != 0, flags)

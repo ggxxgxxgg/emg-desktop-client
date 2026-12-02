@@ -188,15 +188,17 @@ def inspect_bundle(path: Path) -> dict[str, Any]:
             "final_alignment_valid": quality.get("cross_stream_alignment", {}).get("valid", True),
             "required_files": required <= set(files),
             "flat_zip": all("/" not in name for name in files),
-            "raw_filtered_equal_nonzero": (
-                counts.get("emg.csv", 0) > 0 and counts.get("emg.csv") == counts.get("emg_raw.csv")
+            "emg_row_counts_valid": all(
+                counts.get(name, 0) > 0 and counts[name] == quality.get(field, counts[name])
+                for name, field in (("emg.csv", "emg_rows_written"),
+                                    ("emg_raw.csv", "emg_raw_rows_written"))
             ),
             "video_outside_zip": not any(
                 name.lower().endswith((".avi", ".mkv", ".mp4")) for name in files
             ),
         }
     if "emg_timing.csv" in files:
-        checks["timing_rows_equal"] = counts["emg_timing.csv"] == counts["emg.csv"]
+        checks["timing_rows_equal"] = counts["emg_timing.csv"] == counts.get("emg_raw.csv")
     return {
         "path": str(path.resolve()),
         "size_bytes": size,

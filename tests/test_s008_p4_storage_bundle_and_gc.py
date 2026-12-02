@@ -762,12 +762,26 @@ def test_spawn_p2_p3_p4_end_to_end_pipeline_session_bundle_creation(
             time.sleep(0.02)
 
         # Stop P2 and P3 producers first, then stop P4 to drain and finalize ZIP
-        supervisor.send_command(ProcessRole.P2_EMG, ControlCommandType.STOP_SESSION)
-        supervisor.send_command(ProcessRole.P3_VISION, ControlCommandType.STOP_SESSION)
-        time.sleep(0.05)
+        stop_ids = {
+            supervisor.send_command(role, ControlCommandType.STOP_SESSION)
+            for role in (ProcessRole.P2_EMG, ProcessRole.P3_VISION)
+        }
+        stopped = {}
+        deadline = time.monotonic() + 5
+        while len(stopped) < 2 and time.monotonic() < deadline:
+            for event in supervisor.drain_status_events():
+                if (event.event_type == StatusEventType.SESSION_STOPPED
+                        and event.correlation_id in stop_ids):
+                    stopped[event.source_role] = event.payload
+            time.sleep(.005)
+        emg_stop = stopped[ProcessRole.P2_EMG]
         stop_p4_cmd_id = supervisor.send_command(
-            ProcessRole.P4_STORAGE,
-            ControlCommandType.STOP_SESSION,
+            ProcessRole.P4_STORAGE, ControlCommandType.STOP_SESSION, {
+                "emg_samples_enqueued": emg_stop["sample_accounting"]["enqueued"],
+                "standardized_rows": emg_stop["standardized_rows"],
+                "vision_frames_enqueued": stopped[ProcessRole.P3_VISION]["data_accounting"]
+                    ["enqueued"],
+            },
         )
 
         p4_stopped_ev = None
@@ -787,8 +801,9 @@ def test_spawn_p2_p3_p4_end_to_end_pipeline_session_bundle_creation(
         bundle_summary = p4_stopped_ev.payload["bundle_summary"]
         assert bundle_summary is not None
         assert bundle_summary["session_id"] == session_id
-        assert bundle_summary["emg_rows"] > 100
-        assert bundle_summary["emg_raw_rows"] == bundle_summary["emg_rows"]
+        assert bundle_summary["emg_raw_rows"] == emg_stop["sample_accounting"]["enqueued"] > 100
+        assert bundle_summary["emg_rows"] == emg_stop["standardized_rows"]
+        assert bundle_summary["emg_rows"] == (bundle_summary["emg_raw_rows"] + 1) // 2
         assert bundle_summary["hand_landmark_rows"] >= 1
         assert bundle_summary["partial_dir_cleaned"] is True
 

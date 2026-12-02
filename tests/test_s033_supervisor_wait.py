@@ -69,9 +69,13 @@ def test_shutdown_never_takes_data_from_live_storage_and_saves_all_producer_samp
         with ZipFile(tmp_path / "active.zip") as bundle:
             quality = json.loads(bundle.read("quality.json"))
             rows = len(bundle.read("emg.csv").splitlines()) - 1
-            assert rows >= 500
-            assert rows == final["sample_accounting"]["enqueued"]
-            assert rows == final["sample_accounting"]["produced"]
+            raw_rows = len(bundle.read("emg_raw.csv").splitlines()) - 1
+            assert raw_rows >= 500
+            assert raw_rows == final["sample_accounting"]["enqueued"]
+            assert raw_rows == final["sample_accounting"]["produced"]
+            assert rows == final["standardized_rows"]
+            assert rows == final["standardized_accounting"]["produced"]
+            assert 0 < rows < raw_rows
             assert quality["emg_rows_written"] == rows
             expected_quality = json.loads(json.dumps(final["quality_metrics"]))
             assert quality["emg_quality_metrics"] == expected_quality

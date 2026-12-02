@@ -20,7 +20,7 @@ from emg_client.contracts.ipc import (
     StatusEvent,
     StatusEventType,
 )
-from emg_client.emg.contracts import EmgBatch
+from emg_client.emg.contracts import EmgBatch, EmgRecordedPacket, EmgStandardizedBatch
 from emg_client.emg.ring_ipc import EmgWaveformShmReader, EmgWaveformShmWriter
 from emg_client.processes.workers import worker_entrypoint
 from emg_client.vision.contracts import HandLandmarkFrame
@@ -71,6 +71,7 @@ class ProcessSupervisor:
         self.status_accounting = QueueAccounting(queue_name="P1.status_consumer")
         self.emg_data_accounting = QueueAccounting(queue_name="P2-EMG->P4.emg_data")
         self.emg_sample_accounting = QueueAccounting(queue_name="P2-EMG->P4.emg_samples")
+        self.emg_standardized_accounting = QueueAccounting(queue_name="P2-EMG->P4.emg_standardized")
         self.vision_data_accounting = QueueAccounting(queue_name="P3-VISION->P4.vision_data")
         self.vision_tracked_accounting = QueueAccounting(
             queue_name="P3-VISION->P4.tracked_landmarks"
@@ -117,7 +118,9 @@ class ProcessSupervisor:
     def vision_gui_queue(self) -> Any:
         return self._vision_gui_queue
 
-    def drain_emg_gui_batches(self, max_items: int = 500) -> list[tuple[EmgBatch, int]]:
+    def drain_emg_gui_batches(
+        self, max_items: int = 500,
+    ) -> list[tuple[EmgBatch | EmgStandardizedBatch, int]]:
         """Read bounded SHM snapshots; GUI overwrite is separate from recording loss."""
         return self._waveform_reader.read(max_items) if self._waveform_reader is not None else []
 
@@ -155,15 +158,23 @@ class ProcessSupervisor:
         *,
         retain: bool = False,
     ) -> list[EmgBatch]:
-        """Drain pending EmgBatch items produced by P2-EMG from emg_data_queue."""
+        """Drain recording packets without P4, retaining raw arrivals for diagnostics."""
         drained: list[EmgBatch] = []
         for _ in range(max_items):
             try:
-                batch = self._emg_data_queue.get_nowait()
+                item = self._emg_data_queue.get_nowait()
             except queue.Empty:
                 break
-            if isinstance(batch, EmgBatch):
-                self.emg_data_accounting.record_get(1)
+            if isinstance(item, EmgRecordedPacket):
+                batch = item.raw_batch
+                if item.standardized_batch is not None:
+                    self.emg_standardized_accounting.record_get(item.standardized_batch.sample_count)
+            elif isinstance(item, EmgBatch):
+                batch = item
+            else:
+                continue
+            self.emg_data_accounting.record_get(1)
+            if batch is not None:
                 self.emg_sample_accounting.record_get(batch.sample_count)
                 if retain:
                     self.received_emg_batches.append(batch)
@@ -418,7 +429,7 @@ class ProcessSupervisor:
             vision = final_payloads.get(ProcessRole.P3_VISION, {})
             send_shutdown(storage, {
                 "session_id": vision.get("session_id") or emg.get("session_id"),
-                "producers_complete": all(
+                "producers_complete": emg.get("session_success", True) and all(
                     not worker.process.is_alive() and worker.process.exitcode == 0
                     for worker in producers
                 ),
@@ -426,6 +437,7 @@ class ProcessSupervisor:
                 "backfill_required": vision.get("backfill_required", False),
                 "backfill_results_dir": vision.get("backfill_results_dir"),
                 "emg_samples_enqueued": (emg.get("sample_accounting") or {}).get("enqueued"),
+                "standardized_rows": emg.get("standardized_rows"),
                 "vision_frames_enqueued": (vision.get("data_accounting") or {}).get("enqueued"),
                 "discrete_events_enqueued": (vision.get("discrete_event_accounting") or {}).get(
                     "enqueued",

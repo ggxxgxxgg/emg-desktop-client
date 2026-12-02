@@ -1,5 +1,6 @@
 """Product stop identity, asynchronous ownership, and fail-closed storage."""
 
+import csv
 import json
 import queue
 import threading
@@ -9,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock
 from zipfile import ZipFile
 
+import numpy as np
 import pytest
 
 from emg_client.config.models import AppConfig
@@ -16,6 +18,7 @@ from emg_client.contracts.ipc import ControlCommand
 from emg_client.contracts.ipc import ControlCommandType as C
 from emg_client.contracts.ipc import ProcessRole as R
 from emg_client.contracts.ipc import StatusEventType as E
+from emg_client.emg.contracts import EmgBatch, EmgRecordedPacket, EmgStandardizedBatch
 from emg_client.processes.p3_vision import P3VisionRuntime
 from emg_client.processes.p4_storage import P4StorageRuntime
 from emg_client.vision.backfill_pool import BackfillCancelled
@@ -376,6 +379,66 @@ def test_storage_waits_for_late_data_feeder_before_formal_zip(tmp_path):
         writer.join(1)
 
 
+def test_storage_waits_for_standardized_only_tail_and_keeps_raw_time_anchors(tmp_path):
+    class LateTailQueue(queue.Queue):
+        def __init__(self):
+            super().__init__()
+            self.empty_after_stop = threading.Event()
+
+        def get_nowait(self):
+            try:
+                return super().get_nowait()
+            except queue.Empty:
+                self.empty_after_stop.set()
+                raise
+
+    data = LateTailQueue()
+    storage = P4StorageRuntime(AppConfig(data_root_dir=str(tmp_path)), queue.Queue(),
+                               queue.Queue(), emg_data_queue=data, buffer_rows=2)
+    storage.handle_command(command(C.START_SESSION, payload={"session_id": "tail",
+                                                            "require_stop_proof": True}))
+    times = np.arange(5) / 1000 + 1
+    raw = EmgBatch("mock", "mock:dual", 0, (times * 1e9).astype(np.int64), times,
+                   np.full((5, 16), 3.0), tick_unit="us")
+    output = EmgStandardizedBatch("mock", "mock:dual", 0, 0, 500, times[::2][:2],
+                                  np.zeros((2, 16)), np.full((2, 16), 8.0), np.zeros(2, "u1"))
+    tail = EmgStandardizedBatch("mock", "mock:dual", 2, 0, 500, times[-1:],
+                                np.full((1, 16), 9.0), None, np.zeros(1, "u1"))
+    data.put(EmgRecordedPacket(raw, output))
+    assert storage.drain_and_write_once(max_emg_batches=1) == (1, 0)
+    assert storage.writer.emg_raw_rows_written == 5
+    assert storage.writer.emg_rows_written == 2
+
+    def deliver_tail():
+        assert data.empty_after_stop.wait(1.0)
+        data.put(EmgRecordedPacket(standardized_batch=tail))
+
+    producer = threading.Thread(target=deliver_tail)
+    producer.start()
+    try:
+        storage.handle_command(command(C.STOP_SESSION, payload={
+            "session_id": "tail", "emg_samples_enqueued": 5, "standardized_rows": 3,
+            "vision_stop_success": True, "producers_complete": True,
+        }))
+    finally:
+        producer.join(1.0)
+    with ZipFile(tmp_path / "tail.zip") as bundle:
+        primary = np.loadtxt(bundle.open("emg.csv"), delimiter=",", skiprows=1)
+        np.testing.assert_array_equal(primary[:, 0], times[::2])
+        np.testing.assert_array_equal(primary[:, 1:], [[8.] * 16, [8.] * 16, [9.] * 16])
+        arrivals = np.loadtxt(bundle.open("emg_raw.csv"), delimiter=",", skiprows=1)
+        np.testing.assert_array_equal(arrivals[:, 0], times)
+        np.testing.assert_array_equal(arrivals[:, 1:], 3.)
+        timing = list(csv.DictReader(bundle.read("emg_timing.csv").decode().splitlines()))
+        assert [int(row["host_mono_ns"]) for row in timing] == raw.t_host_mono_ns.tolist()
+        assert len(bundle.read("alignment_anchors.csv").splitlines()) == 6
+        descriptors = {d["stream"]: d for d in json.loads(bundle.read("manifest.json"))["files"]}
+        assert descriptors["emg"]["rows"] == 3
+        assert descriptors["emg"]["sample_rate_hz"] == 500
+        assert descriptors["emg_raw"]["sample_rate_hz"] == 1000
+        assert descriptors["emg_timing"]["rows"] == descriptors["emg_raw"]["rows"] == 5
+
+
 def test_compressed_prefix_reports_actual_decoder_progress_and_releases_on_cancel(
     tmp_path, monkeypatch,
 ):
@@ -649,9 +712,15 @@ def test_normal_qt_controller_close_cancels_recording_or_backfill_and_preserves_
         assert (recovery / "recovery.json").is_file()
         emg_stop = next(e.payload for e in events
             if e.source_role == R.P2_EMG and e.event_type == E.SESSION_STOPPED)
-        for name in ("emg.csv", "emg_raw.csv", "emg_timing.csv"):
+        raw_rows = emg_stop["sample_accounting"]["enqueued"]
+        output_rows = emg_stop["standardized_rows"]
+        proof = json.loads((recovery / "recovery.json").read_text())["stop_payload"]
+        assert proof["emg_samples_enqueued"] == raw_rows
+        assert proof["standardized_rows"] == output_rows
+        for name, expected in (("emg.csv", output_rows), ("emg_raw.csv", raw_rows),
+                               ("emg_timing.csv", raw_rows)):
             with (recovery / name).open() as stream:
-                assert sum(1 for _ in stream) - 1 == emg_stop["sample_accounting"]["enqueued"]
+                assert sum(1 for _ in stream) - 1 == expected
         assert not mp.active_children()
         with pytest.raises(FileNotFoundError):
             SharedMemoryPreviewReader(name=cfg.vision.shm_preview_name)

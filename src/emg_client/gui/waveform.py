@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from emg_client.emg.contracts import BleConstants, EmgBatch
+from emg_client.emg.contracts import BleConstants, EmgBatch, EmgStandardizedBatch
 from emg_client.gui.theme import get_theme_tokens
 from emg_client.gui.waveform_model import EmgRingBufferModel
 from emg_client.gui.waveform_render import WaveformRenderer
@@ -954,14 +954,18 @@ class EmgWaveformMonitor(QWidget):
     def _channel_changed(self, index: int) -> None:
         self.set_focused_channel(self.channel_combo.itemData(index))
 
-    def append_batch(self, batch: EmgBatch, *, warmup_samples: int = 0) -> None:
+    def append_batch(
+        self, batch: EmgBatch | EmgStandardizedBatch, *, warmup_samples: int = 0,
+    ) -> None:
         """Write once; all attached views receive the model's invalidation signal."""
         if not self._owns_model_writes:
             raise RuntimeError("append to the source monitor, not a shared observer")
         self.model.append_batch(batch, warmup_samples=warmup_samples)
 
     @Slot(object, int)
-    def _history_appended(self, batch: EmgBatch, warmup_samples: int) -> None:
+    def _history_appended(
+        self, batch: EmgBatch | EmgStandardizedBatch, warmup_samples: int,
+    ) -> None:
         self._has_received_data = True
         size = min(batch.sample_count, self.capacity)
         if self._scrub_active:

@@ -91,7 +91,7 @@ def test_live_emg_controls_round_trip_config(window: EmgMainWindow) -> None:
     assert pipeline.rectify_mode == "rms"
     assert pipeline.normalize_mode == "scale"
     restored = AppConfig.from_dict(window.config.to_dict())
-    assert EmgPipelineConfig.from_emg_config(restored.emg) == pipeline
+    assert EmgPipelineConfig.from_emg_config(restored.emg, effective_rate=True) == pipeline
 
 
 def test_ble_selection_accepts_opaque_core_bluetooth_id(window: EmgMainWindow) -> None:

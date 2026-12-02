@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from collections import deque
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 from scipy.signal import firwin
@@ -26,8 +26,19 @@ _GRID_EPSILON = 1e-9
 _TIME_EPSILON_S = 1e-12
 _DEFAULT_CONFIG = EmgResamplerConfig()
 
-# Timestamp, amplitude, mask, and the clock epoch of those rows.
-_OutputBlock = tuple[np.ndarray, np.ndarray, np.ndarray, int]
+class _OutputBlock(NamedTuple):
+    times: np.ndarray
+    uv: np.ndarray
+    masks: np.ndarray
+    epoch: int
+    reset_indices: tuple[int, ...] = ()
+
+
+def _rate_flags(rate_degraded: bool | np.ndarray, count: int) -> np.ndarray:
+    flags = np.asarray(rate_degraded)
+    if flags.dtype != np.bool_ or flags.shape not in ((), (count,)):
+        raise ValueError("rate_degraded must be a boolean or one boolean per raw sample")
+    return np.broadcast_to(flags, (count,))
 
 
 class EmgResampler(ABC):
@@ -60,7 +71,9 @@ class EmgResampler(ABC):
         self._quality = ResamplingQualityAccumulator()
 
     @abstractmethod
-    def push(self, batch: EmgBatch, *, rate_degraded: bool = False) -> EmgResampledBatch | None: ...
+    def push(
+        self, batch: EmgBatch, *, rate_degraded: bool | np.ndarray = False,
+    ) -> EmgResampledBatch | None: ...
 
     @abstractmethod
     def flush_session(self) -> EmgResampledBatch | None: ...
@@ -89,24 +102,26 @@ class EmgResampler(ABC):
         self._quality.raw_samples_received += batch.sample_count
         return times
 
-    def _pack(
-        self,
-        blocks: list[_OutputBlock],
-        reset_before_indices: tuple[int, ...] = (),
-    ) -> EmgResampledBatch | None:
+    def _pack(self, blocks: list[_OutputBlock]) -> EmgResampledBatch | None:
         if not blocks:
             return None
         assert self._identity is not None
         if len(blocks) == 1:
-            times, uv, masks, epoch = blocks[0]
+            times, uv, masks, epoch, reset_before_indices = blocks[0]
             epochs = np.full(len(times), epoch, dtype=np.int64)
         else:
-            times = np.concatenate([block[0] for block in blocks])
-            uv = np.concatenate([block[1] for block in blocks])
-            masks = np.concatenate([block[2] for block in blocks])
+            times = np.concatenate([block.times for block in blocks])
+            uv = np.concatenate([block.uv for block in blocks])
+            masks = np.concatenate([block.masks for block in blocks])
             epochs = np.concatenate([
-                np.full(len(t), epoch, dtype=np.int64) for t, _, _, epoch in blocks
+                np.full(len(block.times), block.epoch, dtype=np.int64) for block in blocks
             ])
+            offsets = []
+            start = 0
+            for block in blocks:
+                offsets.extend(start + index for index in block.reset_indices)
+                start += len(block.times)
+            reset_before_indices = tuple(offsets)
         result = EmgResampledBatch(
             *self._identity, self._seq, self.target_sample_rate_hz,
             times, uv, masks, epochs, reset_before_indices,
@@ -240,6 +255,7 @@ class GridPolyphaseResampler(EmgResampler):
         self._origin_s = 0.0
         self._next_k = 0
         self._mark_epoch_break = False
+        self._reset_before_valid = False
         self._clear_segment()
 
     def _clear_segment(self) -> None:
@@ -252,9 +268,12 @@ class GridPolyphaseResampler(EmgResampler):
         self._grid_interp = np.empty(0, dtype=np.bool_)
         self._grid_rate = np.empty(0, dtype=np.bool_)
 
-    def push(self, batch: EmgBatch, *, rate_degraded: bool = False) -> EmgResampledBatch | None:
+    def push(
+        self, batch: EmgBatch, *, rate_degraded: bool | np.ndarray = False,
+    ) -> EmgResampledBatch | None:
         if not batch.sample_count:
             return None
+        rate = _rate_flags(rate_degraded, batch.sample_count)
         times = self._accept(batch)
         blocks: list[_OutputBlock] = []
         if self._epoch_id != batch.clock_epoch_id:
@@ -267,7 +286,6 @@ class GridPolyphaseResampler(EmgResampler):
             self._next_k = 0
 
         uv = batch.raw_uv
-        rate = np.full(len(times), rate_degraded, dtype=np.bool_)
         if batch.tick_unit == "ms":
             times, uv, rate = self._ticks.expand(times, uv, rate)
         self._consume(times, uv, rate, blocks)
@@ -315,6 +333,9 @@ class GridPolyphaseResampler(EmgResampler):
                     float(times[index]), self.target_sample_rate_hz, round_up=True,
                 )
                 self._emit_fill(until, bool(rate[index]), blocks)
+                # A short dropout can fit between two target ticks. Keep its
+                # boundary until the first valid FIR output, possibly at flush.
+                self._reset_before_valid = True
                 start = int(index)
         self._append_raw(times[start:], uv[start:], rate[start:], blocks)
 
@@ -386,7 +407,7 @@ class GridPolyphaseResampler(EmgResampler):
         assert self._epoch_id is not None
         times = self._origin_s + np.arange(self._next_k, until) / self.target_sample_rate_hz
         mask = BIT_DROPOUT_FILL | BIT_RATE_DEGRADED if rate_degraded else BIT_DROPOUT_FILL
-        blocks.append((
+        blocks.append(_OutputBlock(
             times, np.zeros((count, _CHANNELS), dtype=np.float64),
             np.full(count, mask, dtype=np.uint8), self._epoch_id,
         ))
@@ -434,7 +455,9 @@ class GridPolyphaseResampler(EmgResampler):
             self._mark_epoch_break = False
 
         times = self._origin_s + ks / self.target_sample_rate_hz
-        blocks.append((times, output, status, self._epoch_id))
+        reset_indices = (0,) if self._reset_before_valid else ()
+        blocks.append(_OutputBlock(times, output, status, self._epoch_id, reset_indices))
+        self._reset_before_valid = False
         self._next_k = last + 1
         if not final:
             self._trim_grid()
@@ -476,12 +499,15 @@ class PassthroughResampler(EmgResampler):
         super().reset()
         self._last_time: float | None = None
 
-    def push(self, batch: EmgBatch, *, rate_degraded: bool = False) -> EmgResampledBatch | None:
+    def push(
+        self, batch: EmgBatch, *, rate_degraded: bool | np.ndarray = False,
+    ) -> EmgResampledBatch | None:
         if not batch.sample_count:
             return None
+        rate = _rate_flags(rate_degraded, batch.sample_count)
         times = self._accept(batch)
         previous = self._last_time
-        status = np.full(len(times), BIT_RATE_DEGRADED if rate_degraded else 0, dtype=np.uint8)
+        status = rate.astype(np.uint8) * BIT_RATE_DEGRADED
         if self._epoch_id != batch.clock_epoch_id:
             if self._epoch_id is not None:
                 self._quality.clock_epoch_breaks += 1
@@ -496,7 +522,8 @@ class PassthroughResampler(EmgResampler):
             self._quality.observe_gap((dt[index] - self._period_s) * 1000)
         reset_indices = tuple(np.flatnonzero(dt > self._reset_gap_s + _TIME_EPSILON_S).tolist())
         self._last_time = float(times[-1])
-        return self._pack([(times, batch.raw_uv, status, self._epoch_id)], reset_indices)
+        block = _OutputBlock(times, batch.raw_uv, status, self._epoch_id, reset_indices)
+        return self._pack([block])
 
     def flush_session(self) -> EmgResampledBatch | None:
         self._flushed = True
