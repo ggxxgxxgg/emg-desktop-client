@@ -290,7 +290,6 @@ def test_async_session_management_slow_http_upload_and_isolation(
         transport=httpx.MockTransport(slow_handler),
     )
     manager = CloudUploadManager(client, ledger, chunk_size=65536)
-    manager.worker.poll_interval = 0.05
     cfg = AppConfig(data_root_dir=str(tmp_path))
     panel = SessionManagementPanel(cfg, upload_manager=manager)
     panel.show()

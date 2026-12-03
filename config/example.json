@@ -74,7 +74,8 @@
     "source": "desktop",
     "chunk_size_bytes": 5242880,
     "freeze_upload_during_collection": true,
-    "device_label": "desktop-client-01"
+    "device_label": "desktop-client-01",
+    "max_concurrent_uploads": 5
   },
   "data_root_dir": "sessions"
 }

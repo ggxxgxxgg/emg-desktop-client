@@ -38,3 +38,18 @@ when enabling platform login/upload; they are not required for local capture.
 The `data_root_dir` value may contain spaces or non-ASCII characters. Model
 assets are loaded through `model_asset_buffer`, so a configured model path does
 not depend on an ASCII-only filesystem path.
+
+## Upload concurrency
+
+`cloud.max_concurrent_uploads` defaults to `5` and accepts only integers from
+`1` to `10`. Older configuration files without this field use `5`; booleans,
+floats and strings are rejected. The main window passes this value to the
+upload manager. The existing single-upload action remains available; batch
+selection and an on-screen concurrency control are handled by the next UI step.
+
+The manager can change the limit while running. Increasing it starts waiting
+jobs immediately; decreasing it lets current jobs finish before scheduling more.
+Collection freezes subsequent upload requests, including authentication refresh
+and retry, and blocks new submissions until collection stops. Task cancellation
+preserves acknowledged chunks for an explicit retry. See the
+[upload API contract](../src/emg_client/cloud/README.md) for UI integration.

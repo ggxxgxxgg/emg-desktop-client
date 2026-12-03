@@ -810,7 +810,7 @@ class SessionLedger(MetadataSyncRepository):
                              (str(path), current.st_size, current.st_mtime_ns)).fetchone()
             if row is None:
                 return False
-            if self._has_active_upload(db, row["session_id"], row["sha256"]):
+            if self._has_active_upload(db, row["session_id"]):
                 return False
             path.unlink()
             db.execute("UPDATE sessions SET bundle_missing = 1 WHERE session_id = ?",
@@ -818,10 +818,10 @@ class SessionLedger(MetadataSyncRepository):
             return True
 
     @staticmethod
-    def _has_active_upload(db: sqlite3.Connection, session_id: str, sha256: str) -> bool:
-        return db.execute("SELECT 1 FROM upload_jobs WHERE session_id = ? AND file_hash = ? "
+    def _has_active_upload(db: sqlite3.Connection, session_id: str) -> bool:
+        return db.execute("SELECT 1 FROM upload_jobs WHERE session_id = ? "
                           "AND status IN ('queued', 'uploading', 'ingesting') LIMIT 1",
-                          (session_id, sha256)).fetchone() is not None
+                          (session_id,)).fetchone() is not None
 
     def delete_session(self, session_id: str, *, delete_bundle: bool = True) -> bool:
         record = self.get_session(session_id)
@@ -838,7 +838,7 @@ class SessionLedger(MetadataSyncRepository):
                 return False
             if row["metadata_revision"] != row["metadata_synced_revision"]:
                 raise RuntimeError("元数据仍在同步，请等待完成或重试同步后再删除")
-            if self._has_active_upload(db, session_id, row["sha256"]):
+            if self._has_active_upload(db, session_id):
                 raise RuntimeError("当前实验正在上传，完成后才可删除")
             if delete_bundle:
                 Path(row["bundle_path"]).unlink(missing_ok=True)
@@ -847,6 +847,46 @@ class SessionLedger(MetadataSyncRepository):
 
     def export_bundle(self, session_id: str, destination: str | Path) -> Path:
         return self._export_current_bundle(session_id, destination)
+
+    def reserve_upload(
+        self, session_id: str, job_id: str, *, skip_uploaded: bool,
+    ) -> tuple[int, int] | None:
+        """Reserve a queued task using only a short transaction, before ZIP preparation.
+
+        The manager owns session deduplication. Notifications are emitted by it after
+        releasing its scheduling lock. Return (sent, total), or None for an uploaded
+        skip. Old interrupted jobs retain their resume data.
+        """
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,),
+            ).fetchone()
+            if row is None or row["bundle_missing"] or row["deleted_at"]:
+                raise ValueError("本地实验文件不可用")
+            if skip_uploaded and row["uploaded"]:
+                return None
+            previous = db.execute(
+                "SELECT * FROM upload_jobs WHERE session_id = ? AND file_hash = ? "
+                "ORDER BY updated_at DESC, rowid DESC LIMIT 1", (session_id, row["sha256"]),
+            ).fetchone()
+            db.execute("UPDATE upload_jobs SET status = 'paused' WHERE session_id = ? "
+                       "AND status IN ('queued', 'uploading', 'ingesting')", (session_id,))
+            db.execute(
+                """INSERT INTO upload_jobs(job_id, session_id, status, file_hash, upload_id,
+                    bytes_sent, total_bytes, updated_at) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?)""",
+                (job_id, session_id, row["sha256"], previous["upload_id"] if previous else None,
+                 previous["bytes_sent"] if previous else 0, row["size_bytes"],
+                 datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")),
+            )
+            return (previous["bytes_sent"] if previous else 0, row["size_bytes"])
+
+    def finish_upload_reservation(self, job_id: str, *, status: str, error: str | None) -> None:
+        """Release failed preparation/queued cancellation without erasing resume bytes."""
+        with self._connect() as db:
+            db.execute("UPDATE upload_jobs SET status = ?, error = ? WHERE job_id = ? "
+                       "AND status IN ('queued', 'uploading', 'ingesting')",
+                       (status, error, job_id))
 
     def save_upload_job(
         self, job_id: str, session_id: str, *,

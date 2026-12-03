@@ -1,4 +1,4 @@
-"""Serialized, resumable uploads for finalized EMG session bundles."""
+"""Bounded concurrent, resumable uploads for finalized EMG session bundles."""
 
 from __future__ import annotations
 
@@ -8,9 +8,10 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterable
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from emg_client.cloud.auth_client import ApiError, AuthClient
@@ -113,13 +114,19 @@ class ResumableUploadWorker:
         sleep: Callable[[float], None] | None = None,
         poll_interval: float = 1.0,
         max_polls: int = 300,
+        session_version: int | None = None,
+        job_id: str | None = None,
+        on_progress: Callable[[str, int, int], None] | None = None,
     ) -> None:
         self.client = client
         self.ledger = ledger
         self.gate = gate or CollectionUploadGate()
         self.chunk_size = max(64 * 1024, int(chunk_size))
         self._cancelled = threading.Event()
-        self._sleep = sleep if sleep is not None else self._cancelled.wait
+        self._sleep = sleep if sleep is not None else self._wait_delay
+        self._session_version = session_version
+        self._job_id = job_id
+        self._on_progress = on_progress
         self.poll_interval = max(0.0, poll_interval)
         self.max_polls = max(1, max_polls)
 
@@ -127,6 +134,8 @@ class ResumableUploadWorker:
         self._cancelled.set()
 
     def upload(self, requested: LocalSessionRecord) -> UploadResult:
+        if self._session_version is None:
+            self._session_version = self.client.session_version
         self._wait_until_open()
         path = Path(requested.bundle_path).resolve()
         record = self.ledger.sync_metadata(requested.session_id)
@@ -143,10 +152,10 @@ class ResumableUploadWorker:
         size = info.st_size
         file_hash = record.sha256
         job = self.ledger.get_upload_job_for_session(record.session_id, file_hash=file_hash)
-        job_id = (job or {}).get("job_id") or uuid.uuid4().hex
+        job_id = self._job_id or (job or {}).get("job_id") or uuid.uuid4().hex
         upload_id = str(job.get("upload_id")) if job and job.get("upload_id") else None
         sent = int(job.get("bytes_sent", 0)) if upload_id else 0
-        self.ledger.save_upload_job(
+        self._save_job(
             job_id,
             record.session_id,
             status="uploading",
@@ -175,7 +184,7 @@ class ResumableUploadWorker:
                     sent = 0
             if upload_id is None:
                 upload_id, chunk_size, uploaded_chunks = self._init_upload(record, path)
-                self.ledger.save_upload_job(
+                self._save_job(
                     job_id,
                     record.session_id,
                     status="uploading",
@@ -212,7 +221,7 @@ class ResumableUploadWorker:
                             raise RuntimeError(f"Bundle changed during upload: {path}")
                         self._put_chunk(upload_id, index, body)
                         sent += len(body)
-                        self.ledger.save_upload_job(
+                        self._save_job(
                             job_id,
                             record.session_id,
                             status="uploading",
@@ -230,7 +239,7 @@ class ResumableUploadWorker:
                 )
             sent = size
             if progress is None or self._ingest_status(progress) not in TERMINAL_INGEST_STATES:
-                self.ledger.save_upload_job(
+                self._save_job(
                     job_id, record.session_id, status="ingesting", upload_id=upload_id,
                     file_hash=file_hash, bytes_sent=size, total_bytes=size, error=None,
                 )
@@ -238,7 +247,7 @@ class ResumableUploadWorker:
             status = self._ingest_status(progress)
             experiment_id = progress.get("experiment_id")
             succeeded = status in {"succeeded", "completed"}
-            self.ledger.save_upload_job(
+            self._save_job(
                 job_id,
                 record.session_id,
                 status="completed" if succeeded else "failed",
@@ -269,8 +278,8 @@ class ResumableUploadWorker:
                     )
             return UploadResult(record.session_id, upload_id, file_hash, status, experiment_id)
         except Exception as exc:
-            paused = self._cancelled.is_set() or self.gate.frozen
-            self.ledger.save_upload_job(
+            paused = isinstance(exc, CancelledError)
+            self._save_job(
                 job_id,
                 record.session_id,
                 status="paused" if paused else "failed",
@@ -283,6 +292,11 @@ class ResumableUploadWorker:
                 error=str(exc),
             )
             raise
+
+    def _save_job(self, job_id: str, session_id: str, **fields) -> None:
+        self.ledger.save_upload_job(job_id, session_id, **fields)
+        if self._on_progress:
+            self._on_progress(fields["status"], fields["bytes_sent"], fields["total_bytes"])
 
     def _init_upload(self, record: LocalSessionRecord, path: Path) -> tuple[str, int, set[int]]:
         # The platform resumes by filename and byte size. Include the content hash so
@@ -339,16 +353,35 @@ class ResumableUploadWorker:
             delay = min(delay * 2, max_delay)
         raise TimeoutError(f"Timed out waiting for ingest_status for upload {upload_id}")
 
-    def _wait_until_open(self) -> None:
-        self.gate.wait_until_open()
+    def _check_task(self) -> None:
         if self._cancelled.is_set():
-            raise CancelledError("Upload stopped during application shutdown")
+            raise CancelledError("上传已取消，可从断点重试")
+        if self._session_version is not None:
+            self.client.require_session(self._session_version)
+
+    def _wait_until_open(self) -> None:
+        self._check_task()
+        while not self.gate.wait_until_open(timeout=0.1):
+            self._check_task()
+        self._check_task()
+
+    def _wait_delay(self, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while True:
+            self._check_task()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._cancelled.wait(min(remaining, 0.1))
 
     def _request_with_backoff(self, method: str, path: str, **kwargs):
         for attempt in range(5):
             self._wait_until_open()
             try:
-                return self.client.request(method, path, **kwargs)
+                return self.client.request(
+                    method, path, session_version=self._session_version,
+                    before_send=self._wait_until_open, **kwargs,
+                )
             except ApiError as exc:
                 if exc.status_code != 429 or attempt == 4:
                     raise
@@ -356,8 +389,51 @@ class ResumableUploadWorker:
         raise AssertionError("unreachable")
 
 
+@dataclass(frozen=True, slots=True)
+class UploadTaskSnapshot:
+    task_id: str
+    session_id: str
+    status: str
+    bytes_sent: int = 0
+    total_bytes: int = 0
+    error: str | None = None
+    active: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class UploadSubmission:
+    session_id: str
+    future: Future[UploadResult]
+
+
+@dataclass(frozen=True, slots=True)
+class UploadSkipped:
+    session_id: str
+    reason: str
+    future: Future[UploadResult] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BatchUploadSubmission:
+    accepted: tuple[UploadSubmission, ...]
+    skipped: tuple[UploadSkipped, ...]
+
+
+@dataclass(slots=True)
+class _UploadTask:
+    record: LocalSessionRecord
+    worker: ResumableUploadWorker
+    future: Future[UploadResult]
+    snapshot: UploadTaskSnapshot
+
+
 class CloudUploadManager:
-    """GUI-facing single-worker coordinator with collection freeze semantics."""
+    """FIFO scheduler; each task owns its worker, cancellation and public Future.
+
+    Ten executor threads are a capacity ceiling. Only the configured number of
+    jobs are dispatched, so shrinking never interrupts an in-flight chunk. Task
+    notifications reuse ledger.subscribe_changes and run outside scheduling locks.
+    """
 
     def __init__(
         self,
@@ -365,62 +441,250 @@ class CloudUploadManager:
         ledger: SessionLedger,
         *,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
+        max_concurrent_uploads: int = 5,
     ) -> None:
+        self._validate_limit(max_concurrent_uploads)
         self.client = client
         self.ledger = ledger
         self.gate = CollectionUploadGate()
-        self.worker = ResumableUploadWorker(client, ledger, gate=self.gate, chunk_size=chunk_size)
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="emg-upload")
+        self._chunk_size = chunk_size
+        self._limit = max_concurrent_uploads
+        self._executor = ThreadPoolExecutor(max_workers=10, thread_name_prefix="emg-upload")
         self._lock = threading.RLock()
         self._closed = False
-        self._futures: set[Future[UploadResult]] = set()
+        self._resources_closing = False
+        self._closed_event = threading.Event()
+        self._tasks: dict[str, _UploadTask] = {}
+        self._queue: deque[_UploadTask] = deque()
+        self._running: set[str] = set()
+
+    @staticmethod
+    def _validate_limit(value: int) -> None:
+        if type(value) is not int or not 1 <= value <= 10:
+            raise ValueError("max_concurrent_uploads must be an integer in [1, 10]")
+
+    @property
+    def max_concurrent_uploads(self) -> int:
+        with self._lock:
+            return self._limit
+
+    def set_max_concurrent_uploads(self, value: int) -> None:
+        self._validate_limit(value)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Upload manager is closed")
+            self._limit = value
+            self._dispatch_locked()
+        self.ledger.notify_changed(None)
+
+    @property
+    def active_session_ids(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(sid for sid, task in self._tasks.items() if task.snapshot.active)
+
+    def task_snapshots(self) -> tuple[UploadTaskSnapshot, ...]:
+        """Latest attempt per session, including terminal outcomes and frozen jobs."""
+        with self._lock:
+            frozen = self.gate.frozen
+            return tuple(
+                replace(task.snapshot, status="paused") if frozen and task.snapshot.active
+                else task.snapshot for task in self._tasks.values()
+            )
 
     def set_collection_active(self, active: bool) -> None:
         with self._lock:
-            if not self._closed:
-                self.gate.set_collection_active(active)
+            if self._closed:
+                return
+            self.gate.set_collection_active(active)
+            self._dispatch_locked()
         self.ledger.notify_changed(None)
 
+    def submit_bundles(self, records: Iterable[LocalSessionRecord]) -> BatchUploadSubmission:
+        """Atomically deduplicate by session; report active/already-uploaded skips.
+
+        Preparation failures belong to the accepted item's Future and do not stop
+        the rest of the batch. No archive or network I/O runs on the caller thread.
+        """
+        return self._submit(records, skip_uploaded=True)
+
     def submit_bundle(self, record: LocalSessionRecord) -> Future[UploadResult]:
+        result = self._submit((record,), skip_uploaded=False)
+        if result.accepted:
+            return result.accepted[0].future
+        # Duplicate single submission observes the original attempt, without a new job.
+        assert result.skipped[0].future is not None
+        return result.skipped[0].future
+
+    def _submit(self, records: Iterable[LocalSessionRecord], *,
+                skip_uploaded: bool) -> BatchUploadSubmission:
+        records = tuple(records)
+        version = self.client.session_version
+        accepted, skipped, failed = [], [], []
         with self._lock:
             if self._closed:
                 raise RuntimeError("Upload manager is closed")
             if self.gate.frozen:
                 raise UploadFrozen("Uploads are frozen while collection is active")
-            future = self._executor.submit(self.worker.upload, record)
-            self._futures.add(future)
-            future.add_done_callback(self._upload_finished)
-            return future
+            for record in records:
+                sid = record.session_id
+                previous = self._tasks.get(sid)
+                if previous and previous.snapshot.active:
+                    skipped.append(UploadSkipped(sid, "active", previous.future))
+                    continue
+                task_id = uuid.uuid4().hex
+                error = None
+                progress = (0, record.size_bytes)
+                try:
+                    reserved = self.ledger.reserve_upload(sid, task_id, skip_uploaded=skip_uploaded)
+                    if reserved is None:
+                        skipped.append(UploadSkipped(sid, "uploaded"))
+                        continue
+                    progress = reserved
+                except Exception as exc:
+                    error = exc
+                worker = ResumableUploadWorker(
+                    self.client, self.ledger, gate=self.gate, chunk_size=self._chunk_size,
+                    session_version=version, job_id=task_id,
+                    on_progress=lambda state, sent, total, sid=sid, tid=task_id:
+                        self._progress(sid, tid, state, sent, total),
+                )
+                task = _UploadTask(record, worker, Future(), UploadTaskSnapshot(
+                    task_id, sid, "queued", bytes_sent=progress[0], total_bytes=progress[1],
+                ))
+                self._tasks[sid] = task
+                accepted.append(UploadSubmission(sid, task.future))
+                task.future.add_done_callback(lambda future, task=task: self._future_done(task))
+                if error is None:
+                    self._queue.append(task)
+                else:
+                    # Keep resources alive until the error has been published below.
+                    self._running.add(task_id)
+                    failed.append((task, error))
+            self._dispatch_locked()
+        self.ledger.notify_changed(None)
+        for task, error in failed:
+            task.future.set_running_or_notify_cancel()
+            self._finish(task, None, error)
+        return BatchUploadSubmission(tuple(accepted), tuple(skipped))
 
-    def _upload_finished(self, future: Future[UploadResult]) -> None:
+    def _dispatch_locked(self) -> None:
+        while not self._closed and not self.gate.frozen and self._queue \
+                and len(self._running) < self._limit:
+            task = self._queue.popleft()
+            self._running.add(task.snapshot.task_id)
+            self._executor.submit(self._run, task)
+
+    def _run(self, task: _UploadTask) -> None:
+        result, error = None, None
+        try:
+            if not task.future.set_running_or_notify_cancel():
+                raise CancelledError("上传已取消，可从断点重试")
+            result = task.worker.upload(task.record)
+        except BaseException as exc:
+            error = exc
+        self._finish(task, result, error)
+
+    def _progress(self, sid: str, task_id: str, status: str, sent: int, total: int) -> None:
         with self._lock:
-            self._futures.discard(future)
-            if self._closed and not self._futures:
-                self.ledger.close()
+            task = self._tasks[sid]
+            if task.snapshot.task_id != task_id:
+                return
+            task.snapshot = replace(
+                task.snapshot, status=status, bytes_sent=sent, total_bytes=total,
+            )
+        self.ledger.notify_changed(sid)
+
+    def _finish(self, task: _UploadTask, result: UploadResult | None,
+                error: BaseException | None, *, queued_cancel: bool = False) -> None:
+        status = ("paused" if isinstance(error, CancelledError) else "failed") if error else (
+            "completed" if result and result.ingest_status in {"succeeded", "completed"}
+            else "failed"
+        )
+        message = str(error) if error else ("平台入库失败" if status == "failed" else None)
+        try:
+            self.ledger.finish_upload_reservation(
+                task.snapshot.task_id, status=status, error=message,
+            )
+        except Exception as exc:
+            error, status, message = error or exc, "failed", str(error or exc)
+        with self._lock:
+            task.snapshot = replace(task.snapshot, status=status, error=message, active=False)
+            self._running.discard(task.snapshot.task_id)
+            self._dispatch_locked()
+        self.ledger.notify_changed(task.record.session_id)
+        # Future callbacks may re-enter the manager. Never invoke them under its lock.
+        if queued_cancel:
+            task.future.cancel()
+            task.future.set_running_or_notify_cancel()
+        elif not task.future.cancelled():
+            if error is not None:
+                task.future.set_exception(error)
+            else:
+                task.future.set_result(result)
+        self._close_if_idle()
+
+    def _future_done(self, task: _UploadTask) -> None:
+        if task.future.cancelled():
+            self._cancel_task(task)
+
+    def cancel(self, session_id: str) -> bool:
+        with self._lock:
+            task = self._tasks.get(session_id)
+        return self._cancel_task(task) if task else False
+
+    def _cancel_task(self, task: _UploadTask) -> bool:
+        with self._lock:
+            if not task.snapshot.active:
+                return False
+            task.worker.cancel()
+            if task.snapshot.task_id in self._running:
+                return True
+            self._queue.remove(task)
+            self._running.add(task.snapshot.task_id)
+        self._finish(task, None, CancelledError("上传已取消，可从断点重试"), queued_cancel=True)
+        return True
 
     def replay_url(self, experiment_id: int | str) -> str:
         origin = self.client.base_url.removesuffix("/api/v1").rstrip("/")
         return f"{origin}/replay/{experiment_id}"
 
     def shutdown(self) -> None:
+        """Stop accepting work immediately; release resources after all tasks exit."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            self.worker.cancel()
+            tasks = tuple(self._tasks.values())
+            for task in tasks:
+                task.worker.cancel()
             self.gate.set_collection_active(False)
-            if not self._futures:
-                self.ledger.close()
-            self._executor.shutdown(wait=False, cancel_futures=True)
+        for task in tasks:
+            self._cancel_task(task)
+        self._executor.shutdown(wait=False)
+        self._close_if_idle()
+
+    def _close_if_idle(self) -> None:
+        with self._lock:
+            if not self._closed or self._resources_closing or any(
+                task.snapshot.active for task in self._tasks.values()
+            ):
+                return
+            self._resources_closing = True
+        try:
             self.client.close()
+        finally:
+            try:
+                self.ledger.close()
+            finally:
+                self._closed_event.set()
+
+    def wait_closed(self, timeout: float | None = None) -> bool:
+        """Wait for shutdown from a test/non-worker thread; the GUI never waits."""
+        return self._closed_event.wait(timeout)
 
 
 __all__ = [
-    "CloudUploadManager",
-    "CollectionUploadGate",
-    "DEFAULT_CHUNK_SIZE",
-    "ResumableUploadWorker",
-    "TERMINAL_INGEST_STATES",
-    "UploadFrozen",
-    "UploadResult",
+    "BatchUploadSubmission", "CloudUploadManager", "CollectionUploadGate", "DEFAULT_CHUNK_SIZE",
+    "ResumableUploadWorker", "TERMINAL_INGEST_STATES", "UploadFrozen", "UploadResult",
+    "UploadSkipped", "UploadSubmission", "UploadTaskSnapshot",
 ]

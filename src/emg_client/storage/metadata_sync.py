@@ -124,9 +124,9 @@ class MetadataSyncRepository:
             if row is None:
                 raise KeyError(session_id)
             if db.execute(
-                f"""SELECT 1 FROM upload_jobs WHERE session_id = ? AND file_hash = ?
+                f"""SELECT 1 FROM upload_jobs WHERE session_id = ?
                 AND status IN {_ACTIVE_JOBS} LIMIT 1""",
-                (session_id, row["sha256"]),
+                (session_id,),
             ).fetchone():
                 raise RuntimeError("当前实验正在上传或入库处理中，请等待完成后再修改本地元数据")
 

@@ -8,9 +8,12 @@ workers can use it without introducing an event loop into the acquisition GUI.
 from __future__ import annotations
 
 import json
+import math
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 
 import httpx
@@ -201,7 +204,10 @@ class AuthClient:
                 raise ApiError(0, "平台网络客户端已关闭", code="CLIENT_CLOSED")
             if self._http is None:
                 try:
-                    self._http = httpx.Client(transport=self._transport, timeout=30.0)
+                    self._http = httpx.Client(
+                        transport=self._transport, timeout=30.0,
+                        limits=httpx.Limits(max_connections=20, max_keepalive_connections=20),
+                    )
                 except (ValueError, ImportError, OSError):
                     # Exception text may contain proxy credentials. Show an actionable
                     # configuration error without exposing URLs or bypassing the proxy.
@@ -211,6 +217,16 @@ class AuthClient:
                         code="NETWORK_CONFIGURATION_INVALID",
                     ) from None
             return self._http
+
+    @property
+    def session_version(self) -> int:
+        """Identity generation, unchanged by access-token refresh."""
+        with self._refresh_lock:
+            return self._session_version
+
+    def require_session(self, version: int) -> None:
+        with self._refresh_lock:
+            self._require_session(version)
 
     @property
     def tokens(self) -> AuthTokens | None:
@@ -367,28 +383,31 @@ class AuthClient:
                 self._transport.close()
 
     def refresh(self, *, observed_version: int | None = None,
-                session_version: int | None = None) -> AuthTokens:
+                session_version: int | None = None,
+                before_send: Callable[[], None] | None = None) -> AuthTokens:
         with self._refresh_lock:
             version = self._session_version if session_version is None else session_version
-            self._require_session(version)
-            if (
-                observed_version is not None
-                and self._token_version != observed_version
-                and self._tokens
-            ):
-                return self._tokens
-            while self._refreshing:
-                self._refresh_lock.wait()
+            observed = self._token_version if observed_version is None else observed_version
+        while True:
+            with self._refresh_lock:
                 self._require_session(version)
-                if self._tokens and (
-                    observed_version is None or self._token_version != observed_version
-                ):
+                if self._token_version != observed and self._tokens:
                     return self._tokens
-            current = self._tokens
-            if current is None:
-                raise ApiError(401, "No saved refresh token", code="TOKEN_MISSING")
-            self._refreshing = True
+                if not self._refreshing:
+                    current = self._tokens
+                    if current is None:
+                        raise ApiError(401, "No saved refresh token", code="TOKEN_MISSING")
+                    self._refreshing = True
+                    break
+                self._refresh_lock.wait(timeout=0.1)
+            # A follower can cancel independently of a frozen/in-flight leader.
+            # The gate must never be waited on while holding the auth state lock.
+            if before_send:
+                before_send()
         try:
+            if before_send:
+                before_send()
+            self.require_session(version)
             response = self._get_http().request(
                 "POST", self._url("/auth/refresh"),
                 json={"refresh_token": current.refresh_token},
@@ -417,12 +436,17 @@ class AuthClient:
     def request(
         self, method: str, path: str, *, retry_auth: bool = True,
         business_401_codes: set[str] | None = None,
-        json_factory: Callable[[], dict] | None = None, **kwargs: Any,
+        json_factory: Callable[[], dict] | None = None,
+        session_version: int | None = None,
+        before_send: Callable[[], None] | None = None, **kwargs: Any,
     ) -> httpx.Response:
         with self._refresh_lock:
-            version = self._session_version
+            version = self._session_version if session_version is None else session_version
+            self._require_session(version)
 
         def send() -> tuple[httpx.Response, int]:
+            if before_send:
+                before_send()
             with self._refresh_lock:
                 self._require_session(version)
                 observed = self._token_version
@@ -446,7 +470,9 @@ class AuthClient:
         business_error = (response.status_code == 401 and business_401_codes
                           and self._error(response).code in business_401_codes)
         if response.status_code == 401 and retry_auth and not business_error:
-            self.refresh(observed_version=observed, session_version=version)
+            self.refresh(
+                observed_version=observed, session_version=version, before_send=before_send,
+            )
             response, _ = send()
         if response.status_code >= 400:
             raise self._error(response)
@@ -478,7 +504,14 @@ class AuthClient:
         try:
             retry_seconds = float(retry_after) if retry_after is not None else None
         except ValueError:
-            retry_seconds = None
+            try:
+                retry_seconds = (
+                    parsedate_to_datetime(retry_after) - datetime.now(UTC)
+                ).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                retry_seconds = None
+        if retry_seconds is not None:
+            retry_seconds = max(0.0, retry_seconds) if math.isfinite(retry_seconds) else None
         message = str(
             payload.get("detail")
             or payload.get("message")

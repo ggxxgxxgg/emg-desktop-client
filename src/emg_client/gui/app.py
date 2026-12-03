@@ -419,6 +419,7 @@ class EmgMainWindow(QMainWindow):
             self.cloud_client,
             SessionLedger(self.config.data_root_dir),
             chunk_size=self.config.cloud.chunk_size_bytes,
+            max_concurrent_uploads=self.config.cloud.max_concurrent_uploads,
         )
         self.account_controller = AccountController(self.cloud_client, self)
         self.account_controller.changed.connect(self._sync_account_state)

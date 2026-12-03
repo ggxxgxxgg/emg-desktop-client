@@ -236,9 +236,14 @@ def test_shutdown_closes_ledger_when_running_upload_exits(tmp_path: Path) -> Non
         assert finish_request.wait(5)
         return httpx.Response(201, json={"uploadId": "running"})
 
-    manager = CloudUploadManager(_client(handler), ledger)
+    pending_path = tmp_path / "pending.zip"
+    with ZipFile(pending_path, "w") as archive:
+        archive.writestr("manifest.json", json.dumps({"session_id": "pending"}))
+        archive.writestr("payload.bin", b"second")
+    pending_record = ledger.register_bundle(pending_path)
+    manager = CloudUploadManager(_client(handler), ledger, max_concurrent_uploads=1)
     active = manager.submit_bundle(record)
-    pending = manager.submit_bundle(record)
+    pending = manager.submit_bundle(pending_record)
     try:
         assert request_started.wait(5)
         manager.shutdown()

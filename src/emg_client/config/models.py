@@ -421,6 +421,7 @@ class CloudPlatformConfig:
     chunk_size_bytes: int = 5 * 1024 * 1024
     freeze_upload_during_collection: bool = True
     device_label: str = "desktop-client-01"
+    max_concurrent_uploads: int = 5
 
     def validate(self) -> None:
         if not self.base_url.startswith(("http://", "https://")):
@@ -433,6 +434,11 @@ class CloudPlatformConfig:
             )
         if self.chunk_size_bytes < 64 * 1024:
             raise ConfigValidationError("cloud.chunk_size_bytes must be >= 64 KiB")
+        if (type(self.max_concurrent_uploads) is not int
+                or not 1 <= self.max_concurrent_uploads <= 10):
+            raise ConfigValidationError(
+                "cloud.max_concurrent_uploads must be an integer in [1, 10]"
+            )
         if not self.device_label.strip():
             raise ConfigValidationError("cloud.device_label must not be empty")
 
