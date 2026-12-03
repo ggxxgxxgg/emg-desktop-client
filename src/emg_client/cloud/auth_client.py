@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -63,6 +64,25 @@ class AuthTokens:
             token_type=str(payload.get("token_type") or payload.get("tokenType") or "Bearer"),
             expires_in=int(payload.get("expires_in") or payload.get("expiresIn") or 0),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class UserProfile:
+    id: int | None = None
+    username: str = ""
+    role: str = "USER"
+    email: str | None = None
+    real_name: str | None = None
+    group_id: int | None = None
+    last_login_at: str | None = None
+
+    @property
+    def display_name(self) -> str:
+        return (self.real_name or "").strip() or self.username.strip() or "研究员"
+
+    @classmethod
+    def placeholder(cls) -> UserProfile:
+        return cls()
 
 
 class KeyringCredentialStore:
@@ -129,6 +149,51 @@ class AuthClient:
         self._token_version = 0
         self._refresh_lock = threading.Condition(threading.RLock())
         self._refreshing = False
+        self._session_version = 0
+        self._profile: UserProfile | None = None
+        self._listeners: set[Callable[[], None]] = set()
+        self._credential_lock = threading.Lock()
+
+    @property
+    def profile(self) -> UserProfile | None:
+        with self._refresh_lock:
+            return self._profile
+
+    def subscribe(self, callback: Callable[[], None]) -> Callable[[], None]:
+        with self._refresh_lock:
+            self._listeners.add(callback)
+
+        def unsubscribe() -> None:
+            with self._refresh_lock:
+                self._listeners.discard(callback)
+
+        return unsubscribe
+
+    def _notify(self) -> None:
+        # Subscribers only enqueue UI notifications; never perform I/O here.
+        for callback in tuple(self._listeners):
+            callback()
+
+    def _clear_session(self) -> None:
+        self._tokens = None
+        self._profile = None
+        self._token_version += 1
+        self._session_version += 1
+        self._refresh_lock.notify_all()
+        self._notify()
+
+    def _save_session(self) -> None:
+        # Serialize keyring writes without holding the state lock used by the GUI.
+        with self._credential_lock:
+            tokens = self.tokens
+            if tokens:
+                self._persist(tokens)
+            else:
+                self.credentials.delete_password(self.credential_service, self.device_label)
+
+    def _require_session(self, version: int) -> None:
+        if self._session_version != version:
+            raise ApiError(0, "账号状态已变更，请重试", code="SESSION_CHANGED")
 
     def _get_http(self) -> httpx.Client:
         with self._http_lock:
@@ -169,13 +234,16 @@ class AuthClient:
         value = self.credentials.get_password(self.credential_service, self.device_label)
         if not value:
             return None
-        try:
-            return AuthTokens.from_payload(json.loads(value))
-        except (ValueError, TypeError, json.JSONDecodeError):
-            self.credentials.delete_password(self.credential_service, self.device_label)
-            return None
+        payload = json.loads(value)
+        if not isinstance(payload, dict):
+            raise ValueError("Saved credentials must be an object")
+        return AuthTokens.from_payload(payload)
 
     def login(self, username: str, password: str) -> AuthTokens:
+        with self._refresh_lock:
+            self._session_version += 1
+            self._token_version += 1
+            version = self._session_version
         response = self._get_http().request(
             "POST", self._url("/auth/login"), json={"username": username, "password": password},
             headers={"X-Device-Label": self.device_label},
@@ -183,16 +251,26 @@ class AuthClient:
         payload = self._decode(response)
         tokens = AuthTokens.from_payload(payload)
         with self._refresh_lock:
+            self._require_session(version)
+            self._session_version += 1
             self._tokens = tokens
+            self._profile = UserProfile.placeholder()
             self._token_version += 1
-            self._persist(tokens)
             self._refresh_lock.notify_all()
+            self._notify()
+        self._save_session()
         return tokens
 
     def load_saved_session(self) -> AuthTokens | None:
         with self._refresh_lock:
+            if self._session_version:
+                return self._tokens
             observed_version = self._token_version
-        tokens = self._load()
+        invalid = False
+        try:
+            tokens = self._load()
+        except (ValueError, TypeError):
+            tokens, invalid = None, True
         with self._refresh_lock:
             # A slow keyring read must not replace a newer login or logout.
             if self._token_version != observed_version:
@@ -200,21 +278,76 @@ class AuthClient:
             self._tokens = tokens
             if tokens:
                 self._token_version += 1
+                self._session_version += 1
+                self._profile = UserProfile.placeholder()
+                self._notify()
+        if invalid:
+            self._save_session()
         return tokens
 
     def logout(self) -> None:
-        tokens = self.tokens
+        with self._refresh_lock:
+            tokens = self._tokens
+            self._clear_session()
+        self._save_session()
         if tokens:
             try:
-                self.request("POST", "/auth/logout", json={"refresh_token": tokens.refresh_token},
-                             retry_auth=False)
-            except ApiError:
+                self._get_http().request(
+                    "POST", self._url("/auth/logout"),
+                    json={"refresh_token": tokens.refresh_token},
+                    headers={"Authorization": f"Bearer {tokens.access_token}",
+                             "X-Device-Label": self.device_label},
+                )
+            except (ApiError, httpx.HTTPError):
                 pass
+
+    def me(self) -> UserProfile:
         with self._refresh_lock:
-            self._tokens = None
-            self._token_version += 1
-            self.credentials.delete_password(self.credential_service, self.device_label)
-            self._refresh_lock.notify_all()
+            version = self._session_version
+        try:
+            payload = self._decode(self.request("GET", "/auth/me"))
+        except ApiError as exc:
+            with self._refresh_lock:
+                if self._session_version == version and exc.status_code in (401, 403):
+                    self._clear_session()
+            if exc.status_code in (401, 403):
+                self._save_session()
+            raise
+        profile = UserProfile(**{key: payload[key] for key in UserProfile.__dataclass_fields__
+                                 if key in payload})
+        with self._refresh_lock:
+            self._require_session(version)
+            self._profile = profile
+            self._notify()
+        return profile
+
+    def register(self, *, username: str, password: str, email: str | None = None,
+                 real_name: str | None = None, reason: str | None = None) -> dict:
+        payload = {"username": username, "password": password}
+        for key, value in (("email", email), ("realName", real_name), ("reason", reason)):
+            if value and value.strip():
+                payload[key] = value.strip()
+        # Bypass authenticated request/retry, even when a session already exists.
+        http = self._get_http()
+        request = http.build_request(
+            "POST", self._url("/registration"), json=payload,
+            headers={"X-Device-Label": self.device_label},
+        )
+        request.headers.pop("Authorization", None)
+        response = http.send(request, auth=None)
+        result = self._decode(response)
+        result["message"] = result.get("message") or "申请已提交，审批通过后将通过邮件通知"
+        return result
+
+    def change_password(self, old_password: str, new_password: str) -> None:
+        # Build the body for EACH attempt: refresh rotation changes currentRefreshToken.
+        def body() -> dict:
+            tokens = self.tokens
+            return {"oldPassword": old_password, "newPassword": new_password,
+                    "currentRefreshToken": tokens.refresh_token if tokens else None}
+
+        self.request("POST", "/users/me/password", json_factory=body,
+                     business_401_codes={"INVALID_CREDENTIALS"})
 
     def list_devices(self) -> list[dict[str, Any]]:
         payload = self.request("GET", "/users/me/devices").json()
@@ -233,8 +366,11 @@ class AuthClient:
             elif self._transport is not None:
                 self._transport.close()
 
-    def refresh(self, *, observed_version: int | None = None) -> AuthTokens:
+    def refresh(self, *, observed_version: int | None = None,
+                session_version: int | None = None) -> AuthTokens:
         with self._refresh_lock:
+            version = self._session_version if session_version is None else session_version
+            self._require_session(version)
             if (
                 observed_version is not None
                 and self._token_version != observed_version
@@ -243,11 +379,12 @@ class AuthClient:
                 return self._tokens
             while self._refreshing:
                 self._refresh_lock.wait()
+                self._require_session(version)
                 if self._tokens and (
                     observed_version is None or self._token_version != observed_version
                 ):
                     return self._tokens
-            current = self._tokens or self._load()
+            current = self._tokens
             if current is None:
                 raise ApiError(401, "No saved refresh token", code="TOKEN_MISSING")
             self._refreshing = True
@@ -260,41 +397,60 @@ class AuthClient:
             payload = self._decode(response)
             tokens = AuthTokens.from_payload(payload)
             with self._refresh_lock:
+                self._require_session(version)
                 self._tokens = tokens
                 self._token_version += 1
-                self._persist(tokens)
-                return tokens
+            self._save_session()
+            return tokens
+        except ApiError as exc:
+            with self._refresh_lock:
+                if self._session_version == version and exc.status_code in (401, 403):
+                    self._clear_session()
+            if exc.status_code in (401, 403):
+                self._save_session()
+            raise
         finally:
             with self._refresh_lock:
                 self._refreshing = False
                 self._refresh_lock.notify_all()
 
     def request(
-        self, method: str, path: str, *, retry_auth: bool = True, **kwargs: Any
+        self, method: str, path: str, *, retry_auth: bool = True,
+        business_401_codes: set[str] | None = None,
+        json_factory: Callable[[], dict] | None = None, **kwargs: Any,
     ) -> httpx.Response:
-        observed = self._token_version
-        response = self._request_once(method, path, **kwargs)
-        if response.status_code == 401 and retry_auth:
-            try:
-                self.refresh(observed_version=observed)
-            except ApiError as exc:
-                raise self._error(response) from exc
-            response = self._request_once(method, path, **kwargs)
+        with self._refresh_lock:
+            version = self._session_version
+
+        def send() -> tuple[httpx.Response, int]:
+            with self._refresh_lock:
+                self._require_session(version)
+                observed = self._token_version
+                payload = dict(kwargs)
+                headers = dict(payload.pop("headers", {}) or {})
+                headers["X-Device-Label"] = self.device_label
+                tokens = self._tokens
+                if tokens:
+                    scheme = ("Bearer" if tokens.token_type.lower() == "bearer"
+                              else tokens.token_type)
+                    headers.setdefault("Authorization", f"{scheme} {tokens.access_token}")
+                if json_factory:
+                    payload["json"] = json_factory()
+            # Snapshot identity and body together; never hold the state lock during HTTP.
+            response = self._get_http().request(method, self._url(path), headers=headers, **payload)
+            with self._refresh_lock:
+                self._require_session(version)
+            return response, observed
+
+        response, observed = send()
+        business_error = (response.status_code == 401 and business_401_codes
+                          and self._error(response).code in business_401_codes)
+        if response.status_code == 401 and retry_auth and not business_error:
+            self.refresh(observed_version=observed, session_version=version)
+            response, _ = send()
         if response.status_code >= 400:
             raise self._error(response)
         return response
-
-    def _request_once(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
-        headers = dict(kwargs.pop("headers", {}) or {})
-        headers["X-Device-Label"] = self.device_label
-        tokens = self.tokens
-        if tokens and tokens.access_token:
-            # The platform returns lowercase `bearer` but its deployed filter expects
-            # the canonical header spelling. Apply this on every request, including
-            # saved sessions and refreshed tokens, without changing the stored token.
-            scheme = "Bearer" if tokens.token_type.lower() == "bearer" else tokens.token_type
-            headers.setdefault("Authorization", f"{scheme} {tokens.access_token}")
-        return self._get_http().request(method, self._url(path), headers=headers, **kwargs)
 
     def _url(self, path: str) -> str:
         return f"{self.base_url}/{path.lstrip('/')}"
@@ -340,5 +496,5 @@ PlatformAuthClient = AuthClient
 
 __all__ = [
     "ApiError", "AuthClient", "AuthTokens", "CredentialStore", "KeyringCredentialStore",
-    "PlatformAuthClient",
+    "PlatformAuthClient", "UserProfile",
 ]

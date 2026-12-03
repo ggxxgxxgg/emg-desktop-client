@@ -206,7 +206,8 @@ def test_offscreen_management_surface_exposes_cloud_actions(tmp_path: Path, monk
     assert panel.upload_button.text() == "上传到平台"
     assert panel.replay_button.text() == "打开平台回放"
     assert panel.sync_button.text() == "同步云端实验"
-    assert panel.login_button.text() == "登录"
+    assert panel.account_toggle.text() == "平台账号"
+    assert not hasattr(panel, "account_panel")
     window.cloud_upload_manager.shutdown()
     window.deleteLater()
     app.processEvents()

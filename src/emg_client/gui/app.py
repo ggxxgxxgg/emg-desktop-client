@@ -38,6 +38,7 @@ from emg_client import __version__
 from emg_client.cloud.auth_client import AuthClient
 from emg_client.cloud.upload_worker import CloudUploadManager
 from emg_client.config.models import AppConfig, ConfigValidationError
+from emg_client.gui.account_dialogs import AccountController
 from emg_client.gui.camera_monitor import CameraMonitor, CameraViewportStage
 from emg_client.gui.components import ActionBanner, EmgQualityStatus, MetricBadge, StatusPill
 from emg_client.gui.panels.camera_vision import CameraVisionPanel
@@ -419,6 +420,8 @@ class EmgMainWindow(QMainWindow):
             SessionLedger(self.config.data_root_dir),
             chunk_size=self.config.cloud.chunk_size_bytes,
         )
+        self.account_controller = AccountController(self.cloud_client, self)
+        self.account_controller.changed.connect(self._sync_account_state)
         self.ble_panel.sampling_changed.connect(self._on_sampling_changed)
         self.ble_panel.changed.connect(self.changed)
         self.processing_panel.update_requested.connect(self._on_processing_updated)
@@ -487,6 +490,7 @@ class EmgMainWindow(QMainWindow):
             self.config,
             parent=self.pages.widget(1),
             upload_manager=self.cloud_upload_manager,
+            account_controller=self.account_controller,
         )
         self._session_page_layout.addWidget(panel, 1)
         self._session_panel = panel
@@ -554,11 +558,27 @@ class EmgMainWindow(QMainWindow):
             time.perf_counter() - started
         ) * 1000)
         self._apply_restored_session_status()
+        self.account_controller.restore_profile()
 
     def _apply_restored_session_status(self) -> None:
-        if self._session_panel is not None and self._credential_restore_tokens is not None:
-            self._session_panel.account_status.setText("已恢复平台登录")
-            self._session_panel._sync_account_badge()
+        self._sync_account_state()
+
+    @Slot()
+    def _sync_account_state(self) -> None:
+        if not self._credential_restore_active:
+            return
+        profile = self.cloud_client.profile
+        logged_in = bool(self.cloud_client.access_token)
+        name = profile.display_name if profile else "研究员"
+        # Keep the header compact; the complete name remains available on hover.
+        metrics = self.account_button.fontMetrics()
+        self.account_button.setText(
+            metrics.elidedText(name, Qt.TextElideMode.ElideRight, 130)
+            if logged_in else "登录 / 未登录"
+        )
+        self.account_button.setToolTip(f"账号中心 · {name}" if logged_in else "登录或申请注册")
+        if self._session_panel is not None:
+            self._session_panel.sync_account_state()
 
     def _select_page(self, index: int) -> None:
         button = self._nav_group.button(index)
@@ -645,6 +665,11 @@ class EmgMainWindow(QMainWindow):
         self.drawer_button.setToolTip("展开或收起设备与参数面板 (Ctrl+Shift+D)")
         self.drawer_button.toggled.connect(self._toggle_drawer)
 
+        self.account_button = QPushButton("登录 / 未登录")
+        self.account_button.setProperty("role", "ghost")
+        self.account_button.setAccessibleName("平台账号")
+        self.account_button.clicked.connect(self.account_controller.open)
+
         self.theme_button = QPushButton()
         self.theme_button.setProperty("role", "ghost")
         self.theme_button.clicked.connect(self._toggle_theme)
@@ -657,6 +682,7 @@ class EmgMainWindow(QMainWindow):
             self.drop_badge,
             self.drawer_button,
             self.theme_button,
+            self.account_button,
         ):
             layout.addWidget(item)
         self.ble_panel.changed.connect(self.set_source_badge)
@@ -1018,6 +1044,7 @@ class EmgMainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self._credential_restore_active = False
         self._credential_restore_cancel.set()
+        self.account_controller.shutdown()
         self.closing.emit()
         if self.close_deferred:
             event.ignore()
@@ -1036,6 +1063,7 @@ def run_offscreen_smoke(config: AppConfig | None = None) -> dict[str, object]:
     if app is None:
         app = QApplication([])
     window = EmgMainWindow(config=config)
+    window._credential_restore_active = False  # Offline smoke never contacts the platform.
     window.show()
     app.processEvents()
     snapshot = {

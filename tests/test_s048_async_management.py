@@ -270,9 +270,9 @@ def test_invalid_summary_reports_failure_without_rescan(panel, monkeypatch):
 
 
 def test_authentication_does_not_wait_for_unrelated_disk_task(panel):
-    from types import SimpleNamespace
-
-    from emg_client.cloud.auth_client import ApiError
+    from emg_client.cloud.auth_client import ApiError, AuthClient
+    from emg_client.gui.account_dialogs import LoginRegisterDialog
+    from tests.test_s013_cloud_integration import MemoryCredentials
 
     entered, release = threading.Event(), threading.Event()
 
@@ -282,20 +282,25 @@ def test_authentication_does_not_wait_for_unrelated_disk_task(panel):
 
     panel.backend.storage.submit("blocked-disk", busy)
     wait_until(entered.is_set)
-    panel.upload_manager = SimpleNamespace(
-        client=SimpleNamespace(access_token=None), gate=SimpleNamespace(frozen=False),
-    )
-    try:
-        def login():
-            raise ApiError(0, "代理地址格式错误")
+    client = AuthClient("http://platform.invalid", credentials=MemoryCredentials())
 
-        panel._run_net_task("login", "正在登录平台…", login)
-        wait_until(lambda: not panel.is_cloud_busy(), timeout=1)
-        assert "登录失败" in panel.account_status.text()
-        assert "代理" in panel.account_status.text()
+    def login(*_args):
+        raise ApiError(0, "代理地址格式错误")
+
+    client.login = login
+    dialog = LoginRegisterDialog(client, panel)
+    try:
+        dialog.open()
+        dialog.username.setText("user")
+        dialog.password.setText("password")
+        dialog.submit()
+        wait_until(lambda: not dialog.busy, timeout=1)
+        assert "代理" in dialog.error.text()
         assert not release.is_set()
     finally:
         release.set()
+        dialog.close()
+        client.close()
 
 
 def test_export_does_not_silently_use_old_version_after_editor_commit_failed(

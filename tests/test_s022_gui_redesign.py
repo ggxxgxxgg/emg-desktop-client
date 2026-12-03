@@ -303,7 +303,8 @@ def test_async_session_management_slow_http_upload_and_isolation(
         # Unauthenticated upload preserves selection, guides login, never creates upload task
         panel.upload_selected()
         assert panel._selected_id() == selected_before
-        assert panel.account_panel.isVisible()
+        dialog = panel.account_controller.dialog
+        assert dialog.isVisible()
         assert state["upload_calls"] == 0
 
         # Async login must NOT block Qt timer ticks on the main thread
@@ -313,19 +314,19 @@ def test_async_session_management_slow_http_upload_and_isolation(
         probe_timer.timeout.connect(lambda: ticks.append(1))
         probe_timer.start()
 
-        panel.username_edit.setText("researcher")
-        panel.password_edit.setText("secret")
+        dialog.username.setText("researcher")
+        dialog.password.setText("secret")
         t0 = time.monotonic()
-        panel.login_platform()
+        dialog.submit()
         elapsed_call = time.monotonic() - t0
         assert elapsed_call < 0.05
-        assert panel.is_cloud_busy()
+        assert dialog.busy
 
         deadline = time.monotonic() + 3.0
-        while panel.is_cloud_busy() and time.monotonic() < deadline:
+        while dialog.busy and time.monotonic() < deadline:
             QTest.qWait(20)
         probe_timer.stop()
-        assert not panel.is_cloud_busy()
+        assert not dialog.busy
         assert len(ticks) >= 2
         assert "已登录" in panel.account_status.text()
         assert state["upload_calls"] == 0  # Login never auto-uploads without explicit user click

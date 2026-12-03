@@ -37,6 +37,7 @@ from emg_client.cloud.auth_client import ApiError
 from emg_client.cloud.mirror_sync import MetadataConflict, MirrorSyncClient
 from emg_client.cloud.upload_worker import CloudUploadManager
 from emg_client.config.models import AppConfig
+from emg_client.gui.account_dialogs import AccountController
 from emg_client.gui.components import CollapsibleSectionCard, StatusPill
 from emg_client.gui.session_inspector import SessionInspector
 from emg_client.gui.session_model import SessionTableModel
@@ -54,7 +55,8 @@ class SessionManagementPanel(QWidget):
     task_failed = Signal(str, str)
 
     def __init__(self, config: AppConfig, parent: QWidget | None = None,
-                 upload_manager: CloudUploadManager | None = None) -> None:
+                 upload_manager: CloudUploadManager | None = None,
+                 account_controller: AccountController | None = None) -> None:
         super().__init__(parent)
         self.config = config
         self.upload_manager = upload_manager
@@ -100,14 +102,21 @@ class SessionManagementPanel(QWidget):
         self._change_timer.setSingleShot(True)
         self._change_timer.setInterval(50)
         self._change_timer.timeout.connect(self._drain_changes)
+        self.account_controller = account_controller
+        self._owns_account_controller = account_controller is None and upload_manager is not None
+        if self._owns_account_controller:
+            self.account_controller = AccountController(upload_manager.client, self)
         self._build_ui()
+        if self.account_controller:
+            self.account_controller.changed.connect(self.sync_account_state)
+        self.sync_account_state()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
 
-        # Top Toolbar: Filters + Account Drawer Toggle + Cloud Sync
+        # Top toolbar: filters, shared account entry, and cloud sync
         toolbar = QFrame(self)
         toolbar.setProperty("role", "surface")
         tb_layout = QVBoxLayout(toolbar)
@@ -139,7 +148,7 @@ class SessionManagementPanel(QWidget):
 
         self.account_pill = StatusPill("未登录", "neutral")
         self.account_toggle = QPushButton("平台账号")
-        self.account_toggle.setCheckable(True)
+        self.account_toggle.clicked.connect(self.open_account)
         self.sync_button = QPushButton("同步云端实验")
         self.sync_button.clicked.connect(self.sync_cloud)
 
@@ -153,41 +162,10 @@ class SessionManagementPanel(QWidget):
         filter_row.addWidget(self.sync_button)
         tb_layout.addLayout(filter_row)
 
-        # Collapsible Account Panel (keeps login separate from selected session details)
-        self.account_panel = QFrame(toolbar)
-        self.account_panel.setProperty("role", "subtleCard")
-        acc_layout = QHBoxLayout(self.account_panel)
-        acc_layout.setContentsMargins(10, 8, 10, 8)
-        acc_layout.setSpacing(8)
-        self.username_edit = QLineEdit()
-        self.username_edit.setPlaceholderText("平台用户名")
-        self.username_edit.setMaximumWidth(180)
-        self.password_edit = QLineEdit()
-        self.password_edit.setPlaceholderText("密码")
-        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.password_edit.setMaximumWidth(180)
-        self.login_button = QPushButton("登录")
-        self.login_button.setProperty("role", "accent")
-        self.login_button.clicked.connect(self.login_platform)
-        self.logout_button = QPushButton("登出")
-        self.logout_button.clicked.connect(self.logout_platform)
-        self.devices_button = QPushButton("刷新设备")
-        self.devices_button.clicked.connect(self.refresh_devices)
         self.account_status = QLabel("未登录平台；登录后可上传实验与同步云端记录。")
         self.account_status.setProperty("role", "caption")
         self.account_status.setWordWrap(True)
-        for widget in (
-            self.username_edit,
-            self.password_edit,
-            self.login_button,
-            self.logout_button,
-            self.devices_button,
-        ):
-            acc_layout.addWidget(widget)
-        acc_layout.addWidget(self.account_status, 1)
-        self.account_panel.hide()
-        self.account_toggle.toggled.connect(self.account_panel.setVisible)
-        tb_layout.addWidget(self.account_panel)
+        tb_layout.addWidget(self.account_status)
         root.addWidget(toolbar)
 
         # Master-Detail Split Area
@@ -473,6 +451,8 @@ class SessionManagementPanel(QWidget):
         return self._net_future is not None
 
     def shutdown(self) -> None:
+        if self._owns_account_controller:
+            self.account_controller.shutdown()
         if self._closed:
             return
         self._flush_pending_metadata_save()
@@ -758,7 +738,6 @@ class SessionManagementPanel(QWidget):
         elif operation.startswith("net:"):
             self._net_future = None
             action = {
-                "net:login": "登录", "net:logout": "登出", "net:devices": "设备列表",
                 "net:sync": "同步", "net:meta_sync": "平台元数据同步",
             }.get(operation, "平台操作")
             self.account_status.setText(f"{action}失败：{error}")
@@ -824,10 +803,15 @@ class SessionManagementPanel(QWidget):
             self.upload_status.setText("请在左侧列表选择一条实验记录。")
 
     def _sync_account_badge(self) -> None:
-        logged_in = self.upload_manager and self.upload_manager.client.access_token is not None
+        client = self.upload_manager.client if self.upload_manager else None
+        logged_in = client and client.access_token is not None
+        profile = client.profile if client else None
+        name = (profile.display_name if profile else "研究员") if logged_in else "未登录"
         self.account_pill.set_status(
-            "已登录平台" if logged_in else "未登录", "positive" if logged_in else "neutral",
+            self.account_pill.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 130),
+            "positive" if logged_in else "neutral",
         )
+        self.account_pill.setToolTip(name)
 
     def _set_action_state(self, enabled: bool) -> None:
         for button in (self.open_button, self.export_button, self.delete_button,
@@ -857,10 +841,8 @@ class SessionManagementPanel(QWidget):
         self.sync_meta_button.setEnabled(bool(
             available and record and exp_id is not None and not self.is_cloud_busy(),
         ))
-        for button in (
-            self.sync_button, self.login_button, self.logout_button, self.devices_button,
-        ):
-            button.setEnabled(available and not self.is_cloud_busy())
+        self.sync_button.setEnabled(available and not self.is_cloud_busy())
+        self.account_toggle.setEnabled(available)
         self.export_button.setEnabled(bool(record and "export" not in self._storage_busy))
         self.delete_button.setEnabled(bool(record and not active and
                                           "delete" not in self._storage_busy))
@@ -917,19 +899,7 @@ class SessionManagementPanel(QWidget):
 
     def _complete_network(self, op: str, result) -> None:
         self._net_future = None
-        if op == "login":
-            self.password_edit.clear()
-            self.account_status.setText("已登录平台，可手动上传选中实验或同步云端记录。")
-        elif op == "logout":
-            self.account_status.setText("已登出平台账号。")
-        elif op == "devices":
-            devices = result or []
-            current = next((item for item in devices if item.get("isCurrent")), None)
-            self.account_status.setText(
-                f"已登记设备 {len(devices)} 台"
-                + (f"，当前设备 {current.get('deviceLabel')}" if current else ""),
-            )
-        elif op == "sync":
+        if op == "sync":
             self.account_status.setText(
                 f"云端同步完成：更新 {sum(item.applied for item in result)} 条，"
                 f"清理 {sum(item.purged for item in result)} 条。",
@@ -947,25 +917,22 @@ class SessionManagementPanel(QWidget):
                 self._request_snapshot(self._net_session_id)
         self._sync_account_badge()
 
-    def login_platform(self) -> None:
-        if not self.upload_manager:
+    @Slot()
+    def sync_account_state(self) -> None:
+        if self._closed:
             return
-        username, password = self.username_edit.text().strip(), self.password_edit.text()
-        if not username or not password:
-            self.account_toggle.setChecked(True)
-            self.account_status.setText("请输入用户名和密码")
-            return
-        self._run_net_task("login", "正在登录平台…",
-                           partial(self.upload_manager.client.login, username, password))
+        self._sync_account_badge()
+        logged_in = self.upload_manager and self.upload_manager.client.access_token
+        self.account_status.setText(
+            "已登录平台，可手动上传实验与同步云端记录。" if logged_in
+            else "未登录平台；登录后可上传实验与同步云端记录。"
+        )
+        self._update_cloud_buttons()
 
-    def logout_platform(self) -> None:
-        if self.upload_manager:
-            self._run_net_task("logout", "正在登出平台…", self.upload_manager.client.logout)
-
-    def refresh_devices(self) -> None:
-        if self.upload_manager:
-            self._run_net_task("devices", "正在查询已登记设备…",
-                               self.upload_manager.client.list_devices)
+    @Slot()
+    def open_account(self) -> None:
+        if self.account_controller:
+            self.account_controller.open()
 
     def upload_selected(self) -> None:
         self._flush_pending_metadata_save()
@@ -973,10 +940,9 @@ class SessionManagementPanel(QWidget):
         if not record or not self.upload_manager or self._upload_session_id is not None:
             return
         if self.upload_manager.client.access_token is None:
-            self.account_toggle.setChecked(True)
+            self.open_account()
             self.account_status.setText("请先登录平台；登录成功后请再次点击“上传到平台”。")
-            self.upload_status.setText("尚未登录平台，请先在上方登录（当前选中实验已保留）。")
-            self.username_edit.setFocus()
+            self.upload_status.setText("尚未登录平台，请先登录（当前选中实验已保留）。")
             return
         if self.upload_manager.gate.frozen:
             self.upload_status.setText("采集进行中，暂不可开始上传。")
@@ -1007,7 +973,7 @@ class SessionManagementPanel(QWidget):
 
     def sync_cloud(self) -> None:
         if not self.upload_manager or self.upload_manager.client.access_token is None:
-            self.account_toggle.setChecked(True)
+            self.open_account()
             self.account_status.setText("请先登录平台后再同步云端实验。")
             return
         mirror = MirrorSyncClient(self.upload_manager.client, self.ledger)
@@ -1019,7 +985,7 @@ class SessionManagementPanel(QWidget):
         if not record or not self.upload_manager:
             return
         if self.upload_manager.client.access_token is None:
-            self.account_toggle.setChecked(True)
+            self.open_account()
             self.account_status.setText("请先登录平台后再同步实验元数据。")
             return
         sid, ledger, client = record.session_id, self.ledger, self.upload_manager.client

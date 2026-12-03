@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 
+import httpx
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtGui import QFont, QPalette
 from PySide6.QtWidgets import QApplication
@@ -70,6 +71,9 @@ def test_saved_credentials_restore_off_gui_thread_and_update_lazy_page(
 
     monkeypatch.setattr(AuthClient, "load_saved_session", slow_restore)
     window = EmgMainWindow(AppConfig(data_root_dir=str(tmp_path)))
+    window.cloud_client._transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"username": "researcher"}),
+    )
     try:
         window.show()
         app.processEvents()
@@ -84,8 +88,8 @@ def test_saved_credentials_restore_off_gui_thread_and_update_lazy_page(
             app.processEvents()
             time.sleep(0.005)
         assert window._credential_restore_finished
-        assert panel.account_status.text() == "已恢复平台登录"
-        assert panel.account_pill.text() == "已登录平台"
+        assert "已登录平台" in panel.account_status.text()
+        assert panel.account_pill.text() in ("研究员", "researcher")
     finally:
         release.set()
         _dispose(app, window)
