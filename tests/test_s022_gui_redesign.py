@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -401,6 +402,49 @@ def test_ble_scan_dialog_unnamed_filter_and_diagnostics(
     dialog.copy_path_button.click()
     assert QApplication.clipboard().text() == "/tmp/scan/report.json"
     dialog.hide()
+
+
+@pytest.mark.parametrize(("channel", "sample_count"), [(None, 0), (None, 200), (7, 200)])
+def test_emg_popout_button_opens_current_view(
+    workbench: EmgMainWindow, qapp: QApplication, monkeypatch: pytest.MonkeyPatch,
+    channel: int | None, sample_count: int,
+) -> None:
+    errors: list[BaseException] = []
+    monkeypatch.setattr(sys, "excepthook", lambda _kind, exc, _tb: errors.append(exc))
+    wf = workbench.waveform_monitor
+    if sample_count:
+        wf.append_batch(_emg_batch(0, sample_count))
+    wf.set_focused_channel(channel)
+
+    # Exercise clicked(bool), which is absent when calling the opening method directly.
+    QTest.mouseClick(workbench.emg_popout_button, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    assert not errors
+    dlg = workbench._emg_zoom_dialog
+    assert dlg is not None and dlg.isVisible()
+    assert dlg.monitor.focused_channel is channel
+    assert dlg.monitor.sample_count == sample_count
+    assert not dlg.isModal()
+    assert workbench.camera_pane.isVisible()
+
+    # Another click must show the same window, preserving its independently chosen channel.
+    dlg.monitor.set_focused_channel(4)
+    dlg.hide()
+    QTest.mouseClick(workbench.emg_popout_button, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    assert not errors
+    assert workbench._emg_zoom_dialog is dlg and dlg.isVisible()
+    assert dlg.monitor.focused_channel == 4
+
+    dlg.close()
+    qapp.processEvents()
+    assert workbench._emg_zoom_dialog is None
+    QTest.mouseClick(workbench.emg_popout_button, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    assert not errors
+    reopened = workbench._emg_zoom_dialog
+    assert reopened is not None and reopened.isVisible()
+    assert reopened.monitor.focused_channel is channel
 
 
 def test_emg_gain_zoom_channel_step_double_click_and_popout(

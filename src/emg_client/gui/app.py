@@ -704,7 +704,7 @@ class EmgMainWindow(QMainWindow):
         self.emg_popout_button = QPushButton("放大窗口")
         self.emg_popout_button.setProperty("role", "ghost")
         self.emg_popout_button.setToolTip("打开独立可最大化 EMG 放大窗口（不遮挡右侧摄像头画面）")
-        self.emg_popout_button.clicked.connect(self.open_emg_zoom_dialog)
+        self.emg_popout_button.clicked.connect(lambda: self.open_emg_zoom_dialog())
         wf_header.addWidget(self.emg_popout_button)
         self.emg_focus_button = QPushButton("聚焦波形")
         self.emg_focus_button.setProperty("role", "ghost")
