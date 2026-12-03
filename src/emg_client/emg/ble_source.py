@@ -10,6 +10,7 @@ import re
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from enum import StrEnum
@@ -315,6 +316,11 @@ class BleGattTransport(ABC):
     def async_errors(self) -> list[str]:
         return []
 
+    @property
+    def connection_events(self) -> list[dict[str, Any]]:
+        """Bounded native connection evidence, when provided by the backend."""
+        return []
+
     @abstractmethod
     def connect(
         self,
@@ -380,6 +386,21 @@ class BleakGattTransport(BleGattTransport):
         self._pending: set[Any] = set()
         self._mtu_details: dict[str, Any] = {"observation": "not_observed", "error": None}
         self._async_errors: list[str] = []
+        self._connection_events_lock = threading.Lock()
+        self._connection_events: deque[dict[str, Any]] = deque(maxlen=32)
+
+    @property
+    def connection_events(self) -> list[dict[str, Any]]:
+        with self._connection_events_lock:
+            return [dict(event) for event in self._connection_events]
+
+    def _diagnostic_event(self, name: str, **details: Any) -> None:
+        with self._connection_events_lock:
+            self._connection_events.append({
+                "event": name, "host_mono_ns": time.monotonic_ns(),
+                "wall_time_ns": time.time_ns(), **details,
+            })
+        super()._diagnostic_event(name, **details)
 
     @property
     def mtu_details(self) -> dict[str, Any]:
@@ -579,15 +600,19 @@ class BleakGattTransport(BleGattTransport):
         ]
 
         async def _do_connect() -> tuple[str, int | None]:
+            with self._connection_events_lock:
+                self._connection_events.clear()
             ready = False
 
             def _on_disconnected(disconnected_client: Any) -> None:
                 nonlocal ready
-                if disconnected_client is not self._client or not ready:
-                    logger.debug("Ignoring inactive/connecting client's disconnect: %s", device_id)
+                if disconnected_client is not self._client:
+                    logger.debug("Ignoring inactive client's disconnect: %s", device_id)
+                    return
+                self._diagnostic_event("native_disconnected", connection_ready=ready)
+                if not ready:
                     return
                 ready = False
-                self._diagnostic_event("native_disconnected")
                 if disconnect_cb is not None:
                     disconnect_cb()
 
@@ -604,14 +629,13 @@ class BleakGattTransport(BleGattTransport):
             self._client = client
             try:
                 logger.debug("GATT connect/services begin: %s", device_id)
-                if self.diagnostic_callback is not None:
-                    details = getattr(raw_device, "details", None)
-                    self._diagnostic_event(
-                        "native_connect_started", device_id=device_id,
-                        timeout_s=timeout_s, services=requested_services,
-                        controller=self._bluez_adapter,
-                        descriptor_path=details.get("path") if isinstance(details, dict) else None,
-                    )
+                details = getattr(raw_device, "details", None)
+                self._diagnostic_event(
+                    "native_connect_started", device_id=device_id,
+                    timeout_s=timeout_s, services=requested_services,
+                    controller=self._bluez_adapter,
+                    descriptor_path=details.get("path") if isinstance(details, dict) else None,
+                )
                 await client.connect()
                 self._diagnostic_event("native_connect_finished")
                 logger.debug("GATT services resolved: %s", device_id)
@@ -664,6 +688,7 @@ class BleakGattTransport(BleGattTransport):
                 if self._client is client:
                     self._client = None
                 try:
+                    self._diagnostic_event("native_disconnect_requested", reason="connect_failed")
                     await asyncio.wait_for(client.disconnect(), timeout=5.0)
                 except Exception as exc:
                     self._record_backend_error("Failed connection cleanup", exc)
@@ -676,6 +701,7 @@ class BleakGattTransport(BleGattTransport):
         self._client = None
         if client is not None:
             try:
+                self._diagnostic_event("native_disconnect_requested", reason="disconnect")
                 self._run_coro(client.disconnect(), timeout_s=5.0)
             except Exception as exc:
                 self._record_backend_error("GATT disconnect cleanup", exc)
@@ -1245,6 +1271,10 @@ class BleakEmgSource(EmgDeviceSource):
     def cache_discovered_device(self, device: BleDiscoveredDevice) -> None:
         """Reuse a device descriptor scanned by the worker on this transport."""
         self._discovered_cache[device.device_id] = device
+
+    def forget_discovered_device(self) -> None:
+        """Require fresh discovery of this target after a failed connection."""
+        self._discovered_cache.pop(self._device_id, None)
 
     @property
     def discovered_device(self) -> BleDiscoveredDevice | None:

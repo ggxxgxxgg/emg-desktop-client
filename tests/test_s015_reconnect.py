@@ -94,6 +94,15 @@ def test_failed_connect_cleanup_preserves_original_error_and_releases_owner(monk
             transport.connect(TARGET, disconnect_cb=lambda: disconnects.append(1))
         assert not disconnects
         assert transport._client is None
+        events = transport.connection_events
+        assert [event["event"] for event in events] == [
+            "native_connect_started", "native_disconnected", "native_connect_failed",
+            "native_disconnect_requested",
+        ]
+        assert events[1]["connection_ready"] is False
+        assert events[2]["error"] == "failed to discover services, device disconnected"
+        assert events[3]["reason"] == "connect_failed"
+        assert all(event["host_mono_ns"] > 0 and event["wall_time_ns"] > 0 for event in events)
     finally:
         transport.close()
 

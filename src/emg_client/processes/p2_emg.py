@@ -408,6 +408,19 @@ class P2EmgRuntime:
                 "请确认腕带已完成开机，再点击连接和开始采集；若再次出现，请检查错误报告。"
             )
         payload = self.build_telemetry_payload(**detail)
+        self._write_error_report(payload)
+        self._session_errors.append({
+            key: payload[key] for key in (
+                "error", "operation", "error_type", "device_response", "diagnostic_path",
+                "diagnostic_write_error",
+            ) if key in payload
+        })
+        self.emit_status(StatusEventType.ERROR, correlation_id=correlation_id, payload=payload)
+
+    def _write_error_report(self, payload: dict[str, Any]) -> None:
+        if isinstance(self._source, BleakEmgSource):
+            payload["last_native_connection_events"] = self._source.transport.connection_events
+            payload["backend_errors"] = self._source.transport.async_errors
         directory = Path(self._config.data_root_dir) / "diagnostics" / "emg-errors"
         report = directory / (datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ") + f"-{self._pid}.json")
         try:
@@ -419,13 +432,6 @@ class P2EmgRuntime:
         except OSError as write_error:
             payload.pop("diagnostic_path", None)
             payload["diagnostic_write_error"] = str(write_error)
-        self._session_errors.append({
-            key: payload[key] for key in (
-                "error", "operation", "error_type", "device_response", "diagnostic_path",
-                "diagnostic_write_error",
-            ) if key in payload
-        })
-        self.emit_status(StatusEventType.ERROR, correlation_id=correlation_id, payload=payload)
 
     def _resolve_pipeline_update_config(
         self, payload: dict[str, Any],
@@ -586,6 +592,9 @@ class P2EmgRuntime:
         except Exception:
             # Phase 1 can fail after the underlying GATT link is established.
             if gatt_probe is None:
+                if isinstance(self._source, BleakEmgSource):
+                    self._ble_devices.pop(self._source.device_id, None)
+                    self._source.forget_discovered_device()
                 self._source.disconnect()
             raise
 
@@ -795,7 +804,12 @@ class P2EmgRuntime:
                 payload = self.build_telemetry_payload()
         except Exception as exc:
             event = StatusEventType.ERROR
-            payload = self.build_telemetry_payload(error=f"EMG device operation failed: {exc}")
+            payload = self.build_telemetry_payload(
+                error=f"EMG device operation failed: {exc}",
+                operation=cmd.command_type.value, error_type=type(exc).__name__,
+                traceback=traceback.format_exc(),
+            )
+            self._write_error_report(payload)
         self.emit_status(event, correlation_id=cmd.command_id, payload=payload)
 
     def handle_command(self, cmd: ControlCommand) -> bool:
