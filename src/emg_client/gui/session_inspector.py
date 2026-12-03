@@ -41,7 +41,8 @@ class Draft:
 
 
 def metadata_values(record: LocalSessionRecord) -> dict[str, Any]:
-    return {"subject_id": record.subject_id, "hand_side": record.hand_side,
+    return {"experiment_name": record.display_name,
+            "subject_id": record.subject_id, "hand_side": record.hand_side,
             "task": None if record.task == "free" else record.task, "notes": record.notes}
 
 
@@ -58,6 +59,7 @@ class SessionInspector(QFrame):
         self._populating = False
         self._generation = 0
         self._build_ui()
+        self.meta_name_edit.textChanged.connect(self._remember)
         self.meta_subject_edit.textChanged.connect(self._remember)
         self.meta_task_edit.textChanged.connect(self._remember)
         # Remember the hand value before the commit signal fires.
@@ -110,6 +112,12 @@ class SessionInspector(QFrame):
         )
         self.summary_mode_label = _ro_value("—")
 
+        self.meta_name_edit = QLineEdit(self.summary_grid_widget)
+        self.meta_name_edit.setPlaceholderText("留空恢复默认时间名称")
+        self.meta_name_edit.setAccessibleName("实验名称")
+        self.meta_name_edit.setMaxLength(200)
+        self.meta_name_edit.editingFinished.connect(self.commit_requested)
+
         self.meta_subject_edit = QLineEdit(self.summary_grid_widget)
         self.meta_subject_edit.setPlaceholderText("输入受试者 ID（回车或失焦自动保存）")
         self.meta_subject_edit.setAccessibleName("受试者 ID")
@@ -138,18 +146,19 @@ class SessionInspector(QFrame):
         self.summary_source_label = _ro_value("—")
         self.summary_size_label = _ro_value("—")
 
-        _add_summary_row(0, "会话 ID", self.summary_session_label)
-        _add_summary_row(1, "采集模式", self.summary_mode_label)
-        _add_summary_row(2, "受试者 ID", self.meta_subject_edit)
-        _add_summary_row(3, "采集手别", self.meta_hand_combo)
-        _add_summary_row(4, "实验任务", self.meta_task_edit)
-        _add_summary_row(5, "实验备注", self.meta_notes_edit, top_align=True)
-        _add_summary_row(6, "来源与采样", self.summary_source_label)
-        _add_summary_row(7, "文件大小", self.summary_size_label)
+        _add_summary_row(0, "实验名称", self.meta_name_edit)
+        _add_summary_row(1, "会话 ID", self.summary_session_label)
+        _add_summary_row(2, "采集模式", self.summary_mode_label)
+        _add_summary_row(3, "受试者 ID", self.meta_subject_edit)
+        _add_summary_row(4, "采集手别", self.meta_hand_combo)
+        _add_summary_row(5, "实验任务", self.meta_task_edit)
+        _add_summary_row(6, "实验备注", self.meta_notes_edit, top_align=True)
+        _add_summary_row(7, "来源与采样", self.summary_source_label)
+        _add_summary_row(8, "文件大小", self.summary_size_label)
         summary_box.addWidget(self.summary_grid_widget)
 
         self.meta_status_label = QLabel(
-            "修改受试者、手别、任务或备注后将自动保存至本地 ZIP 与台账。"
+            "修改实验名称、受试者、手别、任务或备注后将自动保存至本地 ZIP 与台账。"
         )
         self.meta_status_label.setProperty("role", "caption")
         self.meta_status_label.setAlignment(
@@ -161,6 +170,7 @@ class SessionInspector(QFrame):
 
     def values(self) -> dict[str, Any]:
         return {
+            "experiment_name": self.meta_name_edit.text().strip(),
             "subject_id": self.meta_subject_edit.text().strip() or None,
             "hand_side": str(self.meta_hand_combo.currentData() or "unknown"),
             "task": self.meta_task_edit.text().strip() or None,
@@ -225,6 +235,9 @@ class SessionInspector(QFrame):
             if not same or draft is None:
                 values = draft.values if draft else metadata_values(record) if record else {}
                 # Do not replace an unchanged text editor: it would reset cursor/selection.
+                name = values.get("experiment_name") or ""
+                if self.meta_name_edit.text() != name:
+                    self.meta_name_edit.setText(name)
                 subject = values.get("subject_id") or ""
                 if self.meta_subject_edit.text() != subject:
                     self.meta_subject_edit.setText(subject)
@@ -270,6 +283,6 @@ class SessionInspector(QFrame):
             self._populating = False
 
     def set_editable(self, editable: bool) -> None:
-        for widget in (self.meta_subject_edit, self.meta_hand_combo,
+        for widget in (self.meta_name_edit, self.meta_subject_edit, self.meta_hand_combo,
                        self.meta_task_edit, self.meta_notes_edit):
             widget.setEnabled(editable)

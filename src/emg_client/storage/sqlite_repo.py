@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from emg_client.storage.metadata_sync import MetadataSyncRepository
 from emg_client.storage.metadata_zip import bundle_lock
+from emg_client.storage.naming import normalize_experiment_name
 
 if TYPE_CHECKING:
     from emg_client.storage.bundle_writer import BundleFinalizeSummary
@@ -89,6 +90,13 @@ class LocalSessionRecord:
     metadata_revision: int = 0
     metadata_synced_revision: int = 0
     metadata_error: str | None = None
+    experiment_name: str | None = None
+
+    @property
+    def display_name(self) -> str:
+        return normalize_experiment_name(
+            self.experiment_name, self.created_utc, self.finalized_utc, self.mode,
+        )
 
     @property
     def metadata_pending(self) -> bool:
@@ -167,6 +175,8 @@ class SessionLedger(MetadataSyncRepository):
                     self._migrate(db)
                 if db.execute("PRAGMA user_version").fetchone()[0] < 2:
                     self._migrate_metadata(db)
+                if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+                    self._migrate_experiment_names(db)
             except BaseException:
                 db.close()
                 raise
@@ -294,6 +304,22 @@ class SessionLedger(MetadataSyncRepository):
             db.execute("PRAGMA user_version = 1")
 
     @staticmethod
+    def _migrate_experiment_names(db: sqlite3.Connection) -> None:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("PRAGMA user_version").fetchone()[0] >= 3:
+                return
+            db.execute("ALTER TABLE sessions ADD COLUMN experiment_name TEXT")
+            rows = db.execute("SELECT session_id, created_utc, finalized_utc, mode FROM sessions")
+            db.executemany(
+                "UPDATE sessions SET experiment_name = ? WHERE session_id = ?",
+                ((normalize_experiment_name(None, row["created_utc"], row["finalized_utc"],
+                                            row["mode"]), row["session_id"]) for row in rows),
+            )
+            # Display-only backfill: leave ZIPs, upload evidence and pending revisions intact.
+            db.execute("PRAGMA user_version = 3")
+
+    @staticmethod
     def _read_bundle(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         manifest: dict[str, Any] = {}
         quality: dict[str, Any] = {}
@@ -383,6 +409,7 @@ class SessionLedger(MetadataSyncRepository):
         finalized_utc: str | None = None,
     ) -> LocalSessionRecord:
         notes = manifest.get("notes")
+        name = manifest.get("experiment_name")
         return LocalSessionRecord(
             session_id=str(manifest.get("session_id") or path.stem),
             bundle_path=str(path),
@@ -404,6 +431,7 @@ class SessionLedger(MetadataSyncRepository):
             quality=quality,
             notes=(str(notes).strip() or None) if notes is not None else None,
             file_mtime_ns=file_stat.st_mtime_ns,
+            experiment_name=name.strip()[:200].strip() or None if isinstance(name, str) else None,
         )
 
     def _store_bundle(
@@ -439,16 +467,18 @@ class SessionLedger(MetadataSyncRepository):
                     source_kind, producer, created_utc, finalized_utc, sample_rate_hz,
                     rate_hint_fps, size_bytes, sha256, quality_json, uploaded, notes,
                     sort_utc, quality_state, vision_quality_state, file_mtime_ns,
-                    deleted_at, created_at, updated_at
+                    deleted_at, created_at, updated_at, experiment_name
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?,
-                    ?, ?, ?, ?, NULL, ?, ?
+                    ?, ?, ?, ?, NULL, ?, ?, ?
                 )
                 ON CONFLICT(session_id) DO UPDATE SET
                     bundle_path=excluded.bundle_path, subject_id=excluded.subject_id,
                     mode=excluded.mode, task=excluded.task, hand_side=excluded.hand_side,
                     source=excluded.source, source_kind=excluded.source_kind,
                     producer=excluded.producer, created_utc=excluded.created_utc,
+                    experiment_name=COALESCE(excluded.experiment_name, CASE
+                        WHEN sessions.sha256=excluded.sha256 THEN sessions.experiment_name END),
                     finalized_utc=CASE WHEN sessions.sha256=excluded.sha256
                         THEN COALESCE(sessions.finalized_utc, excluded.finalized_utc)
                         ELSE excluded.finalized_utc END,
@@ -474,7 +504,8 @@ class SessionLedger(MetadataSyncRepository):
                     record.rate_hint_fps, record.size_bytes, record.sha256,
                     json.dumps(record.quality, ensure_ascii=False, sort_keys=True),
                     uploaded, record.notes, record.created_utc or record.finalized_utc,
-                    emg or vision, vision, record.file_mtime_ns, now, now, uploaded,
+                    emg or vision, vision, record.file_mtime_ns, now, now,
+                    record.experiment_name, uploaded,
                 ),
             )
             db.execute("UPDATE sessions SET zip_crc_verified = 1, metadata_json = NULL "
@@ -482,6 +513,15 @@ class SessionLedger(MetadataSyncRepository):
             row = db.execute(
                 "SELECT * FROM sessions WHERE session_id = ?", (record.session_id,)
             ).fetchone()
+            if not row["experiment_name"]:
+                # Use the retained finalization time when an unchanged legacy ZIP is reimported.
+                db.execute("UPDATE sessions SET experiment_name = ? WHERE session_id = ?", (
+                    normalize_experiment_name(None, row["created_utc"], row["finalized_utc"],
+                                              row["mode"]), record.session_id,
+                ))
+                row = db.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?", (record.session_id,),
+                ).fetchone()
             return self._records_with_tags(db, [row])[0]
 
     def discover_bundles(self) -> list[LocalSessionRecord]:
@@ -597,6 +637,7 @@ class SessionLedger(MetadataSyncRepository):
             metadata_revision=row["metadata_revision"],
             metadata_synced_revision=row["metadata_synced_revision"],
             metadata_error=row["metadata_error"],
+            experiment_name=row["experiment_name"],
         )
 
     @classmethod
@@ -637,7 +678,7 @@ class SessionLedger(MetadataSyncRepository):
     ) -> list[LocalSessionRecord]:
         if sort_by not in {
             "sort_utc", "session_id", "mode", "subject_id", "quality_state",
-            "size_bytes", "uploaded",
+            "size_bytes", "uploaded", "experiment_name",
         }:
             raise ValueError(f"Unknown session sort field: {sort_by}")
         order = "DESC" if descending else "ASC"
@@ -647,9 +688,9 @@ class SessionLedger(MetadataSyncRepository):
             needle = f"%{search.strip()}%"
             clauses.append(
                 "(session_id LIKE ? OR subject_id LIKE ? OR task LIKE ? "
-                "OR COALESCE(notes, '') LIKE ?)"
+                "OR COALESCE(notes, '') LIKE ? OR experiment_name LIKE ?)"
             )
-            params.extend([needle, needle, needle, needle])
+            params.extend([needle, needle, needle, needle, needle])
         if mode:
             clauses.append("mode = ?")
             params.append(mode)

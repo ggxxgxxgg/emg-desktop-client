@@ -581,6 +581,7 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
     assert ledger.get_session("sess-meta-001").tags == {"cohort": "v2"}
 
     # Trigger async cloud metadata sync and wait briefly for _net_executor completion.
+    panel.meta_name_edit.setText("  握拳实验新名称  ")
     panel.sync_meta_button.click()
     for _ in range(40):
         app.processEvents()
@@ -590,6 +591,7 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
 
         time.sleep(0.02)
     assert len(put_payloads) == 1
+    assert put_payloads[0]["name"] == "握拳实验新名称"
     assert "Fist Flex" in (put_payloads[0].get("description") or "")
     assert "cohort:v2" in (put_payloads[0].get("tags") or [])
 

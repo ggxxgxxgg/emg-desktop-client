@@ -292,7 +292,7 @@ class ResumableUploadWorker:
             "fileName": f"{stem}-{record.sha256}.zip",
             "fileSize": record.size_bytes,
             "mode": str(record.mode).upper(),
-            "experimentName": record.session_id,
+            "experimentName": record.display_name,
             "description": record.task,
             "tags": _platform_tags(record.tags),
             "source": "desktop",

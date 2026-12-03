@@ -24,6 +24,7 @@ from emg_client.gui.app import EmgMainWindow
 from emg_client.gui.session_management import SessionManagementPanel
 from emg_client.gui.session_model import SessionTableModel
 from emg_client.storage import metadata_sync
+from emg_client.storage.naming import format_local_datetime_minute, format_local_datetime_tooltip
 from emg_client.storage.sqlite_repo import LocalSessionRecord, SessionLedger
 from tests.gui_wait import wait_panel, wait_until
 from tests.test_s012_session_management import _bundle
@@ -160,6 +161,7 @@ def test_upload_progress_freeze_and_late_completion_belong_to_original_session(
         wait_until(entered.is_set)
         wait_until(lambda: page.upload_state_pill.text() == "分片上传中")
         assert not page.meta_task_edit.isEnabled()
+        assert not page.meta_name_edit.isEnabled()
         assert page.ledger.get_session("a").task == "ordered before upload"
         manager.set_collection_active(True)
         wait_until(lambda: page.upload_state_pill.text() == "因采集暂停")
@@ -199,6 +201,48 @@ def test_notes_debounce_and_focus_loss_commit(panel):
     panel.meta_subject_edit.setText("focus-saved")
     panel.meta_task_edit.setFocus()
     wait_until(lambda: panel.ledger.get_session("a").subject_id == "focus-saved")
+
+
+def test_name_return_focus_loss_and_clear_restore_visible_default(panel):
+    select(panel, "a")
+    default = panel.ledger.get_session("a").display_name
+    panel.meta_name_edit.setFocus()
+    panel.meta_name_edit.setText("回车保存实验")
+    QTest.keyClick(panel.meta_name_edit, Qt.Key.Key_Return)
+    wait_until(lambda: panel.ledger.get_session("a").experiment_name == "回车保存实验")
+    panel.meta_name_edit.setText("失焦保存实验")
+    panel.meta_subject_edit.setFocus()
+    wait_until(lambda: panel.ledger.get_session("a").experiment_name == "失焦保存实验")
+    panel.meta_name_edit.setFocus()
+    panel.meta_name_edit.clear()
+    QTest.keyClick(panel.meta_name_edit, Qt.Key.Key_Return)
+    wait_until(lambda: not panel._metadata_tokens)
+    wait_until(lambda: panel.meta_name_edit.text() == default)
+    assert panel.ledger.get_session("a").experiment_name == default
+    assert panel.summary_session_label.text() == "a"
+
+
+def test_name_column_local_time_tooltips_search_and_sort(panel):
+    for sid, name in (("a", "B-唯一样本"), ("b", "A-对照")):
+        panel.ledger.update_session_metadata(sid, experiment_name=name)
+    panel.refresh(discover=False)
+    wait_panel(panel)
+    panel.table.sortByColumn(1, Qt.SortOrder.AscendingOrder)
+    wait_panel(panel)
+    assert list(panel._records) == ["b", "a"]
+    model = panel.table_model
+    record = panel._records["a"]
+    assert model.headerData(1, Qt.Orientation.Horizontal) == "实验名称"
+    assert model.index(1, 1).data() == "B-唯一样本"
+    assert model.index(1, 1).data(Qt.ItemDataRole.ToolTipRole) == "B-唯一样本\n会话 ID：a"
+    assert model.index(1, 1).data(Qt.ItemDataRole.UserRole) == "a"
+    assert model.index(1, 0).data() == format_local_datetime_minute(record.created_utc)
+    assert model.index(1, 0).data(Qt.ItemDataRole.ToolTipRole) == (
+        format_local_datetime_tooltip(record.created_utc)
+    )
+    panel.search.setText("唯一样本")
+    wait_until(lambda: list(panel._records) == ["a"])
+    assert "B-唯一样本" in panel.details.toPlainText()
 
 
 def test_snapshot_notification_runs_on_gui_thread_and_stops_after_shutdown(panel):
@@ -323,7 +367,7 @@ def test_sorted_model_preserves_persistent_indexes_and_updates_without_reset():
     model.update_record(replace(records[0], subject_id="new"))
     assert model.index(1, 3).data() == "new"
     model.set_records([LocalSessionRecord("c", "/c"), *model.records])
-    assert index.row() == 2 and index.data() == "a"
+    assert index.row() == 2 and index.data() == records[0].display_name
     assert not resets
     assert isinstance(model, QAbstractTableModel)
     app.processEvents()
@@ -343,8 +387,10 @@ def test_sql_sort_uses_numeric_size_and_rejects_unknown_field(panel):
         panel.ledger.list_sessions(sort_by="size_bytes; DROP TABLE sessions")
 
 
-def test_old_save_ack_does_not_overwrite_new_uncommitted_draft(panel, monkeypatch):
+@pytest.mark.parametrize("field", ["subject_id", "experiment_name"])
+def test_old_save_ack_does_not_overwrite_new_uncommitted_draft(panel, monkeypatch, field):
     select(panel, "a")
+    editor = panel.meta_name_edit if field == "experiment_name" else panel.meta_subject_edit
     entered, release = threading.Event(), threading.Event()
     original = panel.backend.save_metadata
 
@@ -356,48 +402,50 @@ def test_old_save_ack_does_not_overwrite_new_uncommitted_draft(panel, monkeypatc
 
     monkeypatch.setattr(panel.backend, "save_metadata", delayed)
     try:
-        panel.meta_subject_edit.setText("first")
-        panel.meta_subject_edit.editingFinished.emit()
+        editor.setText("first")
+        editor.editingFinished.emit()
         wait_until(entered.is_set)
-        panel.meta_subject_edit.setText("still typing")
+        editor.setText("still typing")
         release.set()
         wait_until(lambda: not panel._metadata_tokens)
         wait_panel(panel)
-        assert panel.meta_subject_edit.text() == "still typing"
-        assert panel.inspector.drafts["a"].values["subject_id"] == "still typing"
+        assert editor.text() == "still typing"
+        assert panel.inspector.drafts["a"].values[field] == "still typing"
         select(panel, "b")  # Switching rows must commit a, never b.
         panel.meta_notes_edit.setPlainText("belongs to b")
         panel.meta_notes_edit.editing_committed.emit()
         wait_until(lambda: not panel._metadata_tokens)
-        assert panel.ledger.get_session("a").subject_id == "still typing"
+        assert getattr(panel.ledger.get_session("a"), field) == "still typing"
         assert panel.ledger.get_session("b").notes == "belongs to b"
         select(panel, "a")
-        assert panel.meta_subject_edit.text() == "still typing"
+        assert editor.text() == "still typing"
         assert panel.meta_notes_edit.toPlainText() == ""
     finally:
         release.set()
 
 
-def test_metadata_failure_keeps_draft_and_retry_commits(panel, monkeypatch):
+@pytest.mark.parametrize("field", ["task", "experiment_name"])
+def test_metadata_failure_keeps_draft_and_retry_commits(panel, monkeypatch, field):
     select(panel, "a")
+    editor = panel.meta_name_edit if field == "experiment_name" else panel.meta_task_edit
     original = panel.backend.save_metadata
 
     def fail(*_args):
         raise OSError("disk unavailable")
 
     monkeypatch.setattr(panel.backend, "save_metadata", fail)
-    panel.meta_task_edit.setText("never discard")
-    panel.meta_task_edit.editingFinished.emit()
+    editor.setText("never discard")
+    editor.editingFinished.emit()
     wait_until(lambda: not panel._metadata_tokens)
-    assert panel.meta_task_edit.text() == "never discard"
+    assert editor.text() == "never discard"
     assert "disk unavailable" in panel.meta_status_label.text()
     panel.refresh(discover=False)
     wait_panel(panel)
-    assert panel.meta_task_edit.text() == "never discard"
+    assert editor.text() == "never discard"
     monkeypatch.setattr(panel.backend, "save_metadata", original)
-    panel.meta_task_edit.editingFinished.emit()
+    editor.editingFinished.emit()
     wait_until(lambda: not panel._metadata_tokens)
-    assert panel.ledger.get_session("a").task == "never discard"
+    assert getattr(panel.ledger.get_session("a"), field) == "never discard"
 
 
 def test_zip_failure_is_event_driven_and_can_retry(panel, monkeypatch):

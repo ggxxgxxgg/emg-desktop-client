@@ -73,14 +73,17 @@ def test_slow_zip_does_not_hold_sqlite_or_lose_later_edits(ledger, monkeypatch) 
         return result
 
     monkeypatch.setattr(ms, "prepare_metadata_zip", delayed)
-    ledger.update_session_metadata("session", notes="first")
+    ledger.update_session_metadata("session", notes="first", experiment_name="第一次命名")
     with ThreadPoolExecutor() as pool, closing(SessionLedger(ledger.data_root_dir)) as peer:
         pending = pool.submit(ledger.sync_metadata, "session")
         assert entered.wait(5)
         try:
             saved = peer.update_session_metadata("session", subject_id="second")
             assert saved.notes == "first" and saved.metadata_revision == 2
-            saved = peer.update_session_metadata("session", notes="last")
+            assert saved.experiment_name == "第一次命名"
+            saved = peer.update_session_metadata(
+                "session", notes="last", experiment_name="最后命名",
+            )
             assert saved.subject_id == "second" and saved.metadata_revision == 3
         finally:
             release.set()
@@ -88,14 +91,16 @@ def test_slow_zip_does_not_hold_sqlite_or_lose_later_edits(ledger, monkeypatch) 
     assert result.notes == "last" and result.metadata_synced_revision == 3
     assert len(calls) == 2
     with zipfile.ZipFile(result.bundle_path) as archive:
-        assert json.loads(archive.read("manifest.json"))["notes"] == "last"
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["notes"] == "last"
+        assert manifest["experiment_name"] == result.experiment_name == "最后命名"
 
 
 @pytest.mark.parametrize("stage", ["prepare", "replace", "acknowledge"])
 def test_failure_and_restart_preserve_edits(ledger, monkeypatch, stage: str) -> None:
     path = Path(ledger.get_session("session").bundle_path)
     original = path.read_bytes()
-    ledger.update_session_metadata("session", notes="persisted")
+    ledger.update_session_metadata("session", notes="persisted", experiment_name="保存的名称")
 
     def fail(*args, **kwargs):
         raise OSError(f"injected {stage} failure")
@@ -115,13 +120,17 @@ def test_failure_and_restart_preserve_edits(ledger, monkeypatch, stage: str) -> 
         assert path.read_bytes() == original
     else:
         # Discovery must not overwrite a still newer editor value after replace.
-        ledger.update_session_metadata("session", notes="newer")
+        ledger.update_session_metadata("session", notes="newer", experiment_name="更新的名称")
         assert ledger.discover_bundles()[0].notes == "newer"
     ledger.close()
     with closing(SessionLedger(ledger.data_root_dir)) as reopened:
         result = reopened.sync_metadata("session")
         assert not result.metadata_pending and result.metadata_error is None
         assert result.notes == ("newer" if stage == "acknowledge" else "persisted")
+        expected = "更新的名称" if stage == "acknowledge" else "保存的名称"
+        assert result.experiment_name == expected
+        with zipfile.ZipFile(path) as archive:
+            assert json.loads(archive.read("manifest.json"))["experiment_name"] == expected
         assert result.sha256 == file_hash(path)
     assert not list(path.parent.glob(".emg-metadata-*.tmp"))
 
@@ -181,7 +190,7 @@ def test_gc_rechecks_edit_committed_after_initial_upload_check(ledger) -> None:
 
 def test_upload_waits_for_zip_and_reserves_revision(ledger) -> None:
     requested = ledger.get_session("session")
-    ledger.update_session_metadata("session", subject_id="latest")
+    ledger.update_session_metadata("session", subject_id="latest", experiment_name="最新上传名称")
     bodies = []
 
     def handler(request):
@@ -190,7 +199,7 @@ def test_upload_waits_for_zip_and_reserves_revision(ledger) -> None:
             assert not current.metadata_pending and current.subject_id == "latest"
             assert current.sha256 != requested.sha256
             with pytest.raises(RuntimeError, match="上传"):
-                ledger.update_session_metadata("session", notes="too late")
+                ledger.update_session_metadata("session", experiment_name="上传中禁改")
             bodies.append(json.loads(request.content))
             return httpx.Response(201, json={"uploadId": "new", "chunkSize": 65536})
         if request.method == "GET":
@@ -201,6 +210,7 @@ def test_upload_waits_for_zip_and_reserves_revision(ledger) -> None:
         result = ResumableUploadWorker(client, ledger).upload(requested)
     assert result.file_hash == ledger.get_session("session").sha256
     assert result.file_hash in bodies[0]["fileName"]
+    assert bodies[0]["experimentName"] == "最新上传名称"
     assert ledger.get_session("session").uploaded
     stale = ledger.get_session("session")
     ledger.update_session_metadata("session", notes="next revision")
@@ -235,7 +245,7 @@ def test_real_process_exit_recovery_and_automatic_startup(tmp_path, stage) -> No
         record = restored.get_session("session")
         assert record.notes == "survives process exit" and not record.metadata_pending
         with restored._connect() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 3
             assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
 
 

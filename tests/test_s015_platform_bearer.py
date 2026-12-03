@@ -60,7 +60,7 @@ def test_upload_metadata_tags_follow_platform_contract(tmp_path):
         assert all(len(tag) <= 50 and re.fullmatch(r"[A-Za-z0-9_.\-\u3400-\u9fff]+", tag)
                    for tag in payload["tags"])
         assert payload["source"] == "desktop"
-        assert payload["experimentName"] == record.session_id
+        assert payload["experimentName"] == record.display_name
         return httpx.Response(201, json={"uploadId": "id", "chunkSize": 65536})
 
     client = AuthClient("http://platform.invalid", transport=httpx.MockTransport(handler),

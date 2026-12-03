@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 
+from emg_client.storage.naming import format_local_datetime_minute, format_local_datetime_tooltip
 from emg_client.storage.sqlite_repo import LocalSessionRecord
 
 
@@ -22,8 +23,8 @@ class SessionTableModel(QAbstractTableModel):
     """Rows contain records, never per-cell widgets. Persistent indexes follow IDs."""
 
     sort_requested = Signal(int, object)
-    HEADERS = ("时间", "会话", "模式", "受试者", "质量", "大小", "上传")
-    SORT_FIELDS = ("sort_utc", "session_id", "mode", "subject_id",
+    HEADERS = ("时间", "实验名称", "模式", "受试者", "质量", "大小", "上传")
+    SORT_FIELDS = ("sort_utc", "experiment_name", "mode", "subject_id",
                    "quality_state", "size_bytes", "uploaded")
 
     def __init__(self, parent=None) -> None:
@@ -117,9 +118,14 @@ class SessionTableModel(QAbstractTableModel):
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             match index.column():
                 case 0:
-                    return record.created_utc or record.finalized_utc or "未知"
+                    stamp = record.created_utc or record.finalized_utc
+                    if role == Qt.ItemDataRole.ToolTipRole:
+                        return format_local_datetime_tooltip(stamp)
+                    return format_local_datetime_minute(stamp)
                 case 1:
-                    return record.session_id
+                    if role == Qt.ItemDataRole.ToolTipRole:
+                        return f"{record.display_name}\n会话 ID：{record.session_id}"
+                    return record.display_name
                 case 2:
                     return "离散" if record.mode == "discrete" else "连续"
                 case 3:

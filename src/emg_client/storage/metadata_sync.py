@@ -22,6 +22,7 @@ from emg_client.storage.metadata_zip import (
     prepare_metadata_zip,
     sync_directory,
 )
+from emg_client.storage.naming import normalize_experiment_name
 
 if TYPE_CHECKING:
     from emg_client.storage.sqlite_repo import LocalSessionRecord
@@ -107,6 +108,7 @@ class MetadataSyncRepository:
         hand_side: Any = _UNSET,
         task: Any = _UNSET,
         notes: Any = _UNSET,
+        experiment_name: Any = _UNSET,
     ) -> LocalSessionRecord:
         """Commit edits and their revision before queuing ZIP I/O; return that snapshot.
 
@@ -140,17 +142,23 @@ class MetadataSyncRepository:
             previous = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
             raw_task = clean(task, previous.get("task", row["task"]))
             new_notes = clean(notes, row["notes"])
-            values = (subject, hand, raw_task or "free", new_notes)
-            if values != (row["subject_id"], row["hand_side"], row["task"], row["notes"]):
+            name = normalize_experiment_name(
+                row["experiment_name"] if experiment_name is _UNSET else experiment_name,
+                row["created_utc"], row["finalized_utc"], row["mode"],
+            )
+            values = (subject, hand, raw_task or "free", new_notes, name)
+            if values != (row["subject_id"], row["hand_side"], row["task"], row["notes"],
+                          row["experiment_name"]):
                 desired = {
                     "subject_id": subject,
                     "hand_side": hand,
                     "task": raw_task,
                     "notes": new_notes,
+                    "experiment_name": name,
                 }
                 db.execute(
                     """UPDATE sessions
-                    SET subject_id = ?, hand_side = ?, task = ?, notes = ?,
+                    SET subject_id = ?, hand_side = ?, task = ?, notes = ?, experiment_name = ?,
                     metadata_revision = metadata_revision + 1, metadata_json = ?,
                     metadata_error = NULL, uploaded = 0,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE session_id = ?""",

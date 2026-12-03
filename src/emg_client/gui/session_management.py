@@ -43,6 +43,7 @@ from emg_client.gui.session_model import SessionTableModel
 from emg_client.gui.session_model import format_bytes as _format_bytes
 from emg_client.gui.session_tasks import SessionBackend
 from emg_client.gui.task_coordinator import TaskMailbox, TaskSignals
+from emg_client.storage.naming import format_local_datetime_tooltip
 from emg_client.storage.sqlite_repo import LocalSessionRecord
 
 
@@ -116,7 +117,7 @@ class SessionManagementPanel(QWidget):
         filter_row = QHBoxLayout()
         filter_row.setSpacing(8)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索会话 ID、受试者、任务或备注…")
+        self.search.setPlaceholderText("搜索实验名称、会话 ID、受试者、任务或备注…")
         self.search.setAccessibleName("实验搜索")
         self.mode_filter = QComboBox()
         self.mode_filter.addItem("全部模式", None)
@@ -222,8 +223,13 @@ class SessionManagementPanel(QWidget):
         self.table.verticalHeader().setVisible(False)
         tbl_header = self.table.horizontalHeader()
         tbl_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        tbl_header.resizeSection(0, 158)
-        tbl_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        tbl_header.resizeSection(
+            0, self.table.fontMetrics().horizontalAdvance("2026-12-03 14:03") + 32,
+        )
+        tbl_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        tbl_header.resizeSection(
+            1, self.table.fontMetrics().horizontalAdvance("2026-12-03 14:03:18 连续采集") + 36,
+        )
         for col, width in ((2, 50), (3, 84), (4, 84), (5, 78), (6, 66)):
             tbl_header.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
             tbl_header.resizeSection(col, width)
@@ -266,7 +272,8 @@ class SessionManagementPanel(QWidget):
         for name in (
             "summary_title_label", "summary_session_label", "summary_mode_label",
             "summary_source_label", "summary_size_label", "selected_quality_pill",
-            "meta_subject_edit", "meta_hand_combo", "meta_task_edit", "meta_notes_edit",
+            "meta_name_edit", "meta_subject_edit", "meta_hand_combo", "meta_task_edit",
+            "meta_notes_edit",
             "meta_status_label", "summary_grid", "summary_grid_widget",
         ):
             setattr(self, name, getattr(self.inspector, name))
@@ -314,7 +321,7 @@ class SessionManagementPanel(QWidget):
         self.replay_button.clicked.connect(self.open_replay)
         self.sync_meta_button = QPushButton("同步到平台")
         self.sync_meta_button.setProperty("role", "compactGhost")
-        self.sync_meta_button.setToolTip("将列表修改的任务/备注与标签同步更新至已上传的平台记录")
+        self.sync_meta_button.setToolTip("将实验名称、任务/备注与标签同步更新至已上传的平台记录")
         self.sync_meta_button.clicked.connect(self.sync_selected_metadata_cloud)
         up_buttons.addWidget(self.upload_button, 1)
         up_buttons.addWidget(self.replay_button, 1)
@@ -931,7 +938,7 @@ class SessionManagementPanel(QWidget):
         elif op == "meta_sync":
             message = (
                 f"云端记录版本冲突（当前版本 {result.current_change_seq}），请先同步云端实验。"
-                if isinstance(result, MetadataConflict) else "云端实验描述与标签已同步更新。"
+                if isinstance(result, MetadataConflict) else "云端实验名称、描述与标签已同步更新。"
             )
             self._set_list_feedback(message)
             if self._net_session_id == self._selected_id():
@@ -1028,7 +1035,7 @@ class SessionManagementPanel(QWidget):
             description = " | ".join(part for part in (current.task, current.notes) if part)
             tags = [f"{k}:{v}" if v else k for k, v in sorted(current.tags.items())]
             return MirrorSyncClient(client, ledger).update_metadata(
-                exp_id, description=description, tags=tags,
+                exp_id, name=current.display_name, description=description, tags=tags,
                 expected_change_seq=mirror.get("version"),
             )
 
@@ -1073,8 +1080,8 @@ class SessionManagementPanel(QWidget):
             return
         answer = QMessageBox.question(
             self, "删除本地实验",
-            f"确定永久删除本地实验「{record.session_id}」（{_format_bytes(record.size_bytes)}）"
-            "及其本地 ZIP 文件？此操作不可撤销。",
+            f"确定永久删除本地实验「{record.display_name}」（{_format_bytes(record.size_bytes)}）"
+            f"及其本地 ZIP 文件？\n会话 ID：{record.session_id}\n此操作不可撤销。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -1123,8 +1130,11 @@ class SessionManagementPanel(QWidget):
 
     def _update_details_view(self, record: LocalSessionRecord) -> None:
         quality = json.dumps(record.quality, ensure_ascii=False, indent=2, sort_keys=True)
+        local_time = format_local_datetime_tooltip(record.created_utc or record.finalized_utc)
         text = (
+            f"实验名称 {record.display_name}\n"
             f"会话 {record.session_id}\n"
+            f"采集时间 {local_time}\n"
             f"路径 {record.bundle_path}\n"
             f"模式 {record.mode} · 任务 {record.task} · 手 {record.hand_side}\n"
             f"受试者 {record.subject_id or '未填'} · 备注 {record.notes or '无'}\n"

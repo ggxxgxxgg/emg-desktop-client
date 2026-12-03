@@ -39,6 +39,7 @@ from emg_client.emg.quality_status import (
     iter_rle_status,
 )
 from emg_client.storage.final_alignment import TIMING_COLUMNS, FinalAlignmentSpool, StagedFrame
+from emg_client.storage.naming import default_experiment_name
 from emg_client.storage.quality_intervals import (
     QUALITY_INTERVAL_COLUMNS,
     finalize_quality_intervals,
@@ -209,6 +210,7 @@ class BundleManifest:
     time_grid_semantics: str | None = None
     resampling: dict[str, Any] | None = None
     notes: str | None = None
+    experiment_name: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -235,6 +237,8 @@ class BundleManifest:
             payload["subject_id"] = self.subject_id
         if self.notes is not None:
             payload["notes"] = self.notes
+        if self.experiment_name is not None:
+            payload["experiment_name"] = self.experiment_name
         return payload
 
 
@@ -1376,6 +1380,7 @@ class SessionBundleWriter:
             producer=self._producer,
             created_utc=self._created_utc,
             session_id=self._session_id,
+            experiment_name=default_experiment_name(self._created_utc, None, self._mode),
             subject_id=self._subject_id,
             hand_side=hand_side,
             mode=self._mode,
