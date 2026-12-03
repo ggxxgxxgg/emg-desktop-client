@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from base64 import b64decode
 from collections.abc import Iterator
 from pathlib import Path
@@ -17,6 +16,7 @@ from PySide6.QtWidgets import QApplication
 from emg_client.config.models import DiscreteCollectionConfig
 from emg_client.contracts.ipc import SharedMemoryPreviewHeader
 from emg_client.gui.camera_monitor import CameraMonitor
+from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.vision.contracts import HandLandmarkFrame
 from emg_client.vision.discrete_gesture import DiscreteTrialItem, DiscreteTrialPlan
 from emg_client.vision.gesture_state_machine import DiscreteGestureStateMachine, DiscretePhase
@@ -70,7 +70,7 @@ def _landmarks(seq: int, t_ns: int, *, detected: bool = True) -> HandLandmarkFra
 
 
 def test_paint_only_latest_frame_and_align_tracking_to_letterbox(monitor: CameraMonitor) -> None:
-    stamp = time.monotonic_ns()
+    stamp = host_monotonic_ns()
     for seq in range(1, 9):
         _send_frame(monitor, seq, stamp)
     monitor.set_session_started(stamp - 1)
@@ -111,7 +111,7 @@ def test_trial_asset_switch_and_countdown_without_new_snapshot(
         DiscreteTrialItem(3, 3, "前", str(tmp_path / "missing.gif")),
     ])
     state = DiscreteGestureStateMachine(trial_plan=plan)
-    now = time.monotonic_ns()
+    now = host_monotonic_ns()
     monitor.set_mode("discrete")
     monitor.set_discrete_snapshot(state.start(now))
     assert monitor._clock.isActive()
@@ -150,7 +150,7 @@ def test_trial_asset_switch_and_countdown_without_new_snapshot(
 @pytest.mark.parametrize("sub_mode", ["fast_transition", "fixed_window"])
 def test_success_cue_and_stop(monitor: CameraMonitor, sub_mode: str) -> None:
     state = DiscreteGestureStateMachine(DiscreteCollectionConfig(sub_mode=sub_mode))
-    now = time.monotonic_ns()
+    now = host_monotonic_ns()
     state.start(now)
     state.advance_time(now + 1_000_000_000)
     action_start = now + 4_000_000_000

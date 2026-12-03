@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 from collections.abc import Iterator
@@ -356,13 +357,14 @@ class MetadataSyncRepository:
                 record = self._sync_metadata_locked(session_id, source)
                 before = source.stat()
                 fd, name = tempfile.mkstemp(prefix=".emg-export-", suffix=".tmp", dir=target.parent)
-                os.close(fd)
                 temp = Path(name)
                 try:
-                    shutil.copy2(source, temp)
-                    if file_hash(temp, self._closing) != record.sha256:
-                        raise OSError("Bundle changed during export")
-                    with temp.open("rb") as stream:
+                    # Keep the writable handle obtained by mkstemp even when
+                    # copy2 transfers a read-only mode from the original bundle.
+                    with os.fdopen(fd, "r+b") as stream:
+                        shutil.copy2(source, temp)
+                        if file_hash(temp, self._closing) != record.sha256:
+                            raise OSError("Bundle changed during export")
                         os.fsync(stream.fileno())
                     with self._metadata_transaction() as db:
                         row = db.execute(
@@ -385,4 +387,6 @@ class MetadataSyncRepository:
                     sync_directory(target.parent)
                     return target
                 finally:
-                    temp.unlink(missing_ok=True)
+                    if temp.exists():
+                        temp.chmod(temp.stat().st_mode | stat.S_IWUSR)
+                        temp.unlink()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import os
 import pickle
 import subprocess
@@ -113,12 +114,15 @@ def test_notification_host_order_and_owned_arrays():
 
 
 def _reference_window(values, window, mode):
-    # Independent per-window formula, long-double centered moments avoid reference cancellation.
+    # Accurate summation also works where longdouble has only float64 precision.
     result = np.empty_like(values)
     for i in range(len(values)):
         w = values[max(0, i-window+1):i+1].astype(np.longdouble)
         if mode == 'rms':
-            result[i] = np.sqrt(np.mean(w*w, axis=0))
+            result[i] = [
+                math.sqrt(math.fsum(float(value) ** 2 for value in channel) / len(w))
+                for channel in w.T
+            ]
         else:
             centered = w-w[0]
             mean = centered.mean(axis=0)

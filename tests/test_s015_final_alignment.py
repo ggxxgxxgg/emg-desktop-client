@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import sqlite3
+from contextlib import closing
 from zipfile import ZipFile
 
 import numpy as np
@@ -276,7 +277,7 @@ def test_binary_landmarks_snapshot_preserves_float64_and_stable_order(tmp_path):
     writer.flush()
     assert writer.hand_landmark_rows_written == 2
     assert not (writer.partial_dir / "hand_landmarks.csv").exists()
-    with sqlite3.connect(writer.partial_dir / "alignment.sqlite3") as db:
+    with closing(sqlite3.connect(writer.partial_dir / "alignment.sqlite3")) as db:
         assert db.execute("SELECT DISTINCT typeof(payload) FROM frames").fetchall() == [("blob",)]
     result = writer.finalize()
     with ZipFile(result.zip_path) as archive:

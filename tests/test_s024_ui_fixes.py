@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -26,6 +25,7 @@ from emg_client.config.models import AppConfig, EmgResamplerConfig
 from emg_client.emg.contracts import EmgBatch
 from emg_client.gui.app import EmgMainWindow
 from emg_client.gui.components import MetricBadge, StatusPill
+from emg_client.platform_adapters.clock import host_monotonic_ns
 
 
 @pytest.fixture
@@ -67,7 +67,7 @@ def _emg_batch(seq: int, n: int = 2000, amp: float = 120.0) -> EmgBatch:
         source_kind="mock",
         device_id="mock:emg",
         seq_start=seq,
-        t_host_mono_ns=np.arange(n, dtype=np.int64) * 500_000 + time.monotonic_ns(),
+        t_host_mono_ns=np.arange(n, dtype=np.int64) * 500_000 + host_monotonic_ns(),
         t_device_s=np.arange(seq, seq + n, dtype=np.float64) / 2000.0,
         raw_uv=raw,
         filtered_uv=raw * 0.8,

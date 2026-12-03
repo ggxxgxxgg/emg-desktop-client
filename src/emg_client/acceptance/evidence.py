@@ -11,7 +11,6 @@ import sqlite3
 import subprocess
 import sys
 import threading
-import time
 import traceback
 import uuid
 from contextlib import contextmanager
@@ -26,6 +25,7 @@ from emg_client.acceptance.resampling_review import (
     inspect_dual_stream,
 )
 from emg_client.config.models import EmgConfig
+from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.storage.bundle_writer import compute_file_sha256
 from emg_client.storage.sqlite_repo import DB_FILENAME
 
@@ -100,7 +100,7 @@ class EvidenceRun:
                 json.dumps(
                     {
                         "event": event_name,
-                        "host_mono_ns": time.monotonic_ns() if mono_ns is None else mono_ns,
+                        "host_mono_ns": host_monotonic_ns() if mono_ns is None else mono_ns,
                         "utc": datetime.now(UTC).isoformat(),
                         **details,
                     },

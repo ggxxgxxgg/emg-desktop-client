@@ -19,6 +19,7 @@ from emg_client.contracts.ipc import ControlCommandType as C
 from emg_client.contracts.ipc import ProcessRole as R
 from emg_client.contracts.ipc import StatusEventType as E
 from emg_client.emg.contracts import EmgBatch, EmgRecordedPacket, EmgStandardizedBatch
+from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.processes.p3_vision import P3VisionRuntime
 from emg_client.processes.p4_storage import P4StorageRuntime
 from emg_client.vision.backfill_pool import BackfillCancelled
@@ -84,7 +85,7 @@ def test_async_stop_keeps_ping_anchor_and_preview_responsive_and_rejects_new_ses
         assert entered.wait(3)
         runtime.handle_command(command(C.PING, "ping"))
         runtime.handle_command(command(C.UPDATE_CONFIG, "anchor", {"emg_anchor": {
-            "t_host_mono_ns": time.monotonic_ns(), "emg_timestamp_s": 1.0,
+            "t_host_mono_ns": host_monotonic_ns(), "emg_timestamp_s": 1.0,
         }}))
         runtime.handle_command(command(C.START_SESSION, "next", {"session_id": "next"}))
         runtime.handle_command(command(C.UPDATE_CONFIG, "unsafe", {"config": cfg.to_dict()}))

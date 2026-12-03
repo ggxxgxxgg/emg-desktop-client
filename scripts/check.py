@@ -21,8 +21,12 @@ def main() -> int:
 
     env = dict(os.environ)
     env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    if os.name == "nt" and env["QT_QPA_PLATFORM"] == "offscreen":
+        env.setdefault("QT_QPA_FONTDIR", str(Path(os.environ["SystemRoot"]) / "Fonts"))
     src_path = str(repo_root / "src")
-    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{env['PYTHONPATH']}" if "PYTHONPATH" in env else src_path
+    env["PYTHONPATH"] = (
+        f"{src_path}{os.pathsep}{env['PYTHONPATH']}" if "PYTHONPATH" in env else src_path
+    )
 
     py = sys.executable
     run_step("compileall", [py, "-m", "compileall", "-q", "src", "tests"], env=env)

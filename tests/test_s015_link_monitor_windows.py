@@ -11,6 +11,7 @@ from emg_client.acceptance import cli
 from emg_client.acceptance.ble import LinkAcceptance, LinkOptions
 from emg_client.acceptance.evidence import AcceptanceFailure, EvidenceRun
 from emg_client.emg.ble_source import BleakGattTransport
+from emg_client.platform_adapters.base import HostPlatform
 
 
 class Monitor:
@@ -74,6 +75,7 @@ def test_initial_capture_covers_stop_failure_and_does_not_run_during_operator_wa
 def test_cli_link_starts_initial_capture_before_discovery_and_keeps_both_results(
     tmp_path, monkeypatch,
 ):
+    monkeypatch.setattr(cli, "detect_host_platform", lambda: HostPlatform.LINUX)
     def no_radio(*args, **kwargs):
         pytest.fail("No native BLE in monitoring regression")
 
@@ -113,6 +115,7 @@ def test_cli_link_starts_initial_capture_before_discovery_and_keeps_both_results
 def test_cli_stop_only_capture_never_prepares_recovery_and_keeps_failures(
     tmp_path, monkeypatch, failure,
 ):
+    monkeypatch.setattr(cli, "detect_host_platform", lambda: HostPlatform.LINUX)
     def no_radio(*args, **kwargs):
         pytest.fail("No native BLE in monitoring regression")
 

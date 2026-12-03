@@ -12,6 +12,7 @@ import numpy as np
 
 from emg_client.config.models import ConfigValidationError, VisionConfig
 from emg_client.platform_adapters.base import CameraAdapter, CameraDeviceInfo
+from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.platform_adapters.registry import get_platform_bundle
 from emg_client.vision.contracts import CameraNegotiatedProfile, VisionFramePacket
 
@@ -88,7 +89,7 @@ class CameraFrameSource(ABC):
 
     @abstractmethod
     def read_frame(self) -> VisionFramePacket | None:
-        """Grab one RGB frame stamped with host time.monotonic_ns()."""
+        """Grab one RGB frame stamped with the high-resolution host clock."""
 
     @abstractmethod
     def close(self) -> None:
@@ -279,7 +280,7 @@ class OpenCvCameraSource(CameraFrameSource):
         # exposure time; individual V4L2/MSMF/AVFoundation drivers may buffer internally.
         if not self._cap.grab():
             return None
-        t_mono_ns = time.monotonic_ns()
+        t_mono_ns = host_monotonic_ns()
         ok, frame_bgr = self._cap.retrieve()
         if not ok or frame_bgr is None:
             return None
@@ -409,7 +410,7 @@ class SyntheticCameraSource(CameraFrameSource):
         profile = self.open()
         self._is_streaming = True
         self._session_start_count += 1
-        self._next_frame_mono_ns = time.monotonic_ns()
+        self._next_frame_mono_ns = host_monotonic_ns()
         return profile
 
     def stop_session(self) -> None:
@@ -421,13 +422,13 @@ class SyntheticCameraSource(CameraFrameSource):
         if not self._is_open or not self._is_streaming or self._frame_buffers is None:
             return None
 
-        t_mono_ns = time.monotonic_ns()
+        t_mono_ns = host_monotonic_ns()
         if self._realtime_pacing and self._target_fps > 0.0:
             period_ns = max(1, int(1_000_000_000.0 / self._target_fps))
             wait_ns = self._next_frame_mono_ns - t_mono_ns
             if wait_ns > 0:
                 time.sleep(min(wait_ns / 1_000_000_000.0, 0.05))
-                t_mono_ns = time.monotonic_ns()
+                t_mono_ns = host_monotonic_ns()
             # Keep the cadence anchored and skip elapsed slots without emitting a backlog.
             late_ns = max(0, t_mono_ns - self._next_frame_mono_ns)
             self._next_frame_mono_ns += (late_ns // period_ns + 1) * period_ns

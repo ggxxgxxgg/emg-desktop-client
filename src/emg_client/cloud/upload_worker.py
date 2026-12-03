@@ -221,6 +221,16 @@ class ResumableUploadWorker:
                     if 0 <= index < total_chunks
                 )
                 with path.open("rb") as stream:
+                    opened_info = os.fstat(stream.fileno())
+                    # Windows Python can expose different ctime semantics for stat
+                    # and fstat. Compare change times only within the same API.
+                    if (
+                        not os.path.samestat(info, opened_info)
+                        or info.st_size != opened_info.st_size
+                        or info.st_mtime_ns != opened_info.st_mtime_ns
+                        or not _same_file(info, path.stat())
+                    ):
+                        raise RuntimeError(f"Bundle changed during upload: {path}")
                     for index in range(total_chunks):
                         if index in uploaded_chunks:
                             continue
@@ -229,7 +239,7 @@ class ResumableUploadWorker:
                         expected_size = min(chunk_size, size - index * chunk_size)
                         body = stream.read(expected_size)
                         if len(body) != expected_size or not _same_file(
-                            info, os.fstat(stream.fileno())
+                            opened_info, os.fstat(stream.fileno())
                         ):
                             raise RuntimeError(f"Bundle changed during upload: {path}")
                         self._put_chunk(upload_id, index, body)

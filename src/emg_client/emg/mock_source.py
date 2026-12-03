@@ -21,6 +21,7 @@ from emg_client.emg.parser import (
 )
 from emg_client.emg.source import EmgDeviceSource
 from emg_client.platform_adapters.base import BleAdapter
+from emg_client.platform_adapters.clock import host_monotonic_ns
 
 DEFAULT_MOCK_DEVICE_ID = "mock:wristband-2000hz"
 _WIRE_SEGMENT = np.dtype([("tick", ">u8"), ("channels", ">u2"), ("adc", ">u2", (16,))])
@@ -56,7 +57,7 @@ class MockEmgSource(EmgDeviceSource):
         realtime_pacing: bool = True,
         waveform_config: MockWaveformConfig | None = None,
         ble_adapter: BleAdapter | None = None,
-        clock_fn: Callable[[], int] = time.monotonic_ns,
+        clock_fn: Callable[[], int] = host_monotonic_ns,
         sleep_fn: Callable[[float], None] = time.sleep,
         tick_unit: str = "ms",
     ) -> None:

@@ -21,6 +21,7 @@ from emg_client.emg.ble_source import (
 from emg_client.emg.contracts import BleConstants, BleDeviceConfig
 from emg_client.emg.mock_source import MockEmgSource
 from emg_client.platform_adapters.base import normalize_ble_device_id
+from emg_client.platform_adapters.clock import host_monotonic_ns
 
 SCAN_SECONDS = 20.0
 CONNECT_SECONDS = 15.0
@@ -91,7 +92,7 @@ class GattProbe:
 
     def event(self, name, details=None, **extra):
         with self._lock:
-            row = {"event": name, "host_mono_ns": time.monotonic_ns(),
+            row = {"event": name, "host_mono_ns": host_monotonic_ns(),
                    "utc": datetime.now(UTC).isoformat(), "pid": os.getpid(),
                    "thread_id": threading.get_ident(), "process_cpu_ns": time.process_time_ns(),
                    **(details or {}), **extra}

@@ -20,6 +20,7 @@ from emg_client.contracts.ipc import StatusEvent
 from emg_client.contracts.ipc import StatusEventType as Event
 from emg_client.gui.app import EmgMainWindow
 from emg_client.gui.preview_bridge import CameraPreviewBridge
+from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.platform_adapters.registry import get_platform_bundle
 from emg_client.processes.supervisor import ProcessSupervisor
 from emg_client.vision.contracts import HandLandmarkFrame
@@ -233,7 +234,7 @@ class WorkbenchController(QObject):
                 bool(discrete_snapshot.get("action_completed_check")),
                 bool(discrete_snapshot.get("session_completed")),
             )
-            now_ns = time.monotonic_ns()
+            now_ns = host_monotonic_ns()
             if (
                 not force
                 and key == self._motion_display_key
@@ -261,7 +262,7 @@ class WorkbenchController(QObject):
                 feedback.get("config_revision", 0),
                 sample.get("input_status"),
             )
-            now_ns = time.monotonic_ns()
+            now_ns = host_monotonic_ns()
             if (
                 not force
                 and key == self._motion_display_key
@@ -286,7 +287,7 @@ class WorkbenchController(QObject):
             feedback.get("config_revision", 0),
             sample.get("input_status"),
         )
-        now_ns = time.monotonic_ns()
+        now_ns = host_monotonic_ns()
         if (
             key == self._motion_feedback_key
             and now_ns - self._motion_feedback_at_ns < 1_000_000_000
@@ -304,7 +305,7 @@ class WorkbenchController(QObject):
             bool(payload.get("preview_enabled")),
             round(float(diagnostics.get("capture_fps", 0.0)), 1),
         )
-        now_ns = time.monotonic_ns()
+        now_ns = host_monotonic_ns()
         if key == self._camera_status_key and now_ns - self._camera_status_at_ns < 1_000_000_000:
             return
         self._camera_status_key = key
@@ -1080,4 +1081,4 @@ class WorkbenchController(QObject):
         self._poll.stop()
         self.window.closing.disconnect(self.close)
         self.window.close_deferred = False
-        QTimer.singleShot(0, self.window.close)
+        QTimer.singleShot(0, self.window, self.window.close)

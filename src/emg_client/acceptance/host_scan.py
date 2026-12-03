@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from emg_client.acceptance.evidence import AcceptanceFailure
+from emg_client.platform_adapters.clock import host_monotonic_ns
 
 
 def _read(path: Path) -> str | None:
@@ -121,7 +122,7 @@ class HciMonitor:
                 # monitor socket is receiving metadata before the application starts scanning.
                 if re.search(rf"(?:New Index|Index Info):.*\b{self.controller}\b", prefix):
                     self.ready = True
-                    self.result.update(ready=True, started_mono_ns=time.monotonic_ns())
+                    self.result.update(ready=True, started_mono_ns=host_monotonic_ns())
                     return
                 time.sleep(0.05)
             raise AcceptanceFailure(
@@ -149,7 +150,7 @@ class HciMonitor:
                 self.output.close()
                 self.output = None
             self.result["stopped"] = self.process is None or self.process.poll() is not None
-            self.result["finished_mono_ns"] = time.monotonic_ns()
+            self.result["finished_mono_ns"] = host_monotonic_ns()
 
 
 _SCAN_COMMAND = re.compile(r"LE Set (?:Extended )?Scan (?:Parameters|Enable)")

@@ -312,7 +312,7 @@ def _standard_copy(
                 while data := src.read(_CHUNK):
                     check_cancel(cancel)
                     dst.write(data)
-    with target.open("rb") as stream:
+    with target.open("r+b") as stream:
         os.fsync(stream.fileno())
 
 

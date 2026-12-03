@@ -128,7 +128,7 @@ def test_discrete_uses_one_detector_and_serializes_outside_control_lock(
 
 def test_gui_publication_is_throttled_but_phase_changes_are_immediate(runtime, monkeypatch):
     clock = [1_000_000_000]
-    monkeypatch.setattr(p3_vision.time, "monotonic_ns", lambda: clock[0])
+    monkeypatch.setattr(p3_vision, "host_monotonic_ns", lambda: clock[0])
     runtime._vision_gui_queue = queue.Queue(256)
     for i in range(120):
         runtime._on_landmark_result(frame(i, i / 120))

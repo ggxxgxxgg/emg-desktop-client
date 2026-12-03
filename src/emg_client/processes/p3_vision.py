@@ -6,6 +6,7 @@ import os
 import queue
 import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, replace
@@ -31,6 +32,7 @@ from emg_client.contracts.ipc import (
     StatusEventType,
 )
 from emg_client.logging_setup import configure_process_logging
+from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.platform_adapters.registry import get_platform_bundle
 from emg_client.vision.augmentation_hook import (
     DataAugmentationHook,
@@ -150,6 +152,7 @@ class P3VisionRuntime:
         self._enable_shm_preview = bool(enable_shm_preview)
         self._shm_preview_override = shm_preview_name
         self._shm_preview_name = shm_preview_name or self._config.vision.shm_preview_name
+        self._shm_preview_created = False
         self._uses_config_source = source is None
         self._uses_config_detector = detector_backend is None
         self._use_real_mediapipe = use_real_mediapipe
@@ -179,7 +182,7 @@ class P3VisionRuntime:
                 realtime_synthetic_pacing=realtime_synthetic_pacing,
             )
         )
-        model_started = time.monotonic_ns()
+        model_started = host_monotonic_ns()
         backend: LandmarkDetectorBackend = (
             detector_backend
             if detector_backend is not None
@@ -189,7 +192,7 @@ class P3VisionRuntime:
             )
         )
         self._model_initialization = {
-            "started_mono_ns": model_started, "finished_mono_ns": time.monotonic_ns(),
+            "started_mono_ns": model_started, "finished_mono_ns": host_monotonic_ns(),
             "finished_utc": datetime.now(UTC).isoformat(),
             "backend_type": type(backend).__name__,
         }
@@ -295,7 +298,7 @@ class P3VisionRuntime:
 
     @property
     def shm_preview_name(self) -> str:
-        return self._shm_preview_name
+        return self._shm_writer.name if self._shm_writer is not None else self._shm_preview_name
 
     @property
     def video_recorder(self) -> StreamingVideoRecorder | None:
@@ -361,7 +364,7 @@ class P3VisionRuntime:
     ) -> DiscreteUiSnapshot:
         """Switch P3 runtime to discrete mode and start the discrete gesture state machine."""
         self._collection_mode = "discrete"
-        now_ns = time.monotonic_ns() if now_host_mono_ns is None else int(now_host_mono_ns)
+        now_ns = host_monotonic_ns() if now_host_mono_ns is None else int(now_host_mono_ns)
         return self._discrete_state_machine.start(now_ns, trial_plan=trial_plan)
 
     def _build_discrete_state_machine(
@@ -456,7 +459,7 @@ class P3VisionRuntime:
                 if self._stop_cancel.is_set() or time.monotonic() >= deadline:
                     raise TimeoutError("Live vision inference did not drain; owner retained")
             if self._discrete_state_machine.is_active:
-                self._discrete_state_machine.reset_to_idle(time.monotonic_ns())
+                self._discrete_state_machine.reset_to_idle(host_monotonic_ns())
             recording = recorder.stop_and_finalize() if recorder is not None else None
             self._last_recording_summary = recording
             self._stopping_recorder = None
@@ -621,7 +624,7 @@ class P3VisionRuntime:
         elif plan is not None:
             self._discrete_state_machine.set_trial_plan(plan)
         self._collection_mode = "discrete" if mode == "discrete" else "continuous"
-        start_ns = int(payload.get("start_host_mono_ns", time.monotonic_ns()))
+        start_ns = int(payload.get("start_host_mono_ns", host_monotonic_ns()))
         if config_payload is not None:
             self._time_aligner.clear(session_start_host_mono_ns=start_ns)
         for t_ns, emg_s in payload.get("emg_anchors", ()):
@@ -664,13 +667,17 @@ class P3VisionRuntime:
             return
         if self._shm_writer is not None:
             self._shm_writer.close(unlink=True)
-        self._shm_writer = SharedMemoryPreviewWriter(
-            name=self._shm_preview_name,
-            width=w,
-            height=h,
-            channels=3,
-            unlink_existing=True,
-        )
+        # Windows keeps a named mapping alive while any reader still has it open.
+        # Publish replacements under a fresh name, then consumers detach the old one.
+        name = (f"{self._shm_preview_name}_{uuid.uuid4().hex}"
+                if self._shm_preview_created else self._shm_preview_name)
+        self._shm_preview_created = True
+        try:
+            self._shm_writer = SharedMemoryPreviewWriter(name=name, width=w, height=h)
+        except FileExistsError:
+            self._shm_writer = SharedMemoryPreviewWriter(
+                name=f"{self._shm_preview_name}_{uuid.uuid4().hex}", width=w, height=h,
+            )
 
     def _start_video_recorder_if_enabled(
         self,
@@ -806,7 +813,7 @@ class P3VisionRuntime:
                 snapshot.phase, snapshot.current_trial_index, snapshot.action_completed_check,
                 snapshot.session_completed, self._motion_revision,
             ) if snapshot is not None else (self._motion_revision, self._motion_completed)
-            now_ns = time.monotonic_ns()
+            now_ns = host_monotonic_ns()
             publish_gui = self._vision_gui_queue is not None and (
                 gui_state != self._last_gui_state
                 or now_ns - self._last_gui_publish_ns >= 1_000_000_000 // 30
@@ -1007,7 +1014,7 @@ class P3VisionRuntime:
             "source_kind": self._source.source_kind,
             "is_open": self._source.is_open,
             "is_streaming": self._source.is_streaming,
-            "shm_preview_name": self._shm_preview_name if self._enable_shm_preview else None,
+            "shm_preview_name": self.shm_preview_name if self._enable_shm_preview else None,
             "negotiated_profile": profile.to_dict() if profile is not None else None,
             "accelerator_decision": asdict(self._runner.backend.accelerator_decision),
             "latest_quality": self._runner.latest_quality.to_dict(),
@@ -1150,7 +1157,7 @@ class P3VisionRuntime:
     def _publish_preview(self, packet: VisionFramePacket) -> None:
         if self._shm_writer is not None and not self._shm_writer.is_closed:
             if not self._session_active:
-                now = time.monotonic_ns()
+                now = host_monotonic_ns()
                 period = 1_000_000_000 // self._config.vision.idle_preview_fps
                 if now - self._last_idle_preview_ns < period:
                     return
@@ -1203,7 +1210,7 @@ class P3VisionRuntime:
                     "is_open": self._source.is_open,
                     "is_streaming": self._source.is_streaming,
                     "shm_preview_name": (
-                        self._shm_preview_name if self._enable_shm_preview else None
+                        self.shm_preview_name if self._enable_shm_preview else None
                     ),
                 },
             )
@@ -1246,7 +1253,7 @@ class P3VisionRuntime:
                     cmd.payload.get("auto_start_discrete", True)
                 ):
                     if "start_host_mono_ns" not in cmd.payload:
-                        start_ns = time.monotonic_ns()
+                        start_ns = host_monotonic_ns()
                         if self._stream_backfill:
                             self._time_aligner.set_session_start_host_mono_ns(start_ns)
                     self._discrete_state_machine.start(start_ns)
@@ -1268,7 +1275,7 @@ class P3VisionRuntime:
                 if self._source.is_streaming:
                     self._source.stop_session()
                 if self._discrete_state_machine.is_active:
-                    self._discrete_state_machine.reset_to_idle(time.monotonic_ns())
+                    self._discrete_state_machine.reset_to_idle(host_monotonic_ns())
                 if self._video_recorder is not None:
                     try:
                         self._video_recorder.close()

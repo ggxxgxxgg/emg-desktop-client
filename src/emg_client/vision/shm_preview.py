@@ -17,6 +17,7 @@ from emg_client.contracts.ipc import (
     SHM_PREVIEW_VERSION,
     SharedMemoryPreviewHeader,
 )
+from emg_client.platform_adapters.clock import host_monotonic_ns
 
 _HEADER_STRUCT = struct.Struct("<4sHHQQIIII")
 DEFAULT_SHM_PREVIEW_NAME = "emg_vision_preview_v1"
@@ -228,7 +229,7 @@ class SharedMemoryPreviewWriter:
         next_seq = (self._seq_num + 1) if seq_num is None else int(seq_num)
         if not 0 < next_seq <= _PREVIEW_SEQUENCE_MASK:
             raise ValueError("preview sequence number is outside the supported range")
-        ts_ns = time.monotonic_ns() if timestamp_mono_ns is None else int(timestamp_mono_ns)
+        ts_ns = host_monotonic_ns() if timestamp_mono_ns is None else int(timestamp_mono_ns)
 
         # Mark the segment before writing the inactive slot. A reader copying that
         # slot after its next reuse can then reject the torn snapshot.

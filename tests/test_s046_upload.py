@@ -8,6 +8,7 @@ import os
 import threading
 from concurrent.futures import CancelledError
 from pathlib import Path
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import httpx
@@ -43,12 +44,24 @@ def _change_payload(path: Path) -> None:
     assert path.stat().st_size == previous.st_size
 
 
+@pytest.mark.parametrize("descriptor_ctime_offset", [0, 1_000_000_000])
 def test_unchanged_bundle_reads_archive_once_and_bounds_ingest_polling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, descriptor_ctime_offset: int,
 ) -> None:
     path = _bundle(tmp_path)
     ledger = SessionLedger(tmp_path)
     record = ledger.register_bundle(path)
+    fstat = os.fstat
+
+    def descriptor_stat(fd):
+        info = fstat(fd)
+        if not os.path.samestat(info, path.stat()):
+            return info
+        fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+        fields["st_ctime_ns"] += descriptor_ctime_offset
+        return SimpleNamespace(**fields)
+
+    monkeypatch.setattr(os, "fstat", descriptor_stat)
     archive_opens = []
     original_open = Path.open
 

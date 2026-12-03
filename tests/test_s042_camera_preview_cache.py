@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication
 from emg_client.contracts.ipc import SharedMemoryPreviewHeader
 from emg_client.gui.camera_monitor import CameraMonitor
 from emg_client.gui.preview_bridge import CameraPreviewBridge
+from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.vision.discrete_gesture import DiscreteTrialItem, DiscreteTrialPlan
 from emg_client.vision.gesture_state_machine import DiscreteGestureStateMachine
 from emg_client.vision.shm_preview import SharedMemoryPreviewWriter
@@ -91,7 +92,7 @@ def test_camera_monitor_reuses_viewport_cache_and_pauses_visual_timers(tmp_path:
         pixels = np.zeros((80, 160, 3), dtype=np.uint8)
         pixels[:, :, 2] = 200
         header = SharedMemoryPreviewHeader(
-            active_slot=0, seq_num=1, timestamp_mono_ns=time.monotonic_ns(),
+            active_slot=0, seq_num=1, timestamp_mono_ns=host_monotonic_ns(),
             width=160, height=80, channels=3, slot_stride_bytes=pixels.nbytes,
         )
         monitor.set_preview_frame(pixels, header)
@@ -111,7 +112,7 @@ def test_camera_monitor_reuses_viewport_cache_and_pauses_visual_timers(tmp_path:
         plan = DiscreteTrialPlan([DiscreteTrialItem(1, 1, "左", str(prompt))])
         state = DiscreteGestureStateMachine(trial_plan=plan)
         monitor.set_mode("discrete")
-        monitor.set_discrete_snapshot(state.start(time.monotonic_ns()))
+        monitor.set_discrete_snapshot(state.start(host_monotonic_ns()))
         assert monitor._clock.isActive()
         monitor.set_display_visible(False)
         assert not monitor._clock.isActive()

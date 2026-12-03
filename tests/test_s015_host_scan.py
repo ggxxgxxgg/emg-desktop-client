@@ -11,6 +11,8 @@ from emg_client.acceptance import cli
 from emg_client.acceptance.ble import LinkAcceptance
 from emg_client.acceptance.evidence import AcceptanceFailure
 from emg_client.emg.ble_source import SimulatedBleGattTransport
+from emg_client.platform_adapters.base import HostPlatform
+from emg_client.platform_adapters.registry import get_platform_bundle
 
 
 def test_zero_broadcast_is_failure_not_scan_success(tmp_path, monkeypatch):
@@ -42,6 +44,7 @@ def test_mock_cannot_request_privileged_monitor(tmp_path):
 
 
 def test_cli_link_starts_initial_monitor_but_defers_recovery_until_readiness(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "detect_host_platform", lambda: HostPlatform.LINUX)
     from emg_client.acceptance import host_scan
     from emg_client.acceptance.evidence import EvidenceRun
 
@@ -223,6 +226,7 @@ def test_monitor_failure_blocks_scan_before_operator_broadcast(tmp_path, monkeyp
 
 
 def test_cli_monitor_and_scanner_use_same_controller_and_preserve_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "detect_host_platform", lambda: HostPlatform.LINUX)
     from emg_client.acceptance import host_scan
     from emg_client.acceptance.evidence import EvidenceRun
 
@@ -284,7 +288,9 @@ def test_explicit_controller_is_passed_to_fake_bleak_scanner(monkeypatch):
             pass
 
     monkeypatch.setattr("bleak.BleakScanner", Scanner)
-    transport = BleakGattTransport(bluez_adapter="hci3")
+    transport = BleakGattTransport(
+        get_platform_bundle(HostPlatform.LINUX).ble, bluez_adapter="hci3",
+    )
     try:
         assert transport.scan_devices(0.001) == []
     finally:

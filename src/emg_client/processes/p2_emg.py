@@ -52,6 +52,7 @@ from emg_client.emg.ring_ipc import EmgWaveformShmSpec, EmgWaveformShmWriter
 from emg_client.emg.source import EmgDeviceSource
 from emg_client.logging_setup import configure_process_logging
 from emg_client.platform_adapters.base import BleAdapter
+from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.platform_adapters.registry import get_platform_bundle
 
 _LIVE_QUALITY_INTERVAL_S = 0.1
@@ -656,7 +657,7 @@ class P2EmgRuntime:
                 nonlocal last_emit, stream
                 if stream is not None:
                     try:
-                        stream.write(json.dumps({"event": name, "host_mono_ns": time.monotonic_ns(),
+                        stream.write(json.dumps({"event": name, "host_mono_ns": host_monotonic_ns(),
                                                  **details}, ensure_ascii=False) + "\n")
                     except OSError as exc:
                         stats["evidence_error"] = str(exc)

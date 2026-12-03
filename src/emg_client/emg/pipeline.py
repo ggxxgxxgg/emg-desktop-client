@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import replace
@@ -32,6 +31,7 @@ from emg_client.emg.stages import (
     SosFilterStage,
     fuse_sos_stages,
 )
+from emg_client.platform_adapters.clock import host_monotonic_ns
 
 _UPSTREAM_INTERP = BIT_DIRECT_INTERPOLATED | BIT_FIR_INTERP_INFLUENCED
 _FILTER_STATUS = BIT_FILTER_WARMUP | BIT_IIR_INTERP_INFLUENCED
@@ -54,7 +54,7 @@ class EmgPipeline:
         *,
         extra_stages: Sequence[EmgStage] = (),
         num_channels: int = BleConstants.EMG_CHANNEL_COUNT,
-        clock_fn: Callable[[], int] = time.monotonic_ns,
+        clock_fn: Callable[[], int] = host_monotonic_ns,
         segmented: bool = False,
     ) -> None:
         if num_channels <= 0:

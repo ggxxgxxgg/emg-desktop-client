@@ -36,6 +36,7 @@ from emg_client.emg.ble_source import (
 from emg_client.emg.contracts import BleConstants, BleDeviceConfig, EmgBatch, EmgRecordedPacket
 from emg_client.emg.mock_source import MockEmgSource
 from emg_client.platform_adapters.base import normalize_ble_device_id
+from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.processes.p2_emg import P2EmgRuntime
 
 
@@ -154,7 +155,7 @@ class LinkAcceptance:
         self.options = options
         self.evidence = evidence
         self.clock = VirtualClock() if options.mode == "mock" else None
-        self.now = self.clock.now if self.clock else time.monotonic_ns
+        self.now = self.clock.now if self.clock else host_monotonic_ns
         self.sleep = self.clock.sleep if self.clock else time.sleep
         if options.mode == "mock":
             if transport is not None and not isinstance(transport, SimulatedBleGattTransport):
@@ -275,7 +276,7 @@ class LinkAcceptance:
     def phase(self, name: str):
         with self.evidence.phase(name) as phase:
             started = self.now()
-            wall_started = time.monotonic_ns()
+            wall_started = host_monotonic_ns()
             before = self.snapshot()
             phase.update(
                 start_mono_ns=started,
@@ -291,7 +292,7 @@ class LinkAcceptance:
                 phase.update(
                     end_mono_ns=self.now(),
                     elapsed_s=(self.now() - started) / 1e9,
-                    wall_elapsed_s=(time.monotonic_ns() - wall_started) / 1e9,
+                    wall_elapsed_s=(host_monotonic_ns() - wall_started) / 1e9,
                     after=after,
                     counter_deltas={
                         key: counter_delta(value, after.get(key, {}))
@@ -536,7 +537,7 @@ class LinkAcceptance:
         elif name == "scan_finished":
             scan.update(details)
         elif name == "scan_ready":
-            scan["ready_mono_ns"] = time.monotonic_ns()
+            scan["ready_mono_ns"] = host_monotonic_ns()
             print(
                 "模拟扫描已就绪。" if self.clock else "扫描已就绪：请现在开启腕带广播。", flush=True
             )

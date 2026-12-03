@@ -19,6 +19,7 @@ from emg_client.contracts.ipc import ControlCommand
 from emg_client.contracts.ipc import ControlCommandType as Command
 from emg_client.contracts.ipc import ProcessRole as Role
 from emg_client.contracts.ipc import StatusEventType as Event
+from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.processes.p3_vision import P3VisionRuntime
 from emg_client.processes.p4_storage import P4StorageRuntime
 from emg_client.vision.backfill_pool import BackfillCancelled, OfflineBackfillPool
@@ -125,11 +126,11 @@ class SlowTailAmbiguousBackend(AmbiguousHandBackend):
         if frame.camera_id != "__tracking_reset__":
             if frame.seq_num == 10:
                 if self._seen_start:
-                    (self._marker_dir / "replay_started").write_text(str(time.monotonic_ns()))
+                    (self._marker_dir / "replay_started").write_text(str(host_monotonic_ns()))
                 self._seen_start = True
             if frame.seq_num == 70:
                 time.sleep(0.5)
-                (self._marker_dir / "tail_finished").write_text(str(time.monotonic_ns()))
+                (self._marker_dir / "tail_finished").write_text(str(host_monotonic_ns()))
         return super().detect(frame, timestamp_ms)
 
 

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import struct
-import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
+
+from emg_client.platform_adapters.clock import host_monotonic_ns
 
 
 class ProcessRole(StrEnum):
@@ -92,7 +93,7 @@ class ControlCommand:
     target_role: ProcessRole
     command_id: str
     payload: dict[str, Any] = field(default_factory=dict)
-    created_mono_ns: int = field(default_factory=time.monotonic_ns)
+    created_mono_ns: int = field(default_factory=host_monotonic_ns)
 
 
 @dataclass(slots=True)
@@ -105,7 +106,7 @@ class StatusEvent:
     correlation_id: str | None = None
     accounting: QueueAccounting | None = None
     payload: dict[str, Any] = field(default_factory=dict)
-    created_mono_ns: int = field(default_factory=time.monotonic_ns)
+    created_mono_ns: int = field(default_factory=host_monotonic_ns)
     created_utc: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 

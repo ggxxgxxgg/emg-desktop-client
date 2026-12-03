@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import time
 from collections.abc import Sequence
 from dataclasses import InitVar, dataclass, field
 from typing import Literal
@@ -11,6 +10,7 @@ from typing import Literal
 import numpy as np
 
 from emg_client.platform_adapters.base import is_valid_ble_device_id, normalize_ble_device_id
+from emg_client.platform_adapters.clock import host_monotonic_ns
 
 EmgSourceKind = Literal["mock", "ble"]
 VALID_SOURCE_KINDS: tuple[EmgSourceKind, ...] = ("mock", "ble")
@@ -457,7 +457,7 @@ class EmgQualityMetrics:
     last_tick_ms: float | None
     first_host_mono_ns: int | None
     last_host_mono_ns: int | None
-    captured_mono_ns: int = field(default_factory=time.monotonic_ns)
+    captured_mono_ns: int = field(default_factory=host_monotonic_ns)
     tick_unit: str = "ms"
     first_tick_raw: int | None = None
     last_tick_raw: int | None = None

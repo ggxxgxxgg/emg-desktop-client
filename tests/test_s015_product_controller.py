@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+from pathlib import Path
 
 import pytest
 
@@ -45,6 +46,8 @@ def test_selected_controller_reaches_p2_source_without_creating_native_clients(m
 
 
 def test_changing_product_controller_replaces_transport_and_forgets_native_devices(monkeypatch):
+    monkeypatch.setattr("emg_client.processes.p2_emg.get_platform_bundle",
+                        lambda: get_platform_bundle(HostPlatform.LINUX))
     monkeypatch.setattr("bleak.BleakScanner", lambda *a, **k: pytest.fail("No native scan"))
     monkeypatch.setattr("bleak.BleakClient", lambda *a, **k: pytest.fail("No native client"))
     config = AppConfig()
@@ -158,10 +161,15 @@ def test_product_hci_does_not_run_in_mock_or_unbounded_gui(tmp_path, mode, close
     assert not list(tmp_path.iterdir())
 
 
-def test_host_inventory_lists_physical_controllers_without_brand_filter(tmp_path):
+def test_host_inventory_lists_physical_controllers_without_brand_filter(tmp_path, monkeypatch):
     root = tmp_path / "class/bluetooth"
-    for name in ("hci0", "hci1", "hci0:2048"):
+    for name in ("hci0", "hci1"):
         (root / name).mkdir(parents=True)
+    # A Linux connection name contains a colon, which NTFS cannot use as a directory.
+    glob = Path.glob
+    monkeypatch.setattr(Path, "glob", lambda path, pattern:
+                        iter([root / "hci0", root / "hci1", root / "hci0:2048"])
+                        if path == root else glob(path, pattern))
     assert [row["name"] for row in host_bluetooth_snapshot(sysfs_root=tmp_path)["controllers"]] == [
         "hci0", "hci1",
     ]

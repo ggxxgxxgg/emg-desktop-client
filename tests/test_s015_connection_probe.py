@@ -10,6 +10,7 @@ from emg_client.acceptance import cli
 from emg_client.acceptance.ble import LinkAcceptance, LinkOptions
 from emg_client.acceptance.evidence import AcceptanceFailure, EvidenceRun
 from emg_client.emg.ble_source import BleakGattTransport, SimulatedBleGattTransport
+from emg_client.platform_adapters.base import HostPlatform
 
 
 def forbid_native_ble(monkeypatch):
@@ -51,6 +52,7 @@ def test_connection_probe_does_not_enter_application_protocol(tmp_path, monkeypa
 def test_cli_initial_monitor_precedes_probe_and_stops_after_transport_cleanup(
     tmp_path, monkeypatch, capsys, result,
 ):
+    monkeypatch.setattr(cli, "detect_host_platform", lambda: HostPlatform.LINUX)
     forbid_native_ble(monkeypatch)
     evidence = EvidenceRun(tmp_path, "real", {})
     order = []

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import struct
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -18,6 +17,7 @@ from emg_client.emg.contracts import (
     validate_sample_rate_hz,
 )
 from emg_client.platform_adapters.base import normalize_ble_device_id
+from emg_client.platform_adapters.clock import host_monotonic_ns
 
 _SEGMENT_HEADER_STRUCT = struct.Struct(">QH")
 _CHANNELS_16_STRUCT = struct.Struct(">16H")
@@ -250,7 +250,7 @@ class EmgPacketParser:
         packet: bytes | bytearray | memoryview,
         t_host_mono_ns: int | None = None,
     ) -> tuple[int, list[int], list[np.ndarray]]:
-        host_ns = time.monotonic_ns() if t_host_mono_ns is None else int(t_host_mono_ns)
+        host_ns = host_monotonic_ns() if t_host_mono_ns is None else int(t_host_mono_ns)
         diag = self._diagnostics
         diag.total_packets += 1
 
@@ -564,7 +564,7 @@ class EmgPacketParser:
         t_host_mono_ns: int | None = None,
     ) -> EmgBatch | None:
         """Parse a notification; malformed or discontinuous data retains reference auditing."""
-        host_ns = time.monotonic_ns() if t_host_mono_ns is None else int(t_host_mono_ns)
+        host_ns = host_monotonic_ns() if t_host_mono_ns is None else int(t_host_mono_ns)
         fast = self._fast_packet(packet, host_ns)
         if fast is not None:
             return fast

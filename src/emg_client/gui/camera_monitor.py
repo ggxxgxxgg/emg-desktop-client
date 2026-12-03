@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from collections import OrderedDict
 from pathlib import Path
 
@@ -22,6 +21,7 @@ from PySide6.QtWidgets import QPushButton, QWidget
 
 from emg_client.contracts.ipc import SharedMemoryPreviewHeader
 from emg_client.gui.theme import get_theme_tokens
+from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.vision.contracts import HAND_LANDMARK_COUNT, HandLandmarkFrame
 from emg_client.vision.gesture_state_machine import DiscretePhase, DiscreteUiSnapshot
 from emg_client.vision.quality import CaptureQualityState
@@ -364,7 +364,7 @@ class CameraMonitor(QWidget):
 
     def paintEvent(self, event: QPaintEvent) -> None:
         del event
-        now_ns = time.monotonic_ns()
+        now_ns = host_monotonic_ns()
         tokens = self._theme_tokens()
         with QPainter(self) as painter:
             bounds = QRectF(self.rect())
@@ -386,7 +386,7 @@ class CameraMonitor(QWidget):
         if self._header is not None and self._header.seq_num != self.last_painted_seq:
             self.last_painted_seq = self._header.seq_num
             self.last_paint_latency_ms = max(
-                0.0, (time.monotonic_ns() - self._header.timestamp_mono_ns) / 1_000_000
+                0.0, (host_monotonic_ns() - self._header.timestamp_mono_ns) / 1_000_000
             )
             self.painted_frames += 1
 
@@ -628,7 +628,7 @@ class CameraMonitor(QWidget):
         if not self._display_visible or self._landmarks is None:
             return
         expires_ns = self._landmarks.t_host_mono_ns + _LANDMARK_MAX_AGE_NS
-        remaining_ns = expires_ns - time.monotonic_ns()
+        remaining_ns = expires_ns - host_monotonic_ns()
         if remaining_ns > 0:
             self._landmark_expiry.start(1 + remaining_ns // 1_000_000)
 

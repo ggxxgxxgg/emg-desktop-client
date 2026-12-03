@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import time
+import uuid
 from dataclasses import asdict
 
 from emg_client.config.models import AppConfig
@@ -199,6 +200,41 @@ def test_camera_preload_failure_is_retriable_without_a_collection(tmp_path, monk
         runtime.close_resources()
 
 
+def test_camera_resize_replaces_segment_while_previous_reader_is_open(tmp_path):
+    from emg_client.vision.shm_preview import SharedMemoryPreviewReader
+
+    config = AppConfig(data_root_dir=str(tmp_path))
+    config.vision.width, config.vision.height = 64, 48
+    config.vision.shm_preview_name = "resize_" + uuid.uuid4().hex
+    statuses = queue.Queue()
+    runtime = P3VisionRuntime(config, queue.Queue(), statuses, async_inference=False)
+    reader = None
+    try:
+        runtime.handle_command(command(Command.PREPARE_CAMERA, {
+            "vision_config": asdict(config.vision),
+        }))
+        prepared = statuses.get_nowait()
+        assert prepared.event_type == Event.CAMERA_PREPARED
+        previous_name = prepared.payload["shm_preview_name"]
+        reader = SharedMemoryPreviewReader(name=previous_name)
+        assert reader.read_latest()[0].width == 64
+        changed = asdict(config.vision)
+        changed.update(width=640, height=480)
+        runtime.handle_command(command(Command.PREPARE_CAMERA, {"vision_config": changed}))
+        prepared = statuses.get_nowait()
+        assert prepared.event_type == Event.CAMERA_PREPARED
+        assert prepared.payload["shm_preview_name"] != previous_name
+        with SharedMemoryPreviewReader(name=prepared.payload["shm_preview_name"]) as current:
+            header, pixels = current.read_latest()
+            assert (header.width, header.height) == (640, 480)
+            assert pixels.shape == (480, 640, 3)
+        assert reader.read_header().width == 64
+    finally:
+        if reader is not None:
+            reader.close()
+        runtime.close_resources()
+
+
 def test_workbench_previews_before_ble_connection_and_after_stop(tmp_path):
     from PySide6.QtCore import QCoreApplication, QEvent
     from PySide6.QtWidgets import QApplication
@@ -260,7 +296,8 @@ def test_workbench_previews_before_ble_connection_and_after_stop(tmp_path):
         box = window.camera_panel.resolution
         box.setCurrentIndex(next(i for i in range(box.count()) if box.itemData(i) == (640, 480)))
         assert not window.task_panel.start_button.isEnabled()
-        _wait(lambda: window.camera_monitor._header.width == 640)
+        _wait(lambda: window.camera_monitor._header is not None
+              and window.camera_monitor._header.width == 640)
         _wait(window.task_panel.start_button.isEnabled)
         assert controller._state == "idle"
     finally:

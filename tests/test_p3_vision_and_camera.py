@@ -25,6 +25,7 @@ from emg_client.platform_adapters.base import (
     ComputeAcceleratorPolicy,
     HostPlatform,
 )
+from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.platform_adapters.registry import LinuxCameraAdapter
 from emg_client.processes.p3_vision import P3VisionRuntime
 from emg_client.processes.supervisor import ProcessSupervisor
@@ -371,7 +372,7 @@ def test_real_hand_landmarker_model_buffer_loading_and_gpu_fallback_policy() -> 
         blank_frame = VisionFramePacket(
             camera_id="cam0",
             seq_num=1,
-            t_host_mono_ns=time.monotonic_ns(),
+            t_host_mono_ns=host_monotonic_ns(),
             timestamp_s=1.0,
             pixels=np.zeros((480, 640, 3), dtype=np.uint8),
             width=640,
@@ -446,6 +447,23 @@ def test_real_v4l2_2k_usb_camera_mjpeg_and_keep_alive_if_present() -> None:
         assert src.is_open is False
 
 
+def test_host_clock_retains_frame_resolution_with_coarse_windows_monotonic(monkeypatch):
+    from emg_client.platform_adapters import clock
+
+    ticks = iter(range(1_000_000_000, 1_000_000_010))
+    monkeypatch.setattr(clock.time, "monotonic_ns", lambda: 1_000_000_000)
+    monkeypatch.setattr(clock.time, "perf_counter_ns", lambda: next(ticks))
+    source = SyntheticCameraSource(width=4, height=4, realtime_pacing=False)
+    try:
+        source.start_session()
+        frames = [source.read_frame() for _ in range(4)]
+        stamps = [frame.t_host_mono_ns for frame in frames]
+        assert stamps == sorted(set(stamps))
+        assert stamps[-1] > stamps[0]
+    finally:
+        source.close()
+
+
 @pytest.mark.parametrize("late_periods", [0, 4])
 def test_synthetic_pacing_keeps_phase_after_late_reads(
     monkeypatch: pytest.MonkeyPatch, late_periods: int,
@@ -461,7 +479,8 @@ def test_synthetic_pacing_keeps_phase_after_late_reads(
         requests.append(sleep_ns)
         now_ns += sleep_ns
 
-    monkeypatch.setattr(capture, "time", SimpleNamespace(monotonic_ns=lambda: now_ns, sleep=sleep))
+    monkeypatch.setattr(capture, "host_monotonic_ns", lambda: now_ns)
+    monkeypatch.setattr(capture, "time", SimpleNamespace(sleep=sleep))
     source = SyntheticCameraSource(width=8, height=8, target_fps=120, realtime_pacing=True)
     source.start_session()
     first = source.read_frame()
@@ -494,7 +513,8 @@ def test_synthetic_pacing_uses_observed_wakeup_and_resets_for_new_session(
         if len(requests) == 1:
             now_ns += 2 * period_ns + 100_000
 
-    monkeypatch.setattr(capture, "time", SimpleNamespace(monotonic_ns=lambda: now_ns, sleep=sleep))
+    monkeypatch.setattr(capture, "host_monotonic_ns", lambda: now_ns)
+    monkeypatch.setattr(capture, "time", SimpleNamespace(sleep=sleep))
     source = SyntheticCameraSource(width=8, height=8, target_fps=120, realtime_pacing=True)
     source.start_session()
     source.read_frame()

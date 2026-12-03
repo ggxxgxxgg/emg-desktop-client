@@ -49,7 +49,8 @@ def test_native_probe_uses_resolved_metadata_and_one_uncached_read(monkeypatch, 
             await asyncio.sleep(5)
         return bytearray([88])
 
-    monkeypatch.setattr("bleak.backends.bluezdbus.manager.get_global_bluez_manager", manager)
+    monkeypatch.setitem(sys.modules, "bleak.backends.bluezdbus.manager",
+                        SimpleNamespace(get_global_bluez_manager=manager))
     transport = BleakGattTransport(get_platform_bundle(HostPlatform.LINUX).ble)
     transport._client = SimpleNamespace(
         is_connected=True, services=filtered, read_gatt_char=read,

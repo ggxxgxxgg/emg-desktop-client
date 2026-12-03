@@ -33,6 +33,7 @@ from emg_client.platform_adapters.base import (
     is_valid_ble_device_id,
     normalize_ble_device_id,
 )
+from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.platform_adapters.registry import get_platform_bundle
 
 logger = logging.getLogger(__name__)
@@ -397,7 +398,7 @@ class BleakGattTransport(BleGattTransport):
     def _diagnostic_event(self, name: str, **details: Any) -> None:
         with self._connection_events_lock:
             self._connection_events.append({
-                "event": name, "host_mono_ns": time.monotonic_ns(),
+                "event": name, "host_mono_ns": host_monotonic_ns(),
                 "wall_time_ns": time.time_ns(), **details,
             })
         super()._diagnostic_event(name, **details)
@@ -1044,7 +1045,7 @@ class BleakEmgSource(EmgDeviceSource):
         source_kind: EmgSourceKind = "ble",
         event_callback: Callable[[str, int, dict[str, Any]], None] | None = None,
         packet_observer: Callable[[int, bytes], None] | None = None,
-        clock_fn: Callable[[], int] = time.monotonic_ns,
+        clock_fn: Callable[[], int] = host_monotonic_ns,
         wall_clock_ms_fn: Callable[[], int] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:

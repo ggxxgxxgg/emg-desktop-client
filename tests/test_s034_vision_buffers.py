@@ -259,7 +259,7 @@ def test_grab_timestamp_before_retrieve_failures_do_not_increment_sequence(monke
     source = OpenCvCameraSource()
     source._cap = cap
     source._is_open = source._is_streaming = True
-    monkeypatch.setattr("emg_client.vision.capture.time.monotonic_ns", now)
+    monkeypatch.setattr("emg_client.vision.capture.host_monotonic_ns", now)
     try:
         frame = source.read_frame()
         assert order == ["grab", "timestamp", "retrieve"]

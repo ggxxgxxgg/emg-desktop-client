@@ -24,6 +24,7 @@ from emg_client.contracts.ipc import SharedMemoryPreviewHeader
 from emg_client.emg.contracts import EmgBatch
 from emg_client.gui.app import EmgMainWindow
 from emg_client.gui.session_management import SessionManagementPanel
+from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.storage.sqlite_repo import SessionLedger
 from tests.gui_wait import wait_panel, wait_until
 from tests.test_s013_cloud_integration import MemoryCredentials
@@ -80,7 +81,7 @@ def _corner_frame(width: int, height: int) -> np.ndarray:
 
 def _feed_frame(win: EmgMainWindow, app: QApplication, w: int, h: int, seq: int = 1) -> None:
     frame = _corner_frame(w, h)
-    now = time.monotonic_ns()
+    now = host_monotonic_ns()
     win.camera_monitor.set_preview_frame(
         frame,
         SharedMemoryPreviewHeader(
@@ -104,7 +105,7 @@ def _emg_batch(seq: int, n: int = 2000, amp: float = 120.0) -> EmgBatch:
         source_kind="mock",
         device_id="mock:emg",
         seq_start=seq,
-        t_host_mono_ns=np.arange(n, dtype=np.int64) * 500_000 + time.monotonic_ns(),
+        t_host_mono_ns=np.arange(n, dtype=np.int64) * 500_000 + host_monotonic_ns(),
         t_device_s=np.arange(seq, seq + n, dtype=np.float64) / 2000.0,
         raw_uv=raw,
         filtered_uv=filt,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import multiprocessing as mp
 import os
+import stat
 import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -359,6 +360,28 @@ def test_export_retries_a_concurrent_edit_and_preserves_destination_on_failure(
     with pytest.raises(OSError, match="disk full"):
         ledger.export_bundle("session", target)
     assert target.read_bytes() == exported
+
+
+def test_export_failure_removes_read_only_temporary_copy(ledger, monkeypatch, tmp_path):
+    source = Path(ledger.sync_metadata("session").bundle_path)
+    target = tmp_path / "export.zip"
+    target.write_bytes(b"previous export")
+    original_mode = source.stat().st_mode
+    copy = ms.shutil.copy2
+
+    def failed_copy(*args, **kwargs):
+        copy(*args, **kwargs)
+        raise OSError("injected failure after read-only copy")
+
+    try:
+        source.chmod(stat.S_IREAD)
+        monkeypatch.setattr(ms.shutil, "copy2", failed_copy)
+        with pytest.raises(OSError, match="injected failure after read-only copy"):
+            ledger.export_bundle("session", target)
+        assert target.read_bytes() == b"previous export"
+        assert not list(tmp_path.glob(".emg-export-*"))
+    finally:
+        source.chmod(original_mode)
 
 
 def test_summary_registration_does_not_undo_pending_edit(tmp_path, monkeypatch) -> None:
