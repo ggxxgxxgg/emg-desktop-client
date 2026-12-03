@@ -117,7 +117,7 @@ def test_filter_sort_search_never_scan_zip_or_disk(panel, monkeypatch):
     panel.mode_filter.setCurrentIndex(0)
     wait_panel(panel)
     select(panel, "b")
-    panel.table.sortByColumn(1, Qt.SortOrder.DescendingOrder)
+    panel.table.sortByColumn(SessionTableModel.NAME_COLUMN, Qt.SortOrder.DescendingOrder)
     wait_panel(panel)
     assert panel._selected_id() == "b"
 
@@ -171,15 +171,14 @@ def test_upload_progress_freeze_and_late_completion_belong_to_original_session(
         assert not page.ledger.get_session("a").uploaded
         assert "70" not in page.upload_status.text()
         manager.set_collection_active(False)
-        wait_until(lambda: page._upload_session_id is None)
+        wait_until(lambda: not manager.active_session_ids)
         wait_panel(page)
         assert page._selected_id() == "b"
         assert not page._records["b"].uploaded
         assert page.ledger.get_session("a").uploaded
         assert "70" not in page.upload_status.text()
         select(page, "a")
-        wait_until(lambda: page.replay_button.isEnabled())
-        assert "70" in page.upload_status.text()
+        wait_until(lambda: page.replay_button.isEnabled() and "70" in page.upload_status.text())
         assert not page.upload_button.isEnabled()
     finally:
         release.set()
@@ -227,17 +226,19 @@ def test_name_column_local_time_tooltips_search_and_sort(panel):
         panel.ledger.update_session_metadata(sid, experiment_name=name)
     panel.refresh(discover=False)
     wait_panel(panel)
-    panel.table.sortByColumn(1, Qt.SortOrder.AscendingOrder)
+    panel.table.sortByColumn(SessionTableModel.NAME_COLUMN, Qt.SortOrder.AscendingOrder)
     wait_panel(panel)
     assert list(panel._records) == ["b", "a"]
     model = panel.table_model
     record = panel._records["a"]
-    assert model.headerData(1, Qt.Orientation.Horizontal) == "实验名称"
-    assert model.index(1, 1).data() == "B-唯一样本"
-    assert model.index(1, 1).data(Qt.ItemDataRole.ToolTipRole) == "B-唯一样本\n会话 ID：a"
-    assert model.index(1, 1).data(Qt.ItemDataRole.UserRole) == "a"
-    assert model.index(1, 0).data() == format_local_datetime_minute(record.created_utc)
-    assert model.index(1, 0).data(Qt.ItemDataRole.ToolTipRole) == (
+    name_index = model.index(1, model.NAME_COLUMN)
+    time_index = model.index(1, model.TIME_COLUMN)
+    assert model.headerData(model.NAME_COLUMN, Qt.Orientation.Horizontal) == "实验名称"
+    assert name_index.data() == "B-唯一样本"
+    assert name_index.data(Qt.ItemDataRole.ToolTipRole) == "B-唯一样本\n会话 ID：a"
+    assert name_index.data(Qt.ItemDataRole.UserRole) == "a"
+    assert time_index.data() == format_local_datetime_minute(record.created_utc)
+    assert time_index.data(Qt.ItemDataRole.ToolTipRole) == (
         format_local_datetime_tooltip(record.created_utc)
     )
     panel.search.setText("唯一样本")
@@ -335,8 +336,8 @@ def test_query_returning_during_new_search_debounce_is_rejected(panel, monkeypat
     applied = []
     panel.query_applied.connect(lambda version: applied.append(version))
 
-    def delayed(version, filters):
-        result = original(version, filters)
+    def delayed(version, filters, *, checked=frozenset()):
+        result = original(version, filters, checked=checked)
         if filters["search"] == "a":
             entered.set()
             assert release.wait(3)
@@ -363,14 +364,14 @@ def test_sorted_model_preserves_persistent_indexes_and_updates_without_reset():
     records = [LocalSessionRecord("a", "/a", size_bytes=9),
                LocalSessionRecord("b", "/b", size_bytes=100)]
     model.set_records(records)
-    index = QPersistentModelIndex(model.index(0, 1))
+    index = QPersistentModelIndex(model.index(0, model.NAME_COLUMN))
     resets = []
     model.modelReset.connect(lambda: resets.append(1))
     model.set_records(list(reversed(records)))
     assert index.data(Qt.ItemDataRole.UserRole) == "a"
     assert index.row() == 1
     model.update_record(replace(records[0], subject_id="new"))
-    assert model.index(1, 3).data() == "new"
+    assert model.index(1, model.SUBJECT_COLUMN).data() == "new"
     model.set_records([LocalSessionRecord("c", "/c"), *model.records])
     assert index.row() == 2 and index.data() == records[0].display_name
     assert not resets
@@ -382,10 +383,10 @@ def test_sql_sort_uses_numeric_size_and_rejects_unknown_field(panel):
     with panel.ledger._connect() as db:
         db.execute("UPDATE sessions SET size_bytes=9 WHERE session_id='a'")
         db.execute("UPDATE sessions SET size_bytes=100 WHERE session_id='b'")
-    panel.table.sortByColumn(5, Qt.SortOrder.AscendingOrder)
+    panel.table.sortByColumn(SessionTableModel.SIZE_COLUMN, Qt.SortOrder.AscendingOrder)
     wait_panel(panel)
     assert list(panel._records) == ["a", "b"]
-    panel.table.sortByColumn(5, Qt.SortOrder.DescendingOrder)
+    panel.table.sortByColumn(SessionTableModel.SIZE_COLUMN, Qt.SortOrder.DescendingOrder)
     wait_panel(panel)
     assert list(panel._records) == ["b", "a"]
     with pytest.raises(ValueError):

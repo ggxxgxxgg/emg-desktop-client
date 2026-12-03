@@ -7,11 +7,13 @@ from PySide6.QtWidgets import QApplication
 
 def wait_until(predicate, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
-    while not predicate() and time.monotonic() < deadline:
+    while True:
         QApplication.processEvents()
+        if predicate():
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError("GUI condition did not complete before deadline")
         time.sleep(0.005)
-    QApplication.processEvents()
-    assert predicate(), "GUI condition did not complete before deadline"
 
 
 def wait_panel(panel) -> None:

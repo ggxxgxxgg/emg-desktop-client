@@ -542,10 +542,12 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
     panel.show()
     app.processEvents()
 
-    # Verify right card uses explicit "实验摘要（可编辑）", left table is clean 7-col read-only,
-    # and summary captions & fields are left-aligned (no separate edit popup).
+    # The summary remains editable while the list only supports upload check marks.
     assert panel.summary_title_label.text() == "实验摘要（可编辑）"
-    assert panel.table.model().columnCount() == 7
+    model = panel.table_model
+    assert model.columnCount() == model.UPLOAD_COLUMN + 1
+    assert model.flags(model.index(0, model.CHECK_COLUMN)) & Qt.ItemFlag.ItemIsUserCheckable
+    assert not model.flags(model.index(0, model.SUBJECT_COLUMN)) & Qt.ItemFlag.ItemIsEditable
     assert not hasattr(panel, "edit_meta_button")
     assert not hasattr(panel, "meta_editor_panel")
     assert bool(panel.summary_session_label.alignment() & Qt.AlignmentFlag.AlignLeft)
@@ -569,7 +571,7 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
     assert saved.hand_side == "left"
     assert saved.task == "Fist Flex"
     assert saved.notes == "clean signal"
-    assert panel.table.model().index(0, 3).data() == "S099"
+    assert model.index(0, model.SUBJECT_COLUMN).data() == "S099"
 
     # Add & remove tag
     panel.tag_name.setText("cohort")

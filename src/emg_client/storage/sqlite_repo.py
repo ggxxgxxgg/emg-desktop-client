@@ -664,6 +664,18 @@ class SessionLedger(MetadataSyncRepository):
             ).fetchone()
             return self._records_with_tags(db, [row])[0] if row is not None else None
 
+    def missing_session_ids(self, session_ids: Iterable[str]) -> set[str]:
+        ids = set(session_ids)
+        if not ids:
+            return set()
+        with self._connect() as db:
+            rows = db.execute(
+                """SELECT session_id FROM sessions WHERE deleted_at IS NULL AND bundle_missing = 0
+                   AND session_id IN (SELECT value FROM json_each(?))""",
+                (json.dumps(sorted(ids)),),
+            )
+            return ids - {row["session_id"] for row in rows}
+
     def list_sessions(
         self,
         *,
@@ -718,7 +730,9 @@ class SessionLedger(MetadataSyncRepository):
             return self._records_with_tags(db, rows)
 
     def set_tags(self, session_id: str, tags: dict[str, str]) -> None:
-        with self._connect() as db:
+        with self._metadata_transaction() as db:
+            if self._has_active_upload(db, session_id):
+                raise RuntimeError("当前实验正在上传，完成后才可修改标签")
             db.execute("DELETE FROM tags WHERE session_id = ?", (session_id,))
             db.executemany(
                 "INSERT INTO tags(session_id, name, value) VALUES (?, ?, ?)",
@@ -730,7 +744,9 @@ class SessionLedger(MetadataSyncRepository):
             )
 
     def remove_tag(self, session_id: str, name: str) -> None:
-        with self._connect() as db:
+        with self._metadata_transaction() as db:
+            if self._has_active_upload(db, session_id):
+                raise RuntimeError("当前实验正在上传，完成后才可修改标签")
             db.execute(
                 "DELETE FROM tags WHERE session_id = ? AND name = ?",
                 (session_id, str(name)),
@@ -850,12 +866,12 @@ class SessionLedger(MetadataSyncRepository):
 
     def reserve_upload(
         self, session_id: str, job_id: str, *, skip_uploaded: bool,
-    ) -> tuple[int, int] | None:
+    ) -> tuple[str, int, int] | None:
         """Reserve a queued task using only a short transaction, before ZIP preparation.
 
         The manager owns session deduplication. Notifications are emitted by it after
-        releasing its scheduling lock. Return (sent, total), or None for an uploaded
-        skip. Old interrupted jobs retain their resume data.
+        releasing its scheduling lock. Return (hash, sent, total), or None for an
+        uploaded skip. Old interrupted jobs retain their resume data.
         """
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -879,7 +895,7 @@ class SessionLedger(MetadataSyncRepository):
                  previous["bytes_sent"] if previous else 0, row["size_bytes"],
                  datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")),
             )
-            return (previous["bytes_sent"] if previous else 0, row["size_bytes"])
+            return row["sha256"], (previous["bytes_sent"] if previous else 0), row["size_bytes"]
 
     def finish_upload_reservation(self, job_id: str, *, status: str, error: str | None) -> None:
         """Release failed preparation/queued cancellation without erasing resume bytes."""
@@ -958,6 +974,25 @@ class SessionLedger(MetadataSyncRepository):
                 params,
             ).fetchone()
             return dict(row) if row is not None else None
+
+    def get_upload_jobs_for_records(
+        self, records: Iterable[LocalSessionRecord],
+    ) -> dict[str, dict[str, Any]]:
+        """Read the latest job for each displayed bundle hash in one query."""
+        bundle_hashes = {record.session_id: record.sha256 for record in records if record.sha256}
+        if not bundle_hashes:
+            return {}
+        with self._connect() as db:
+            rows = db.execute(
+                """SELECT job.* FROM json_each(?) AS bundle
+                   JOIN upload_jobs AS job ON job.rowid = (
+                       SELECT rowid FROM upload_jobs
+                       WHERE session_id = bundle.key AND file_hash = bundle.value
+                       ORDER BY updated_at DESC, rowid DESC LIMIT 1
+                   )""",
+                (json.dumps(bundle_hashes),),
+            )
+            return {row["session_id"]: dict(row) for row in rows}
 
     def get_sync_cursor(self, name: str) -> str | None:
         with self._connect() as db:

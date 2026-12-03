@@ -332,11 +332,8 @@ def test_async_session_management_slow_http_upload_and_isolation(
 
         # Failed upload must NOT overwrite logged-in account status
         panel.upload_selected()
-        wait_until(lambda: panel._upload_session_id is None)
-        deadline = time.monotonic() + 3.0
-        while panel._cloud_future is not None and time.monotonic() < deadline:
-            QTest.qWait(20)
-        assert "上传失败" in panel.upload_status.text()
+        wait_until(lambda: "上传失败" in panel.upload_status.text())
+        assert not manager.active_session_ids
         assert "已登录" in panel.account_status.text()
         assert client.access_token == "tok"
         assert not panel.replay_button.isEnabled()
@@ -344,11 +341,8 @@ def test_async_session_management_slow_http_upload_and_isolation(
         # Retry succeeds, replay only enables after experiment_id returns, duplicate upload blocked
         state["fail_upload"] = False
         panel.upload_selected()
-        wait_until(lambda: panel._upload_session_id is None)
-        deadline = time.monotonic() + 5.0
-        while panel._cloud_future is not None and time.monotonic() < deadline:
-            QTest.qWait(20)
-        assert "77" in panel.upload_status.text()
+        wait_until(lambda: "77" in panel.upload_status.text())
+        assert not manager.active_session_ids
         wait_panel(panel)
         assert panel.replay_button.isEnabled()
         assert not panel.upload_button.isEnabled()

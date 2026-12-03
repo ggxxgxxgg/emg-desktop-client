@@ -493,6 +493,7 @@ class EmgMainWindow(QMainWindow):
             upload_manager=self.cloud_upload_manager,
             account_controller=self.account_controller,
         )
+        panel.settings_changed.connect(self.changed)
         self._session_page_layout.addWidget(panel, 1)
         self._session_panel = panel
         if self._credential_restore_finished:

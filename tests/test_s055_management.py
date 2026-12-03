@@ -63,13 +63,16 @@ def test_model_notifies_only_changed_records_and_formats_only_requested_column(p
     assert events == []
     model.update_record(replace(record, uploaded=True))
     assert len(events) == 1
-    assert model.data(model.index(0, 6)) == "已上传"
+    assert model.data(model.index(0, model.UPLOAD_COLUMN)) == "已上传"
     import emg_client.gui.session_model as module
     calls = []
     monkeypatch.setattr(module, "format_bytes", lambda value: calls.append(value) or "2.0 KiB")
-    for col in [0, 1, 2, 3, 4, 6]:
+    for col in (
+        model.CHECK_COLUMN, model.TIME_COLUMN, model.NAME_COLUMN, model.MODE_COLUMN,
+        model.SUBJECT_COLUMN, model.QUALITY_COLUMN, model.UPLOAD_COLUMN,
+    ):
         model.data(model.index(0, col))
         model.data(model.index(0, col), Qt.ItemDataRole.ToolTipRole)
     assert calls == []
-    assert model.data(model.index(0, 5)) == "2.0 KiB"
+    assert model.data(model.index(0, model.SIZE_COLUMN)) == "2.0 KiB"
     assert calls == [2048]

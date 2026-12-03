@@ -8,6 +8,11 @@ import threading
 from concurrent.futures import Future
 from typing import Any
 
+from emg_client.cloud.upload_worker import (
+    BatchUploadSubmission,
+    CloudUploadManager,
+    UploadSubmission,
+)
 from emg_client.config.models import AppConfig
 from emg_client.gui.task_coordinator import TaskCoordinator, TaskMailbox
 from emg_client.storage.garbage_collector import StorageGarbageCollector
@@ -17,8 +22,10 @@ _LOG = logging.getLogger(__name__)
 
 
 class SessionBackend:
-    def __init__(self, config: AppConfig, mailbox: TaskMailbox) -> None:
+    def __init__(self, config: AppConfig, mailbox: TaskMailbox,
+                 uploader: CloudUploadManager | None = None) -> None:
         self.ledger = SessionLedger(config.data_root_dir)
+        self.uploader = uploader
         self.config = copy.deepcopy(config)
         self._gc: StorageGarbageCollector | None = None
         self.mailbox = mailbox
@@ -41,8 +48,15 @@ class SessionBackend:
             )
         return self._gc
 
-    def query(self, version: int, filters: dict[str, Any]) -> dict[str, Any]:
-        return {"version": version, "records": self.ledger.list_sessions(**filters)}
+    def query(
+        self, version: int, filters: dict[str, Any], *, checked: frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
+        records = self.ledger.list_sessions(**filters)
+        jobs = self.ledger.get_upload_jobs_for_records(records)
+        return {
+            "version": version, "records": records, "jobs": jobs,
+            "missing_checked": self.ledger.missing_session_ids(checked),
+        }
 
     def snapshot(self, session_id: str) -> dict[str, Any]:
         record = self.ledger.get_session(session_id)
@@ -64,6 +78,7 @@ class SessionBackend:
 
     def save_metadata(self, sid: str, generation: int, values: dict) -> dict:
         try:
+            self.require_upload_inactive(sid)
             record = self.ledger.update_session_metadata(sid, **values)
         except Exception as exc:
             self._save_errors[sid] = str(exc)
@@ -75,11 +90,39 @@ class SessionBackend:
         if error := self._save_errors.get(sid):
             raise RuntimeError(f"本地编辑尚未保存，请重试保存后继续：{error}")
 
+    def start_uploads(
+        self, ids: tuple[str, ...], *, single: bool, session_version: int,
+    ) -> tuple[BatchUploadSubmission, dict[str, str]]:
+        """Run after queued local saves. Return immediately after accepting uploads."""
+        manager = self.uploader
+        assert manager is not None
+        records, unavailable = [], {}
+        active_ids = manager.active_session_ids
+        for sid in ids:
+            try:
+                if sid not in active_ids:
+                    self.require_saved(sid)
+                record = self.ledger.get_session(sid)
+                if record is None:
+                    raise ValueError("本地实验文件不可用")
+            except (RuntimeError, ValueError) as exc:
+                unavailable[sid] = str(exc)
+            else:
+                records.append(record)
+        if single and records:
+            sid = records[0].session_id
+            future = manager.submit_bundle(records[0], session_version=session_version)
+            return BatchUploadSubmission((UploadSubmission(sid, future),), ()), unavailable
+        if not records:
+            return BatchUploadSubmission((), ()), unavailable
+        return manager.submit_bundles(records, session_version=session_version), unavailable
+
     def export(self, sid: str, destination: str):
         self.require_saved(sid)
         return self.ledger.export_bundle(sid, destination)
 
     def tag(self, sid: str, name: str, value: str | None) -> dict:
+        self.require_upload_inactive(sid)
         if value is None:
             self.ledger.remove_tag(sid, name)
         else:
@@ -91,9 +134,14 @@ class SessionBackend:
         return self.snapshot(sid)
 
     def delete(self, sid: str) -> str:
+        self.require_upload_inactive(sid)
         self.require_saved(sid)
         self.ledger.delete_session(sid)
         return sid
+
+    def require_upload_inactive(self, sid: str) -> None:
+        if self.uploader and sid in self.uploader.active_session_ids:
+            raise RuntimeError("当前实验正在上传，结束后可修改或删除")
 
     def usage(self):
         return self.gc.inspect_usage()

@@ -27,7 +27,6 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QSplitter,
-    QTableView,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -35,12 +34,18 @@ from PySide6.QtWidgets import (
 
 from emg_client.cloud.auth_client import ApiError
 from emg_client.cloud.mirror_sync import MetadataConflict, MirrorSyncClient
-from emg_client.cloud.upload_worker import CloudUploadManager
+from emg_client.cloud.upload_worker import (
+    BatchUploadSubmission,
+    CloudUploadManager,
+    UploadFrozen,
+    UploadResult,
+    UploadTaskSnapshot,
+)
 from emg_client.config.models import AppConfig
 from emg_client.gui.account_dialogs import AccountController
 from emg_client.gui.components import CollapsibleSectionCard, StatusPill
 from emg_client.gui.session_inspector import SessionInspector
-from emg_client.gui.session_model import SessionTableModel
+from emg_client.gui.session_model import SessionTableModel, SessionTableView
 from emg_client.gui.session_model import format_bytes as _format_bytes
 from emg_client.gui.session_tasks import SessionBackend
 from emg_client.gui.task_coordinator import TaskMailbox, TaskSignals
@@ -53,6 +58,7 @@ class SessionManagementPanel(QWidget):
     query_applied = Signal(int)
     task_finished = Signal(str)
     task_failed = Signal(str, str)
+    settings_changed = Signal()
 
     def __init__(self, config: AppConfig, parent: QWidget | None = None,
                  upload_manager: CloudUploadManager | None = None,
@@ -63,7 +69,7 @@ class SessionManagementPanel(QWidget):
         self._closed = False
         self._signals = TaskSignals(self)
         self._mailbox = TaskMailbox(self._signals)
-        self.backend = SessionBackend(config, self._mailbox)
+        self.backend = SessionBackend(config, self._mailbox, upload_manager)
         self.ledger = self.backend.ledger
         self._signals.completed.connect(self._task_completed, Qt.ConnectionType.QueuedConnection)
         self._signals.failed.connect(self._task_failed, Qt.ConnectionType.QueuedConnection)
@@ -80,15 +86,21 @@ class SessionManagementPanel(QWidget):
         self._query_version = 0
         self._query_running = False
         self._query_again = False
-        self._sort_column = 0
+        self._sort_column = SessionTableModel.TIME_COLUMN
         self._sort_order = Qt.SortOrder.DescendingOrder
         self._metadata_tokens: dict[int, tuple[str, int]] = {}
         self._operation_sessions: dict[tuple[str, int], str] = {}
         self._snapshot_pending: set[str] = set()
         self._snapshot_again: set[str] = set()
         self._changed_ids: set[str] = set()
-        self._upload_session_id: str | None = None
-        self._cloud_future: Future | None = None
+        self._upload_snapshots: dict[str, UploadTaskSnapshot] = {}
+        self._persisted_jobs: dict[str, dict] = {}
+        self._upload_preparing: set[str] = set()
+        self._upload_starts: dict[int, tuple[set[str], str, int]] = {}
+        self._upload_attempts: dict[str, Future[UploadResult]] = {}
+        self._batch_outcomes: dict[str, bool | None] = {}
+        self._batch_starting = False
+        self._refresh_after_uploads = False
         self._net_future: Future | None = None
         self._net_session_id: str | None = None
         self._storage_busy: set[str] = set()
@@ -191,7 +203,61 @@ class SessionManagementPanel(QWidget):
         list_layout.addLayout(list_header)
 
         self.table_model = SessionTableModel(self)
-        self.table = QTableView()
+        batch_controls = QHBoxLayout()
+        batch_controls.setSpacing(6)
+        self.select_all_button = QPushButton("全选")
+        self.select_unuploaded_button = QPushButton("仅选未上传")
+        self.clear_checked_button = QPushButton("清空勾选")
+        self.batch_upload_button = QPushButton("批量上传所选 (0)")
+        self.batch_upload_button.setProperty("role", "accent")
+        for button in (self.select_all_button, self.select_unuploaded_button,
+                       self.clear_checked_button):
+            button.setProperty("role", "compactGhost")
+            batch_controls.addWidget(button)
+        batch_controls.addStretch(1)
+        batch_controls.addWidget(self.batch_upload_button)
+        list_layout.addLayout(batch_controls)
+        self.select_all_button.clicked.connect(self._select_all_visible)
+        self.select_unuploaded_button.clicked.connect(self._select_unuploaded_visible)
+        self.clear_checked_button.clicked.connect(self.table_model.clear_checked)
+        self.batch_upload_button.clicked.connect(self.upload_checked)
+        self.table_model.checked_changed.connect(self._update_batch_controls)
+
+        upload_controls = QHBoxLayout()
+        upload_controls.setSpacing(6)
+        self.upload_availability = QLabel()
+        self.upload_availability.setProperty("role", "caption")
+        self.upload_availability.setWordWrap(True)
+        upload_controls.addWidget(self.upload_availability, 1)
+        concurrency_label = QLabel("并发数")
+        concurrency_label.setProperty("role", "muted")
+        self.upload_concurrency_spin = QSpinBox()
+        self.upload_concurrency_spin.setRange(1, 10)
+        self.upload_concurrency_spin.setValue(self.config.cloud.max_concurrent_uploads)
+        self.upload_concurrency_spin.setFixedWidth(62)
+        self.upload_concurrency_spin.setAccessibleName("上传并发数")
+        self.upload_concurrency_spin.setToolTip("同时上传的实验数量。缩小上限后，正在上传的实验将继续。")
+        self.upload_concurrency_spin.valueChanged.connect(self._set_upload_concurrency)
+        concurrency_label.setBuddy(self.upload_concurrency_spin)
+        upload_controls.addWidget(concurrency_label)
+        upload_controls.addWidget(self.upload_concurrency_spin)
+        list_layout.addLayout(upload_controls)
+
+        self.batch_summary = QWidget()
+        summary_layout = QHBoxLayout(self.batch_summary)
+        summary_layout.setContentsMargins(0, 0, 0, 0)
+        self.batch_summary_label = QLabel()
+        self.batch_summary_label.setProperty("role", "caption")
+        self.batch_summary_label.setWordWrap(True)
+        self.retry_failed_button = QPushButton("重试失败项")
+        self.retry_failed_button.setProperty("role", "compactGhost")
+        self.retry_failed_button.clicked.connect(self.retry_failed_uploads)
+        summary_layout.addWidget(self.batch_summary_label, 1)
+        summary_layout.addWidget(self.retry_failed_button)
+        self.batch_summary.hide()
+        list_layout.addWidget(self.batch_summary)
+
+        self.table = SessionTableView()
         self.table.setModel(self.table_model)
         self.table.setMinimumHeight(140)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -200,19 +266,28 @@ class SessionManagementPanel(QWidget):
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
         tbl_header = self.table.horizontalHeader()
-        tbl_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        tbl_header.resizeSection(
-            0, self.table.fontMetrics().horizontalAdvance("2026-12-03 14:03") + 32,
+        tbl_header.setMinimumSectionSize(30)
+        tbl_header.setSectionResizeMode(
+            SessionTableModel.CHECK_COLUMN, QHeaderView.ResizeMode.Fixed,
         )
-        tbl_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        tbl_header.resizeSection(SessionTableModel.CHECK_COLUMN, 34)
+        tbl_header.setSectionResizeMode(SessionTableModel.TIME_COLUMN, QHeaderView.ResizeMode.Fixed)
         tbl_header.resizeSection(
-            1, self.table.fontMetrics().horizontalAdvance("2026-12-03 14:03:18 连续采集") + 36,
+            SessionTableModel.TIME_COLUMN,
+            self.fontMetrics().horizontalAdvance("2026-12-03 14:03") + 40,
         )
-        for col, width in ((2, 50), (3, 84), (4, 84), (5, 78), (6, 66)):
+        tbl_header.setSectionResizeMode(
+            SessionTableModel.NAME_COLUMN, QHeaderView.ResizeMode.Stretch,
+        )
+        for col, width in (
+            (SessionTableModel.MODE_COLUMN, 54), (SessionTableModel.SUBJECT_COLUMN, 79),
+            (SessionTableModel.QUALITY_COLUMN, 92), (SessionTableModel.SIZE_COLUMN, 92),
+            (SessionTableModel.UPLOAD_COLUMN, 96),
+        ):
             tbl_header.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
             tbl_header.resizeSection(col, width)
         self.table_model.sort_requested.connect(self._sort_requested)
-        self.table.sortByColumn(0, Qt.SortOrder.DescendingOrder)
+        self.table.sortByColumn(SessionTableModel.TIME_COLUMN, Qt.SortOrder.DescendingOrder)
         self.table.setSortingEnabled(True)
         self.table.selectionModel().selectionChanged.connect(self._show_selected)
         list_layout.addWidget(self.table, 1)
@@ -305,6 +380,10 @@ class SessionManagementPanel(QWidget):
         up_buttons.addWidget(self.replay_button, 1)
         up_buttons.addWidget(self.sync_meta_button)
         up_box.addLayout(up_buttons)
+        self.cancel_upload_button = QPushButton("取消本条上传")
+        self.cancel_upload_button.setProperty("role", "compactGhost")
+        self.cancel_upload_button.clicked.connect(self.cancel_selected_upload)
+        up_box.addWidget(self.cancel_upload_button, alignment=Qt.AlignmentFlag.AlignLeft)
         inspector_layout.addWidget(upload_card)
 
         # Tags & Local File Actions Card
@@ -492,6 +571,8 @@ class SessionManagementPanel(QWidget):
         self._search_timer.start()
 
     def _sort_requested(self, column: int, order) -> None:
+        if SessionTableModel.SORT_FIELDS[column] is None:
+            return
         self._sort_column, self._sort_order = column, order
         if hasattr(self, "inspector"):
             self._schedule_query()
@@ -512,7 +593,10 @@ class SessionManagementPanel(QWidget):
         self._query_running = True
         self._query_again = False
         self.backend.reads.submit(
-            "query", partial(self.backend.query, self._query_version, self._filter_snapshot()),
+            "query", partial(
+                self.backend.query, self._query_version, self._filter_snapshot(),
+                checked=self.table_model.checked_session_ids,
+            ),
         )
 
     def refresh(self, *_args, discover: bool = True) -> None:
@@ -554,17 +638,78 @@ class SessionManagementPanel(QWidget):
             self._changed_ids.add(str(session_id))
         elif self._selected_id():
             self._changed_ids.add(self._selected_id())
-        self._update_cloud_buttons()
-        record = self._selected_record()
-        if record:
-            self._render_upload_state(record)
         if not self._change_timer.isActive():
             self._change_timer.start()
 
     def _drain_changes(self) -> None:
         ids, self._changed_ids = self._changed_ids, set()
+        changed_uploads = self._refresh_upload_snapshots()
+        for sid in ids | changed_uploads:
+            self._update_upload_row(sid)
         for sid in ids:
             self._request_snapshot(sid)
+        self._update_cloud_buttons()
+        if record := self._selected_record():
+            self._render_upload_state(record)
+        if self._refresh_after_uploads or any(
+            not self._upload_snapshots[sid].active for sid in changed_uploads
+        ):
+            self._refresh_after_uploads = False
+            self._schedule_query()
+
+    def _refresh_upload_snapshots(self) -> set[str]:
+        if self.upload_manager is None:
+            return set()
+        snapshots = self.upload_manager.try_task_snapshots()
+        if snapshots is None:
+            if not self._change_timer.isActive():
+                self._change_timer.start()
+            return set()
+        previous = self._upload_snapshots
+        self._upload_snapshots = {item.session_id: item for item in snapshots}
+        return {
+            sid for sid, item in self._upload_snapshots.items() if item != previous.get(sid)
+        }
+
+    def _upload_job(self, record: LocalSessionRecord) -> dict:
+        sid = record.session_id
+        if sid in self._upload_preparing:
+            return {"status": "queued", "file_hash": record.sha256}
+        snapshot = self._upload_snapshots.get(sid)
+        persisted = self._persisted_jobs.get(sid) or {}
+        if snapshot and snapshot.bundle_sha256 == record.sha256:
+            same_task = persisted.get("job_id") == snapshot.task_id
+            if same_task and persisted.get("status") in {"completed", "failed"}:
+                return persisted  # A ledger read can arrive before the coalesced live update.
+            return {
+                "status": snapshot.status, "file_hash": snapshot.bundle_sha256,
+                "bytes_sent": snapshot.bytes_sent, "total_bytes": snapshot.total_bytes,
+                "error": (
+                    persisted.get("error") if same_task else None
+                ) or snapshot.error,
+            }
+        if persisted.get("file_hash") != record.sha256:
+            return {}
+        if persisted.get("status") in {"queued", "uploading", "ingesting"}:
+            # An interrupted process left a job behind. Only the manager owns live work.
+            return {**persisted, "status": "paused"}
+        return persisted
+
+    @staticmethod
+    def _upload_progress(job: dict, record: LocalSessionRecord) -> tuple[int, int, int]:
+        total = max(1, int(job.get("total_bytes") or record.size_bytes or 1))
+        sent = min(total, max(0, int(job.get("bytes_sent") or 0)))
+        return sent, total, int(round(sent * 100 / total))
+
+    def _update_upload_row(self, sid: str) -> None:
+        if record := self._records.get(sid):
+            job = self._upload_job(record)
+            percent = self._upload_progress(job, record)[2]
+            if job.get("status") == "uploading":
+                percent = min(99, percent)
+            self.table_model.set_upload_state(
+                sid, job.get("status"), percent, job.get("error"), bundle_sha256=record.sha256,
+            )
 
     def _replace_records(self, records: list[LocalSessionRecord]) -> None:
         sid = self._selected_id()
@@ -583,6 +728,9 @@ class SessionManagementPanel(QWidget):
                 row = 0
             if row >= 0 and self._selected_id() != records[row].session_id:
                 self.table.selectRow(row)
+        self._refresh_upload_snapshots()
+        for record in records:
+            self._update_upload_row(record.session_id)
         self.list_count_label.setText(f"{len(records)} 条记录")
         self.empty_label.setVisible(not records)
         previous_inspector = self.inspector.session_id
@@ -602,6 +750,7 @@ class SessionManagementPanel(QWidget):
         if record.session_id in self._records:
             self._records[record.session_id] = record
             self.table_model.update_record(record)
+            self._update_upload_row(record.session_id)
         if self.inspector.session_id == record.session_id:
             self.inspector.show_record(record)
             self._update_details_view(record)
@@ -609,6 +758,12 @@ class SessionManagementPanel(QWidget):
 
     def _apply_snapshot(self, result: dict) -> None:
         sid = result["session_id"]
+        if result["record"] is None:
+            self.table_model.forget_session(sid)
+        if job := result.get("job"):
+            self._persisted_jobs[sid] = job
+        else:
+            self._persisted_jobs.pop(sid, None)
         self._cloud_state[sid] = result
         self._merge_record(result["record"])
         if sid == self._selected_id() and (record := self._selected_record()):
@@ -622,6 +777,9 @@ class SessionManagementPanel(QWidget):
         if operation == "query":
             self._query_running = False
             if result["version"] == self._query_version:
+                for sid in result.get("missing_checked", ()):
+                    self.table_model.forget_session(sid)
+                self._persisted_jobs = result.get("jobs", {})
                 self._replace_records(result["records"])
                 self.query_applied.emit(result["version"])
             if (self._query_again or result["version"] != self._query_version
@@ -662,6 +820,7 @@ class SessionManagementPanel(QWidget):
             self._set_list_feedback(f"实验 {sid} 已导出至 {result}")
         elif operation == "delete":
             self._storage_busy.discard("delete")
+            self.table_model.forget_session(result)
             self.session_deleted.emit(result)
             self._schedule_query()
             self._refresh_usage()
@@ -676,31 +835,12 @@ class SessionManagementPanel(QWidget):
             )
             self._schedule_query()
         elif operation == "upload_start":
-            sid = self._upload_session_id
-            self._cloud_future = result
-            mailbox = self._mailbox
-
-            def finished(done: Future) -> None:
-                try:
-                    outcome = done.result()
-                except Exception as exc:
-                    mailbox.emit("failed", 0, "upload", (sid, exc))
-                else:
-                    mailbox.emit("completed", 0, "upload", (sid, outcome))
-
-            result.add_done_callback(finished)
+            self._finish_upload_start(token, result)
         elif operation == "upload":
-            sid, outcome = result
-            self._cloud_future = None
-            self._upload_session_id = None
-            self._request_snapshot(sid)
-            self._schedule_query()
-            if outcome.ingest_status in {"succeeded", "completed"}:
-                self._set_list_feedback(
-                    f"实验 {sid} 上传完成，平台实验 #{outcome.experiment_id}",
-                )
-            else:
-                self._set_list_feedback(f"实验 {sid} 平台入库失败，请查看上传状态后重试。")
+            sid, future, outcome = result
+            if self._finish_upload(sid, future, outcome):
+                self.task_finished.emit(operation)
+            return
         elif operation.startswith("net:"):
             self._complete_network(operation[4:], result)
         self._update_cloud_buttons()
@@ -724,17 +864,18 @@ class SessionManagementPanel(QWidget):
         elif operation in {"discover", "summary"}:
             self._discovery_pending = False
             self.refresh_button.setEnabled(True)
-        elif operation in {"upload_start", "upload"}:
-            if operation == "upload":
-                sid, error = error
-            else:
-                sid = self._upload_session_id
-            self._cloud_future = None
-            self._upload_session_id = None
-            if sid == self._selected_id():
-                self.upload_status.setText(f"上传失败：{error}")
-            if sid:
-                self._request_snapshot(sid)
+        elif operation == "upload_start":
+            self._release_upload_preparation(token)
+            if isinstance(error, UploadFrozen):
+                error = "采集进行中，停止采集后可开始上传"
+            elif isinstance(error, ApiError) and error.code == "SESSION_CHANGED":
+                error = "平台登录状态已变化，请确认账号后重新提交"
+        elif operation == "upload":
+            sid, future, error = error
+            if not self._finish_upload(sid, future, None):
+                return
+            self.task_failed.emit(operation, str(error) or "上传已取消")
+            return
         elif operation.startswith("net:"):
             self._net_future = None
             action = {
@@ -748,7 +889,7 @@ class SessionManagementPanel(QWidget):
             "discover": "发现实验", "summary": "登记新实验", "usage": "统计存储",
             "export": "导出实验", "delete": "删除实验", "gc": "存储清理",
             "tags": "保存标签", "retry": "重试 ZIP 同步",
-            "upload": "上传", "upload_start": "开始上传",
+            "upload_start": "开始上传", "cancel_upload": "取消上传",
         }
         self._set_list_feedback(f"{labels.get(operation, '平台操作')}失败：{error}")
         self._update_cloud_buttons()
@@ -814,39 +955,105 @@ class SessionManagementPanel(QWidget):
         self.account_pill.setToolTip(name)
 
     def _set_action_state(self, enabled: bool) -> None:
-        for button in (self.open_button, self.export_button, self.delete_button,
-                       self.save_tag_button):
-            button.setEnabled(enabled)
+        self.open_button.setEnabled(enabled)
         self._update_cloud_buttons()
+
+    def _is_upload_locked(self, sid: str) -> bool:
+        snapshot = self._upload_snapshots.get(sid)
+        return sid in self._upload_preparing or bool(snapshot and snapshot.active)
+
+    @Slot()
+    def _select_all_visible(self) -> None:
+        self.table_model.check_visible()
+
+    @Slot()
+    def _select_unuploaded_visible(self) -> None:
+        self.table_model.check_visible(only_unuploaded=True)
+
+    def _update_batch_controls(self) -> None:
+        if not hasattr(self, "upload_button"):
+            return
+        checked = self.table_model.checked_session_ids
+        hidden_count = len(checked - self._records.keys())
+        visible_count = len(self._records)
+        self.select_all_button.setEnabled(bool(visible_count))
+        self.select_unuploaded_button.setEnabled(bool(visible_count))
+        self.clear_checked_button.setEnabled(bool(checked))
+        self.batch_upload_button.setText(f"批量上传所选 ({len(checked)})")
+        frozen = bool(self.upload_manager and self.upload_manager.gate.frozen)
+        pending = sum(outcome is None for outcome in self._batch_outcomes.values())
+        complete = sum(outcome is True for outcome in self._batch_outcomes.values())
+        failed = len(self._batch_outcomes) - pending - complete
+        blocked = (
+            "采集期间上传已冻结，停止采集后恢复。"
+            if frozen else "正在准备上传…" if self._batch_starting else ""
+        )
+        reason = blocked or ("本批上传结束后可提交下一批。" if pending else "")
+        selection_hint = f"{hidden_count} 项勾选已被当前筛选隐藏" if hidden_count else ""
+        self.upload_availability.setText("  ".join(filter(None, (reason, selection_hint))))
+        can_submit = bool(self.upload_manager and not blocked)
+        self.batch_upload_button.setEnabled(can_submit and bool(checked) and not pending)
+        self.batch_upload_button.setToolTip(reason or selection_hint)
+        self.upload_concurrency_spin.setEnabled(self.upload_manager is not None)
+        self.batch_summary.setVisible(bool(self._batch_outcomes))
+        self.batch_summary_label.setText(
+            f"进行中 {pending}  ·  已完成 {complete}  ·  "
+            f"总计 {len(self._batch_outcomes)}  ·  失败 {failed}"
+        )
+        self.retry_failed_button.setVisible(bool(failed))
+        self.retry_failed_button.setEnabled(can_submit and bool(failed))
+        self.retry_failed_button.setToolTip(blocked)
+
+    @Slot(int)
+    def _set_upload_concurrency(self, value: int) -> None:
+        if self._closed or self.upload_manager is None:
+            return
+        try:
+            self.upload_manager.set_max_concurrent_uploads(value)
+        except RuntimeError as exc:
+            with QSignalBlocker(self.upload_concurrency_spin):
+                self.upload_concurrency_spin.setValue(self.config.cloud.max_concurrent_uploads)
+            self._set_list_feedback(f"调整上传并发数失败：{exc}")
+            return
+        self.config.cloud.max_concurrent_uploads = value
+        self.settings_changed.emit()
 
     def _update_cloud_buttons(self) -> None:
         if not hasattr(self, "upload_button"):
             return
         record = self._selected_record()
         state = self._cloud_state.get(record.session_id, {}) if record else {}
-        job, mirror = state.get("job") or {}, state.get("mirror") or {}
+        mirror = state.get("mirror") or {}
         exp_id = mirror.get("experiment_id")
-        active = bool(record and (record.session_id == self._upload_session_id or
-                      job.get("status") in {"queued", "uploading", "ingesting"}))
+        active = bool(record and self._is_upload_locked(record.session_id))
         complete = bool(record and record.uploaded and exp_id is not None)
         available = self.upload_manager is not None
-        self.inspector.set_editable(bool(record and not active))
-        self.retry_metadata_button.setEnabled(bool(record and record.metadata_error))
+        frozen = bool(available and self.upload_manager.gate.frozen)
+        editable = bool(record and not active)
+        self.inspector.set_editable(editable)
+        self.summary_title_label.setText(
+            "实验摘要（上传期间只读）" if active else "实验摘要（可编辑）",
+        )
+        self.retry_metadata_button.setEnabled(bool(editable and record.metadata_error))
         self.retry_metadata_button.setVisible(bool(record and record.metadata_error))
-        self.upload_button.setEnabled(bool(
-            available and record and not complete and self._upload_session_id is None,
-        ))
+        self.upload_button.setEnabled(available and editable and not complete and not frozen)
         self.upload_button.setText("已上传" if complete else "上传到平台")
+        self.upload_button.setToolTip("采集期间上传已冻结" if frozen else "")
+        can_cancel = bool(active and record.session_id not in self._upload_preparing)
+        self.cancel_upload_button.setVisible(active)
+        self.cancel_upload_button.setEnabled(can_cancel)
         self.replay_button.setEnabled(bool(available and record and exp_id is not None))
         self.sync_meta_button.setEnabled(bool(
-            available and record and exp_id is not None and not self.is_cloud_busy(),
+            available and editable and exp_id is not None and not self.is_cloud_busy(),
         ))
         self.sync_button.setEnabled(available and not self.is_cloud_busy())
         self.account_toggle.setEnabled(available)
         self.export_button.setEnabled(bool(record and "export" not in self._storage_busy))
-        self.delete_button.setEnabled(bool(record and not active and
-                                          "delete" not in self._storage_busy))
+        self.delete_button.setEnabled(editable and "delete" not in self._storage_busy)
+        for control in (self.tag_name, self.tag_value, self.save_tag_button, self.tags_container):
+            control.setEnabled(editable)
         self.cleanup_button.setEnabled("gc" not in self._storage_busy)
+        self._update_batch_controls()
 
     def _on_notes_text_changed(self) -> None:
         if not self._closed and self.inspector.session_id:
@@ -868,10 +1075,11 @@ class SessionManagementPanel(QWidget):
 
     def retry_metadata(self) -> None:
         record = self._selected_record()
-        if record:
+        if record and not self._is_upload_locked(record.session_id):
             ledger, backend, sid = self.ledger, self.backend, record.session_id
 
             def retry():
+                backend.require_upload_inactive(sid)
                 ledger.sync_metadata(sid)
                 return backend.snapshot(sid)
 
@@ -935,35 +1143,136 @@ class SessionManagementPanel(QWidget):
             self.account_controller.open()
 
     def upload_selected(self) -> None:
-        self._flush_pending_metadata_save()
-        record = self._selected_record()
-        if not record or not self.upload_manager or self._upload_session_id is not None:
+        if (sid := self._selected_id()) and not self._is_upload_locked(sid):
+            self._start_uploads((sid,), "single")
+
+    def upload_checked(self) -> None:
+        self._start_uploads(tuple(sorted(self.table_model.checked_session_ids)), "batch")
+
+    def retry_failed_uploads(self) -> None:
+        failed = tuple(sid for sid, outcome in self._batch_outcomes.items() if outcome is False)
+        self._start_uploads(failed, "retry")
+
+    def _start_uploads(self, ids: tuple[str, ...], kind: str) -> None:
+        manager = self.upload_manager
+        if self._closed or manager is None or not ids:
             return
-        if self.upload_manager.client.access_token is None:
+        single = kind == "single"
+        if not single and self._batch_starting:
+            return
+        if kind == "batch" and None in self._batch_outcomes.values():
+            return
+        if manager.gate.frozen:
+            self._set_list_feedback("采集期间上传已冻结，请停止采集后再开始上传。")
+            return
+        session_version = manager.client.session_version
+        if manager.client.access_token is None:
             self.open_account()
-            self.account_status.setText("请先登录平台；登录成功后请再次点击“上传到平台”。")
-            self.upload_status.setText("尚未登录平台，请先登录（当前选中实验已保留）。")
+            self._set_list_feedback("请先登录平台。当前选择已保留，登录后可提交上传。")
             return
-        if self.upload_manager.gate.frozen:
-            self.upload_status.setText("采集进行中，暂不可开始上传。")
+        self._flush_pending_metadata_save()
+        skipped_preparing = len(self._upload_preparing.intersection(ids))
+        ids = tuple(sid for sid in ids if sid not in self._upload_preparing)
+        if not ids:
+            self._set_list_feedback("所选实验正在准备上传。")
             return
-        sid, ledger, manager = record.session_id, self.ledger, self.upload_manager
-        backend = self.backend
-        self._upload_session_id = sid
-
-        def start():
-            backend.require_saved(sid)
-            current = ledger.get_session(sid)
-            if current is None:
-                raise KeyError(sid)
-            return manager.submit_bundle(current)
-
-        self.backend.storage.submit("upload_start", start)
-        self.upload_state_pill.set_status("排队中", "warning")
-        self.upload_progress_bar.setRange(0, 0)
-        self.upload_progress_bar.show()
-        self.upload_status.setText("上传任务已排队…")
+        preparing = {sid for sid in ids if not self._is_upload_locked(sid)}
+        self._upload_preparing.update(preparing)
+        self._batch_starting = self._batch_starting or not single
+        token, _ = self.backend.storage.submit(
+            "upload_start",
+            partial(
+                self.backend.start_uploads, ids, single=single, session_version=session_version,
+            ),
+        )
+        self._upload_starts[token] = preparing, kind, skipped_preparing
+        self._set_list_feedback(f"正在准备 {len(ids)} 项上传…")
+        for sid in preparing:
+            self._update_upload_row(sid)
         self._update_cloud_buttons()
+        if record := self._selected_record():
+            self._render_upload_state(record)
+
+    def _release_upload_preparation(self, token: int) -> tuple[str, int]:
+        ids, kind, skipped_preparing = self._upload_starts.pop(token)
+        self._upload_preparing.difference_update(ids)
+        if kind != "single":
+            self._batch_starting = False
+        for sid in ids | self._refresh_upload_snapshots():
+            self._update_upload_row(sid)
+        if record := self._selected_record():
+            self._render_upload_state(record)
+        return kind, skipped_preparing
+
+    def _finish_upload_start(
+        self, token: int, result: tuple[BatchUploadSubmission, dict[str, str]],
+    ) -> None:
+        kind, skipped_preparing = self._release_upload_preparation(token)
+        submission, unavailable = result
+        if kind == "batch" and submission.accepted:
+            self._batch_outcomes.clear()
+        skipped_uploaded = sum(item.reason == "uploaded" for item in submission.skipped)
+        skipped_active = len(submission.skipped) - skipped_uploaded + skipped_preparing
+        if kind == "retry":
+            for item in submission.skipped:
+                if item.reason == "uploaded":
+                    self._batch_outcomes[item.session_id] = True
+        for item in submission.accepted:
+            if kind != "single":
+                self._batch_outcomes[item.session_id] = None
+            self._watch_upload(item.session_id, item.future)
+        feedback = f"已提交 {len(submission.accepted)} 项上传"
+        if skipped_uploaded or skipped_active:
+            feedback += f" · 跳过 {skipped_uploaded} 项已上传、{skipped_active} 项进行中"
+        if unavailable:
+            details = [f"{sid}：{error}" for sid, error in unavailable.items()]
+            feedback += f" · {len(unavailable)} 项不可用：" + "；".join(details[:2])
+            self._set_list_feedback(feedback, tooltip="\n".join(details))
+        else:
+            self._set_list_feedback(feedback)
+
+    def _watch_upload(self, sid: str, future: Future[UploadResult]) -> None:
+        if self._upload_attempts.get(sid) is future:
+            return
+        self._upload_attempts[sid] = future
+        mailbox = self._mailbox
+
+        def finished(done: Future[UploadResult]) -> None:
+            try:
+                outcome = done.result()
+            except Exception as exc:
+                mailbox.emit("failed", 0, "upload", (sid, done, exc))
+            else:
+                mailbox.emit("completed", 0, "upload", (sid, done, outcome))
+
+        future.add_done_callback(finished)
+
+    def _finish_upload(
+        self, sid: str, future: Future[UploadResult], outcome: UploadResult | None,
+    ) -> bool:
+        if self._upload_attempts.get(sid) is not future:
+            return False  # A queued notification from an earlier attempt.
+        del self._upload_attempts[sid]
+        succeeded = outcome is not None and outcome.ingest_status in {"succeeded", "completed"}
+        if sid in self._batch_outcomes and self._batch_outcomes[sid] is None:
+            self._batch_outcomes[sid] = succeeded
+        elif not self._batch_starting and None not in self._batch_outcomes.values():
+            message = (
+                f"实验 {sid} 已上传，平台实验 #{outcome.experiment_id}" if succeeded
+                else f"实验 {sid} 未完成上传，可查看该行状态并重试。"
+            )
+            self._set_list_feedback(message)
+        self._refresh_after_uploads = True
+        self._ledger_changed(sid)
+        return True
+
+    def cancel_selected_upload(self) -> None:
+        sid, manager = self._selected_id(), self.upload_manager
+        snapshot = self._upload_snapshots.get(sid)
+        if not self._closed and manager and snapshot and snapshot.active:
+            self.backend.storage.submit(
+                "cancel_upload", partial(manager.cancel, sid, task_id=snapshot.task_id),
+            )
 
     def open_replay(self) -> None:
         sid = self._selected_id()
@@ -982,7 +1291,7 @@ class SessionManagementPanel(QWidget):
     def sync_selected_metadata_cloud(self) -> None:
         self._flush_pending_metadata_save()
         record = self._selected_record()
-        if not record or not self.upload_manager:
+        if not record or not self.upload_manager or self._is_upload_locked(record.session_id):
             return
         if self.upload_manager.client.access_token is None:
             self.open_account()
@@ -992,6 +1301,7 @@ class SessionManagementPanel(QWidget):
         backend = self.backend
 
         def sync():
+            backend.require_upload_inactive(sid)
             backend.require_saved(sid)
             current = ledger.get_session(sid)
             mirror = ledger.get_cloud_mirror(sid) or {}
@@ -1008,12 +1318,12 @@ class SessionManagementPanel(QWidget):
         self._run_net_task("meta_sync", "正在同步实验元数据…", sync, sid=sid)
 
     def remove_session_tag(self, name: str) -> None:
-        if (sid := self._selected_id()) and name:
+        if (sid := self._selected_id()) and name and not self._is_upload_locked(sid):
             self.backend.storage.submit("tags", partial(self.backend.tag, sid, name, None))
 
     def _save_tag(self) -> None:
         sid, name = self._selected_id(), self.tag_name.text().strip()
-        if sid and name:
+        if sid and name and not self._is_upload_locked(sid):
             self.backend.storage.submit(
                 "tags", partial(self.backend.tag, sid, name, self.tag_value.text().strip()),
             )
@@ -1042,7 +1352,8 @@ class SessionManagementPanel(QWidget):
     def delete_selected(self) -> None:
         self._flush_pending_metadata_save()
         record = self._selected_record()
-        if not record or "delete" in self._storage_busy:
+        if (not record or "delete" in self._storage_busy
+                or self._is_upload_locked(record.session_id)):
             return
         answer = QMessageBox.question(
             self, "删除本地实验",
@@ -1146,23 +1457,23 @@ class SessionManagementPanel(QWidget):
             if tag:
                 self.remove_session_tag(str(tag))
 
-    def _set_list_feedback(self, message: str) -> None:
+    def _set_list_feedback(self, message: str, *, tooltip: str = "") -> None:
         self.list_status_label.setText(message)
+        self.list_status_label.setToolTip(tooltip)
         self.list_status_label.setVisible(bool(message))
 
     def _render_upload_state(self, record: LocalSessionRecord) -> None:
         state = self._cloud_state.get(record.session_id, {})
-        job, mirror = state.get("job"), state.get("mirror")
+        job, mirror = self._upload_job(record), state.get("mirror")
         exp_id = mirror.get("experiment_id") if mirror else None
-        frozen = bool(self.upload_manager and self.upload_manager.gate.frozen)
-        status = str(job.get("status")) if job else ""
+        frozen = bool(self.upload_manager and self.upload_manager.gate.frozen
+                      and self._is_upload_locked(record.session_id))
+        status = job.get("status")
 
         if frozen and status in {"queued", "uploading", "ingesting", "paused"}:
             self.upload_state_pill.set_status("因采集暂停", "warning")
             self.upload_progress_bar.setRange(0, 100)
-            total = max(1, int(job.get("total_bytes") or record.size_bytes or 1))
-            sent = min(total, int(job.get("bytes_sent") or 0))
-            pct = int(round(sent * 100 / total))
+            sent, total, pct = self._upload_progress(job, record)
             self.upload_progress_bar.setValue(pct)
             self.upload_progress_bar.show()
             self.upload_progress_label.setText(
@@ -1178,9 +1489,8 @@ class SessionManagementPanel(QWidget):
             self.upload_progress_label.setText("排队等待")
             self.upload_status.setText("上传任务已排队等待后台执行…")
         elif status == "uploading":
-            total = max(1, int(job.get("total_bytes") or record.size_bytes or 1))
-            sent = min(total, int(job.get("bytes_sent") or 0))
-            pct = min(99, int(round(sent * 100 / total)))
+            sent, total, pct = self._upload_progress(job, record)
+            pct = min(99, pct)
             self.upload_state_pill.set_status("分片上传中", "accent")
             self.upload_progress_bar.setRange(0, 100)
             self.upload_progress_bar.setValue(pct)
@@ -1196,9 +1506,7 @@ class SessionManagementPanel(QWidget):
             self.upload_progress_label.setText("服务端转换中")
             self.upload_status.setText("文件已传完，正在等待平台完成入库与实验生成…")
         elif status == "paused":
-            total = max(1, int(job.get("total_bytes") or record.size_bytes or 1))
-            sent = min(total, int(job.get("bytes_sent") or 0))
-            pct = int(round(sent * 100 / total))
+            sent, _, pct = self._upload_progress(job, record)
             self.upload_state_pill.set_status("已暂停(可续传)", "warning")
             self.upload_progress_bar.setRange(0, 100)
             self.upload_progress_bar.setValue(pct)
@@ -1213,7 +1521,7 @@ class SessionManagementPanel(QWidget):
             self.upload_progress_label.setText("")
             err = str((job or {}).get("error") or "未知错误")
             self.upload_status.setText(f"上传失败：{err}（可点击“上传到平台”重试或续传）")
-        elif record.uploaded:
+        elif status == "completed" or record.uploaded:
             self.upload_state_pill.set_status("已上传", "positive")
             self.upload_progress_bar.hide()
             self.upload_progress_label.setText("")

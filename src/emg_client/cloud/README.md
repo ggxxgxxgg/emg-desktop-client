@@ -17,8 +17,12 @@ all upload tasks. Pass a dedicated manager ledger; UI reads may use a separate
   Future with an exception. Retrying a failed/paused item creates a new attempt.
 - `task_snapshots()` returns the latest attempt per session as immutable
   `UploadTaskSnapshot` objects: `task_id`, `session_id`, `status`, `bytes_sent`,
-  `total_bytes`, `error`, `active`. States are `queued`, `uploading`, `ingesting`,
-  `paused`, `completed`, `failed`. The task ID changes on explicit retry.
+  `total_bytes`, `error`, `active`, `bundle_sha256`. States are `queued`,
+  `uploading`, `ingesting`, `paused`, `completed`, `failed`. The task ID changes
+  on explicit retry. The hash identifies the ZIP those bytes belong to and can
+  change if preparation publishes a new version.
+  UI code can use `try_task_snapshots()` and retry on the next notification
+  tick when a reservation currently holds the scheduler lock.
 - `active_session_ids` is the authoritative set for UI editing/deletion locks.
   A frozen task reports `paused` but remains active. A cancelled task reports
   `paused` and becomes inactive only after its worker exits. Frozen tasks resume
@@ -33,6 +37,11 @@ The manager's snapshot list describes the latest attempt for each session, not
 one particular selection or batch. Ingestion failure keeps the existing API:
 its Future returns an `UploadResult` with a failed `ingest_status`. Check this
 field as well as exceptions when counting successes.
+An explicit retry for an already merged upload requests owner-scoped
+`POST /uploads/{uploadId}/reingest`. It polls new ingest work or adopts the
+reconciled experiment directly. When the platform reports that the merged file
+or upload no longer exists, the worker sends the local ZIP again. Other
+recovery refusals keep the original upload ID and surface the platform reason.
 
 ## Scheduling and lifecycle
 
@@ -48,7 +57,8 @@ Already admitted requests may finish. Metadata preparation and short local
 progress commits do not hold a network request or database transaction open
 while waiting for collection to stop.
 
-`cancel(session_id)` cancels only that attempt. `Future.cancel()` works for jobs
+`cancel(session_id, task_id=...)` can pin a cancellation to the displayed
+attempt. `Future.cancel()` works for jobs
 that have not begun execution; once running, use the manager's cooperative
 cancellation. Backoff and frozen waits check cancellation and identity. An
 already-sent HTTP request may take up to the HTTP timeout to return.
@@ -70,7 +80,9 @@ cancellation release the reservation. WAL/short transactions are retained; ZIP
 I/O, network operations and backoff do not run under the ledger database lock.
 
 A task captures the authentication session generation at submission and checks
-it throughout its requests and waits. Login/logout changes invalidate old tasks;
+it throughout its requests and waits. A caller waiting for local saves can pass
+`session_version=` to either submit method to pin the generation it observed
+before the wait. Login/logout changes invalidate old tasks;
 access-token rotation within the same session does not. Refresh remains single
 flight. HTTP 429 uses per-request Retry-After (seconds or HTTP date), falling
 back to bounded exponential backoff, at most five attempts. This is not a global
