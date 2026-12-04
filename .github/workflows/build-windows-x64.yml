@@ -21,6 +21,7 @@ jobs:
         shell: pwsh
     env:
       PYTHONUTF8: '1'
+      PYTHONFAULTHANDLER: '1'
       QT_QPA_PLATFORM: offscreen
       EMG_LOG_DIR: ${{ github.workspace }}/build/logs/runtime
 
@@ -75,7 +76,7 @@ jobs:
         run: |
           & .\.build-venv\Scripts\python.exe -m pip install pytest
           if ($LASTEXITCODE -ne 0) { throw 'pytest installation failed' }
-          & .\.build-venv\Scripts\python.exe -m pytest -q `
+          & .\.build-venv\Scripts\python.exe -m pytest -v -o faulthandler_timeout=60 `
             tests/test_native_camera_discovery.py tests/test_native_camera_selection.py `
             tests/test_camera_switching.py tests/test_s009_gui_framework_and_panels.py `
             tests/test_native_packaging.py --junitxml=build/logs/ci/camera-tests.xml

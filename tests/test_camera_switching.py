@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import errno
+import os
 import queue
+import sys
 import uuid
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
+import pytest
 
 from emg_client.config.models import AppConfig
 from emg_client.contracts.ipc import ControlCommand
@@ -15,8 +20,96 @@ from emg_client.contracts.ipc import ControlCommandType as Command
 from emg_client.contracts.ipc import ProcessRole as Role
 from emg_client.contracts.ipc import StatusEventType as Event
 from emg_client.processes import p3_vision
+from emg_client.vision import shm_preview
 from emg_client.vision.mediapipe_runner import SimulatedDetectorBackend
-from emg_client.vision.shm_preview import SharedMemoryPreviewReader
+from emg_client.vision.shm_preview import SharedMemoryPreviewReader, SharedMemoryPreviewWriter
+
+
+@pytest.fixture
+def darwin_shared_memory_limit(monkeypatch):
+    posix = pytest.importorskip("_posixshmem")
+    monkeypatch.setattr(shm_preview, "sys", SimpleNamespace(
+        platform="darwin", version_info=sys.version_info,
+    ))
+    # XNU accepts at most 31 bytes, including the leading slash. Enforce the
+    # native boundary on Linux too, so long preview names cannot regress in CI.
+    for operation in ("shm_open", "shm_unlink"):
+        original = getattr(posix, operation)
+
+        def limited(name, *args, _original=original, **kwargs):
+            if len(os.fsencode(name)) > 31:
+                raise OSError(errno.ENAMETOOLONG, "Shared memory name too long", name)
+            return _original(name, *args, **kwargs)
+
+        monkeypatch.setattr(posix, operation, limited)
+
+
+@pytest.mark.parametrize("prefix", [None, "preview_", "预览_" * 5])
+def test_darwin_preview_name_round_trips_and_unlinks(
+    darwin_shared_memory_limit, prefix,
+):
+    configured_name = prefix + uuid.uuid4().hex if prefix else "p_" + uuid.uuid4().hex[:12]
+    frame = np.full((6, 8, 3), 73, dtype=np.uint8)
+    with SharedMemoryPreviewWriter(configured_name, width=8, height=6) as writer:
+        assert len(os.fsencode("/" + writer.name)) <= 31
+        if prefix is None:
+            assert writer.name == configured_name
+        writer.publish_frame(frame)
+        for name in (configured_name, writer.name):
+            with SharedMemoryPreviewReader(name) as reader:
+                assert reader.name == writer.name
+                assert np.array_equal(reader.read_latest()[1], frame)
+    with pytest.raises(FileNotFoundError):
+        SharedMemoryPreviewReader(configured_name)
+
+
+def test_darwin_camera_resize_retries_collision_with_a_fresh_readable_name(
+    tmp_path, monkeypatch, darwin_shared_memory_limit,
+):
+    config = AppConfig(data_root_dir=str(tmp_path))
+    config.vision.width, config.vision.height = 64, 48
+    config.vision.shm_preview_name = "resize_" + uuid.uuid4().hex
+    statuses = queue.Queue()
+    runtime = p3_vision.P3VisionRuntime(
+        config, queue.Queue(), statuses, async_inference=False,
+    )
+    reader = None
+
+    def prepare(vision):
+        runtime.handle_command(ControlCommand(
+            Command.PREPARE_CAMERA, Role.P3_VISION, uuid.uuid4().hex,
+            {"vision_config": vision},
+        ))
+        event = statuses.get(timeout=2)
+        assert event.event_type == Event.CAMERA_PREPARED, event.payload
+        return event.payload["shm_preview_name"]
+
+    try:
+        previous_name = prepare(asdict(config.vision))
+        reader = SharedMemoryPreviewReader(previous_name)
+        assert reader.read_latest()[0].width == 64
+        attempts = []
+
+        def collide_once(*args, **kwargs):
+            attempts.append(kwargs["name"])
+            if len(attempts) == 1:
+                raise FileExistsError("Simulated existing preview segment")
+            return SharedMemoryPreviewWriter(*args, **kwargs)
+
+        monkeypatch.setattr(p3_vision, "SharedMemoryPreviewWriter", collide_once)
+        current_name = prepare(dict(asdict(config.vision), width=96, height=72))
+        assert len(attempts) == 2 and attempts[0] != attempts[1]
+        assert current_name != previous_name
+        assert len(os.fsencode("/" + current_name)) <= 31
+        with SharedMemoryPreviewReader(current_name) as current:
+            header, pixels = current.read_latest()
+            assert (header.width, header.height) == (96, 72)
+            assert pixels.shape == (72, 96, 3)
+        assert reader.read_header().width == 64
+    finally:
+        if reader is not None:
+            reader.close()
+        runtime.close_resources()
 
 
 def test_mock_camera_a_camera_b_mock_releases_devices_and_locks_during_collection(
@@ -87,7 +180,7 @@ def test_mock_camera_a_camera_b_mock_releases_devices_and_locks_during_collectio
 
     def prepare(vision, marker=None):
         event = send(Command.PREPARE_CAMERA, {"vision_config": vision})
-        assert event.event_type == Event.CAMERA_PREPARED
+        assert event.event_type == Event.CAMERA_PREPARED, event.payload
         assert event.payload["camera_id"] == vision["camera_id"]
         assert event.payload["source_kind"] == vision["source_kind"]
         assert runtime.source.is_open and runtime.source.is_streaming

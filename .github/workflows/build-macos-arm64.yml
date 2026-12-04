@@ -21,6 +21,7 @@ jobs:
         shell: bash
     env:
       PYTHONUTF8: '1'
+      PYTHONFAULTHANDLER: '1'
       QT_QPA_PLATFORM: offscreen
       EMG_LOG_DIR: ${{ github.workspace }}/build/logs/runtime
 
@@ -81,7 +82,7 @@ jobs:
         timeout-minutes: 10
         run: |
           .build-venv/bin/python -m pip install pytest
-          .build-venv/bin/python -m pytest -q \
+          .build-venv/bin/python -m pytest -v -o faulthandler_timeout=60 \
             tests/test_native_camera_discovery.py tests/test_native_camera_selection.py \
             tests/test_camera_switching.py tests/test_s009_gui_framework_and_panels.py \
             tests/test_native_packaging.py --junitxml=build/logs/ci/camera-tests.xml

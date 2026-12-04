@@ -37,7 +37,7 @@
   "build_tool_requirements": "packaging/requirements-native.txt",
   "build_instructions": "packaging/README-native.md",
   "software_baseline": "source_commit in build-info.json",
-  "artifact_provenance": "build-info.json and SHA256SUMS in the delivered artifact",
+  "artifact_provenance": "Platform-specific build-info.json and validation.json accompany each native ZIP and its .zip.sha256 checksum",
   "known_unverified_hardware": [
     "Windows desktop credentials, actual BLE and camera",
     "macOS installation, permissions, BLE, camera and Keychain",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import mmap
 import os
 import struct
@@ -23,6 +24,15 @@ _HEADER_STRUCT = struct.Struct("<4sHHQQIIII")
 DEFAULT_SHM_PREVIEW_NAME = "emg_vision_preview_v1"
 _PREVIEW_WRITE_IN_PROGRESS = 1 << 63
 _PREVIEW_SEQUENCE_MASK = _PREVIEW_WRITE_IN_PROGRESS - 1
+
+
+def _native_shared_memory_name(name: str) -> str:
+    # Darwin's PSHMNAMLEN is 31 bytes, including the leading slash. Camera
+    # switches append a UUID, so preserve identity through a bounded digest.
+    actual_name = name if name.startswith("/") else f"/{name}"
+    if sys.platform == "darwin" and len(os.fsencode(actual_name)) > 31:
+        return "emg_" + hashlib.sha256(os.fsencode(name)).hexdigest()[:24]
+    return name
 
 
 class _UntrackedPosixReader:
@@ -102,6 +112,7 @@ class SharedMemoryPreviewWriter:
     ) -> None:
         if width <= 0 or height <= 0 or channels <= 0:
             raise ValueError(f"Invalid preview dimensions: {width}x{height}x{channels}")
+        name = _native_shared_memory_name(name)
         self._name = name
         self._width = int(width)
         self._height = int(height)
@@ -290,6 +301,7 @@ class SharedMemoryPreviewReader:
     """Zero-blocking reader that directly fetches the latest active_slot frame (DEC-007)."""
 
     def __init__(self, name: str = DEFAULT_SHM_PREVIEW_NAME) -> None:
+        name = _native_shared_memory_name(name)
         self._name = name
         if os.name == "nt":
             self._shm = shared_memory.SharedMemory(name=name, create=False)
