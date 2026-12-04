@@ -12,7 +12,7 @@ def prepare_packaged_runtime() -> None:
 
     QCoreApplication.setApplicationName("emg-desktop-client")
     location = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))
-    logs = location / "logs"
+    logs = Path(os.environ.get("EMG_LOG_DIR", str(location / "logs"))).expanduser()
     logs.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("EMG_LOG_DIR", str(logs))
     for name in ("stdout", "stderr"):

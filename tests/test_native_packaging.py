@@ -26,3 +26,19 @@ def test_packaged_relative_data_is_bound_to_config_directory(tmp_path, monkeypat
     config = tmp_path / "config" / "settings.json"
     assert packaged_data_root("sessions", config) == str(config.parent / "sessions")
     assert packaged_data_root(str(tmp_path / "data"), config) == str(tmp_path / "data")
+
+
+def test_packaged_streams_honor_explicit_log_directory(tmp_path, monkeypatch):
+    from emg_client.platform_adapters.packaged_runtime import prepare_packaged_runtime
+
+    logs = tmp_path / "explicit logs"
+    monkeypatch.setenv("EMG_LOG_DIR", str(logs))
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    prepare_packaged_runtime()
+    try:
+        assert sys.stdout.name == str(logs / "launcher.log")
+        assert sys.stderr.name == str(logs / "launcher.log")
+    finally:
+        sys.stdout.close()
+        sys.stderr.close()
