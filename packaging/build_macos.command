@@ -69,7 +69,7 @@ fi
 
 APP="$PWD/dist/native/EMGDesktop.app"
 BINARY="$APP/Contents/MacOS/EMGDesktop"
-lipo -verify_arch arm64 "$BINARY"
+lipo "$BINARY" -verify_arch arm64
 codesign --verify --deep --strict --verbose=2 "$APP" > "$LOG_DIR/codesign-verify.log" 2>&1
 codesign -dv --verbose=2 "$APP" > "$LOG_DIR/codesign-details.log" 2>&1
 "$BINARY" --self-check > "$LOG_DIR/self-check.json" 2> "$LOG_DIR/self-check.stderr.log"
