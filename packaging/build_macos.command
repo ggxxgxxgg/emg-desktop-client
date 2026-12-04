@@ -92,6 +92,7 @@ for model in models:
     ), model
 PY
 QT_QPA_PLATFORM=offscreen "$BINARY" --headless-smoke > "$LOG_DIR/headless-smoke.log" 2>&1
+"$BINARY" --list-cameras > "$LOG_DIR/cameras.json" 2> "$LOG_DIR/cameras.stderr.log"
 "$VENV_PYTHON" - "$LOG_DIR" "$SOURCE_REVISION" <<'PY'
 import hashlib
 import json
@@ -100,7 +101,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 logs, commit = Path(sys.argv[1]), sys.argv[2]
-archive = Path("dist/native/emg-desktop-client-1.1.0-darwin-arm64.zip")
+build_info = json.loads(Path("dist/native/build-info.json").read_text())
+archive = Path(f"dist/native/emg-desktop-client-{build_info['version']}-darwin-arm64.zip")
+cameras = json.loads((logs / "cameras.json").read_text())
+assert isinstance(cameras, list), cameras
 result = {
     "source_commit": commit,
     "validated_utc": datetime.now(UTC).isoformat(),
@@ -111,6 +115,8 @@ result = {
     "model_verification": "passed",
     "startup_self_check": "passed; inspect self-check.json for warnings",
     "headless_smoke": "passed",
+    "camera_discovery": "passed",
+    "camera_count": len(cameras),
     "hardware_acceptance": "pending",
     "notarization": "not performed",
     "logs": str(logs),

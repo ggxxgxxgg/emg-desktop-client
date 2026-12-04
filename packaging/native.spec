@@ -1,6 +1,7 @@
 """Build on the target OS with packaging/build_native.py."""
 
 import os
+import runpy
 import sys
 from importlib.metadata import distributions
 from pathlib import Path
@@ -8,6 +9,7 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_submodules, copy_metadata
 
 root = Path(SPECPATH).parent
+version = runpy.run_path(str(root / "src/emg_client/__init__.py"))["__version__"]
 model = Path(os.environ["EMG_BUILD_MODEL"])
 sys.path.insert(0, str(root / "src"))
 data = [(str(root / "config/example.json"), "config")]
@@ -18,6 +20,10 @@ data += media_data
 binaries += media_binaries
 hidden += media_hidden
 hidden += collect_submodules("keyring.backends")
+if sys.platform == "win32":
+    hidden += collect_submodules("cv2_enumerate_cameras")
+elif sys.platform == "darwin":
+    hidden += ["AVFoundation", "Foundation", "objc"]
 data += copy_metadata("keyring", recursive=True)
 for distribution in distributions():
     for entry in distribution.files or ():
@@ -60,8 +66,8 @@ if sys.platform == "darwin":
         bundle_identifier="com.ruansilver.emgdesktop",
         info_plist={
             "CFBundleName": "EMG Desktop",
-            "CFBundleShortVersionString": "1.1.0",
-            "CFBundleVersion": "1.1.0",
+            "CFBundleShortVersionString": version,
+            "CFBundleVersion": version,
             "NSHighResolutionCapable": True,
             "NSCameraUsageDescription": "Record hand motion synchronized with wristband EMG data.",
             "NSBluetoothAlwaysUsageDescription": "Connect to your wristband to collect EMG data.",

@@ -16,7 +16,11 @@ from uuid import uuid4
 
 from emg_client.config.models import AppConfig
 from emg_client.platform_adapters.base import HostPlatform, is_valid_ble_device_id
-from emg_client.platform_adapters.registry import PlatformBundle, get_platform_bundle
+from emg_client.platform_adapters.registry import (
+    PlatformBundle,
+    detect_host_platform,
+    get_platform_bundle,
+)
 from emg_client.vision.mediapipe_runner import load_hand_landmarker_model_bytes
 
 
@@ -193,8 +197,10 @@ def run_startup_self_check(
         )
     )
     try:
+        if bundle.platform != detect_host_platform():
+            raise RuntimeError("native camera enumeration requires the selected operating system")
         camera_devices = bundle.camera.discover_devices()
-    except OSError as exc:
+    except (OSError, ImportError, RuntimeError) as exc:
         camera_devices = []
         checks.append(
             _check("camera_discovery", "warning", f"camera enumeration unavailable: {exc}")

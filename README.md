@@ -14,12 +14,12 @@
 
 ## 下载
 
-当前版本 **v1.1.0**。应用包已包含运行环境和手部模型，解压后即可启动，无需单独安装 Python。
+当前版本 **v1.1.1**。应用包已包含运行环境和手部模型，解压后即可启动，无需单独安装 Python。
 
 | 平台 | 应用包 | 启动方式 |
 | --- | --- | --- |
-| **Windows · x64** | [下载 Windows ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.1.0/emg-desktop-client-1.1.0-windows-x64.zip) | 解压完整目录，运行 `EMGDesktop/EMGDesktop.exe` |
-| **macOS · Apple Silicon** | [下载 Mac ARM64 ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.1.0/emg-desktop-client-1.1.0-darwin-arm64.zip) | 解压后打开 `EMGDesktop.app` |
+| **Windows · x64** | [下载 Windows ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.1.1/emg-desktop-client-1.1.1-windows-x64.zip) | 解压完整目录，运行 `EMGDesktop/EMGDesktop.exe` |
+| **macOS · Apple Silicon** | [下载 Mac ARM64 ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.1.1/emg-desktop-client-1.1.1-darwin-arm64.zip) | 解压后打开 `EMGDesktop.app` |
 
 Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux 当前使用源码运行。
 
@@ -51,11 +51,19 @@ Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux
 
 平台上传需要配置配套服务并登录账号。本地采集与导出可独立使用。
 
+### 多摄像头选择
+
+接入多个摄像头后，在 **摄像头与 MediaPipe** 中点击 **刷新**。下拉框会列出系统已识别的摄像头，并在名称后显示设备路径（Linux）或设备编号（Windows/macOS），便于区分同型号设备。
+
+待机时选择任意摄像头，预览会自动切换；也可随时在待机状态切回 **模拟摄像头**。采集中需先停止采集再切换。一次采集使用一个摄像头。
+
+刷新列表会按设备路径（Linux）或设备身份（Windows/macOS）保留选择。未找到的当前设备显示 **未发现**，可选择其他设备或模拟摄像头；拔插导致设备路径变化时，请刷新并重新选择。Windows/macOS 在打开前会重新核对设备身份；所选设备已断开时提示重新选择，不会自动改用另一台。
+
 ## 版本状态
 
 Windows 与 Mac 应用包已通过启动自检、进程通信和模型推理检查。Mac 构建在 ARM64 云端环境验证，M4 真机的蓝牙与相机采集仍待验收。
 
-Windows 应用尚未签名，Mac 采用 ad-hoc 签名且尚未完成 Apple 公证，首次打开时可能出现系统安全提示。每个版本的验证范围随发布记录提供。[查看 v1.1.0 说明](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.0)
+Windows 应用尚未签名，Mac 采用 ad-hoc 签名且尚未完成 Apple 公证，首次打开时可能出现系统安全提示。每个版本的验证范围随发布记录提供。[查看 v1.1.1 说明](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.1)
 
 ## 问题反馈
 

@@ -1,12 +1,17 @@
 """Camera selection, capture format, and MediaPipe settings."""
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QCheckBox, QFormLayout, QPushButton
 
 from emg_client.config.models import VisionConfig
 from emg_client.gui.components import CollapsibleSectionCard, DeviceSelectorRow, LabeledSliderSpin
 from emg_client.gui.panels.controls import combo
 from emg_client.platform_adapters.base import CameraDeviceInfo
+
+
+def _camera_label(device: CameraDeviceInfo) -> str:
+    location = device.device_path or f"设备 {device.device_index + 1}"
+    return f"{device.display_name} · {location}"
 
 
 class CameraVisionPanel(CollapsibleSectionCard):
@@ -82,6 +87,11 @@ class CameraVisionPanel(CollapsibleSectionCard):
     def set_devices(self, devices: list[CameraDeviceInfo]) -> None:
         self._devices = devices
         self._select_devices()
+        active = self.device_row.device.currentData()
+        if active is not None and (
+            active.camera_id, active.device_index, active.device_path
+        ) != (self.config.camera_id, self.config.device_index, self.config.device_path):
+            self._device_changed()
         self.device_row.status.set_status(
             f"{len(devices)} 台" if devices else "无实体设备",
             "neutral" if devices else "warning",
@@ -89,11 +99,19 @@ class CameraVisionPanel(CollapsibleSectionCard):
 
     def _select_devices(self) -> None:
         choices = [("模拟摄像头", None)]
-        choices.extend((device.display_name, device) for device in self._devices)
+        choices.extend((_camera_label(device), device) for device in self._devices)
         active_camera = None
         if self.config.source_kind == "opencv":
+            # Scan-local cam numbers may be reassigned when another device disappears.
             active_camera = next(
-                (device for device in self._devices if device.camera_id == self.config.camera_id),
+                (
+                    device for device in self._devices
+                    if (device.device_path == self.config.device_path
+                        if self.config.device_path
+                        else device.camera_id == self.config.camera_id
+                        if self.config.camera_id.startswith(("windows-", "macos-"))
+                        else device.device_index == self.config.device_index)
+                ),
                 None,
             )
             if active_camera is None:
@@ -103,14 +121,19 @@ class CameraVisionPanel(CollapsibleSectionCard):
                     self.config.device_path or f"摄像头 {self.config.device_index}",
                     self.config.device_path,
                 )
-                choices.append((active_camera.display_name, active_camera))
+                choices.append((f"未发现 · {_camera_label(active_camera)}", active_camera))
         self.device_row.set_options(choices, active_camera)
+        box = self.device_row.device
+        for index in range(box.count()):
+            box.setItemData(index, box.itemText(index), Qt.ItemDataRole.ToolTipRole)
+        box.setToolTip(box.currentText())
         self.device_row.status.set_status(
             "模拟" if active_camera is None else "摄像头",
             "mock" if active_camera is None else "neutral",
         )
 
     def _device_changed(self) -> None:
+        self.device_row.device.setToolTip(self.device_row.device.currentText())
         device = self.device_row.device.currentData()
         cfg = self.config
         if device is None:

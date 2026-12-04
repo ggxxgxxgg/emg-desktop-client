@@ -169,13 +169,15 @@ class OpenCvCameraSource(CameraFrameSource):
             return self._explicit_device_path, self._explicit_device_path, self._device_index
 
         discovered: list[CameraDeviceInfo] = self._adapter.discover_devices()
-        matched: CameraDeviceInfo | None = None
-        for dev in discovered:
-            if dev.camera_id == self._camera_id or dev.device_index == self._device_index:
-                matched = dev
-                break
-        if matched is None and discovered:
-            matched = discovered[0]
+        # Native enumeration indices can change on unplug. Resolve the saved identity again
+        # before opening, and never silently substitute a different camera for a missing one.
+        stable_identity = self._camera_id.startswith(("windows-", "macos-"))
+        matched = next((dev for dev in discovered if (
+            dev.camera_id == self._camera_id if stable_identity
+            else dev.device_index == self._device_index
+        )), None)
+        if stable_identity and matched is None:
+            raise RuntimeError("Selected camera is unavailable; refresh and select a camera")
 
         if matched is not None:
             if matched.device_path is not None:

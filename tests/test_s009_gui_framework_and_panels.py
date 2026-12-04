@@ -233,6 +233,70 @@ def test_camera_profile_and_video_toggle_round_trip(window: EmgMainWindow) -> No
     assert vision.record_raw_video and vision.offline_full_frame_backfill
 
 
+def test_same_name_cameras_are_distinct_and_switch_back_to_mock(window: EmgMainWindow) -> None:
+    panel = window.camera_panel
+    cameras = [
+        CameraDeviceInfo(f"cam{i}", index, "Web Camera", f"/dev/video{index}")
+        for i, index in enumerate((6, 8, 10))
+    ]
+    panel.set_devices(cameras)
+    box = panel.device_row.device
+    assert box.count() == 4
+    assert len({box.itemText(i) for i in range(box.count())}) == 4
+    changes = []
+    panel.changed.connect(lambda: changes.append(panel.config.device_path))
+    for camera in cameras:
+        index = box.findData(camera)
+        assert camera.device_path in box.itemText(index)
+        box.setCurrentIndex(index)
+        assert panel.config.source_kind == "opencv"
+        assert panel.config.device_path == camera.device_path
+        assert panel.config.device_index == camera.device_index
+    box.setCurrentIndex(box.findData(None))
+    assert panel.config.source_kind == "synthetic"
+    assert panel.config.device_path is None
+    assert changes == [camera.device_path for camera in cameras] + [None]
+
+
+def test_camera_refresh_preserves_path_when_scan_ids_change(window: EmgMainWindow) -> None:
+    panel = window.camera_panel
+    first = CameraDeviceInfo("cam0", 6, "Web Camera", "/dev/video6")
+    selected = CameraDeviceInfo("cam1", 8, "Web Camera", "/dev/video8")
+    panel.set_devices([first, selected])
+    box = panel.device_row.device
+    box.setCurrentIndex(box.findData(selected))
+    changes = []
+    panel.changed.connect(lambda: changes.append(panel.config.camera_id))
+    renumbered = CameraDeviceInfo("cam0", 8, "Web Camera", "/dev/video8")
+    unrelated = CameraDeviceInfo("cam1", 10, "Web Camera", "/dev/video10")
+    panel.set_devices([renumbered, unrelated])
+    assert box.currentData() == renumbered
+    assert panel.config.device_path == "/dev/video8"
+    assert panel.config.camera_id == "cam0"
+    assert changes == ["cam0"]
+    panel.set_devices([renumbered, unrelated])
+    assert changes == ["cam0"]
+
+
+def test_camera_refresh_keeps_missing_selection_explicit(window: EmgMainWindow) -> None:
+    panel = window.camera_panel
+    selected = CameraDeviceInfo("cam0", 6, "Web Camera", "/dev/video6")
+    panel.set_devices([selected])
+    box = panel.device_row.device
+    box.setCurrentIndex(box.findData(selected))
+    changes = []
+    panel.changed.connect(lambda: changes.append(panel.config.device_path))
+    replacement = CameraDeviceInfo("cam0", 8, "Web Camera", "/dev/video8")
+    panel.set_devices([replacement])
+    assert box.currentData().device_path == "/dev/video6"
+    assert "未发现" in box.currentText()
+    assert panel.config.device_path == "/dev/video6"
+    assert changes == []
+    box.setCurrentIndex(box.findData(replacement))
+    assert panel.config.device_path == "/dev/video8"
+    assert changes == ["/dev/video8"]
+
+
 class _InternalTrialDrop(QDropEvent):
     def __init__(self, view: DraggableTrialListWidget, source: int, target: int):
         self.view = view

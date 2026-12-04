@@ -1,9 +1,9 @@
 {
   "application": "emg-desktop-client",
-  "version": "1.1.0",
-  "delivery_kind": "native_windows_candidate_and_macos_arm64_build_kit",
+  "version": "1.1.1",
+  "delivery_kind": "native_windows_x64_and_macos_arm64",
   "acceptance_as_of": "2026-12-04",
-  "acceptance_status": "partially_verified",
+  "acceptance_status": "see_per_artifact_validation",
   "python": "3.12",
   "entrypoint": "emg_client.__main__:main",
   "native_entrypoint": "packaging/native_entry.py",
@@ -17,31 +17,31 @@
   "platforms": {
     "ubuntu": {
       "adapter": "v4l2/bluez",
-      "validation": "1,448 offline tests passed at 258a587; recorded hardware evidence in S008"
+      "validation": "Three physical cameras individually selected and previewed through the GUI; Mock return verified; see release notes for current regression results"
     },
     "windows": {
       "adapter": "msmf/winrt",
       "architecture": "x86_64",
       "packaging_qt": "6.8.3",
-      "validation": "Windows source baseline and targeted fixes executed; native binary results recorded alongside each artifact; real camera and BLE acceptance pending"
+      "validation": "Native CI build, camera enumeration and runtime checks are recorded alongside each artifact; physical camera switching and BLE acceptance pending"
     },
     "macos": {
       "adapter": "avfoundation/corebluetooth",
       "architecture": "arm64",
       "minimum_os": "13",
       "packaging_qt": "6.11.0",
-      "validation": "M4 target confirmed; no Mac build host available, app build and runtime validation pending"
+      "validation": "ARM64 native CI build, signature, camera enumeration and runtime checks are recorded alongside each artifact; target hardware acceptance pending"
     }
   },
   "dependency_constraints": "packaging/constraints-runtime.txt",
   "build_tool_requirements": "packaging/requirements-native.txt",
   "build_instructions": "packaging/README-native.md",
-  "software_baseline": "258a58787f17cf525d9f23429dc8249a830a740c",
+  "software_baseline": "source_commit in build-info.json",
   "artifact_provenance": "build-info.json and SHA256SUMS in the delivered artifact",
   "known_unverified_hardware": [
     "Windows desktop credentials, actual BLE and camera",
     "macOS installation, permissions, BLE, camera and Keychain",
-    "60–120 Hz actual camera recording",
+    "60\u2013120 Hz actual camera recording",
     "GPU delegate execution on target hardware"
   ],
   "quality_policy": "Objective sample quality masks; no automatic Pass/Warn/Reject grading",

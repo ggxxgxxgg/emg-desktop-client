@@ -77,6 +77,24 @@ jobs:
         # build_native.py archives the app with ditto -c -k --sequesterRsrc --keepParent.
         run: bash packaging/build_macos.command 2>&1 | tee build/logs/ci/build-command.log
 
+      - name: Test camera discovery and selection on macOS
+        timeout-minutes: 10
+        run: |
+          .build-venv/bin/python -m pip install pytest
+          .build-venv/bin/python -m pytest -q \
+            tests/test_native_camera_discovery.py tests/test_native_camera_selection.py \
+            tests/test_camera_switching.py tests/test_s009_gui_framework_and_panels.py \
+            tests/test_native_packaging.py --junitxml=build/logs/ci/camera-tests.xml
+          .build-venv/bin/python -m emg_client --list-cameras > build/logs/ci/source-cameras.json
+          .build-venv/bin/python - <<'PY'
+          import json
+          from pathlib import Path
+
+          cameras = json.loads(Path("build/logs/ci/source-cameras.json").read_text())
+          assert isinstance(cameras, list), cameras
+          print(f"Native AVFoundation enumeration succeeded: {len(cameras)} camera(s)")
+          PY
+
       - name: Verify and collect the ditto archive
         run: |
           python - <<'PY'
@@ -102,7 +120,8 @@ jobs:
               assert metadata["source_commit"] == os.environ["GITHUB_SHA"], metadata
               assert metadata["architecture"] == "arm64", metadata
           assert validation["archive_sha256"] == checksum, validation
-          for check in ("codesign_verification", "model_verification", "headless_smoke"):
+          for check in ("codesign_verification", "model_verification", "headless_smoke",
+                        "camera_discovery"):
               assert validation[check] == "passed", validation
           assert validation["startup_self_check"].startswith("passed"), validation
           artifact = Path("build/ci-artifact")

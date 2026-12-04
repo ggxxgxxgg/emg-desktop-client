@@ -1,8 +1,8 @@
-# EMG Desktop 1.1.0 原生打包
+# EMG Desktop 1.1.1 原生打包
 
 Windows 交付采用目录包，入口为 `EMGDesktop\EMGDesktop.exe`。macOS 交付面向 M4 等 Apple Silicon 设备，目标架构为 `arm64`，入口为 `EMGDesktop.app`。包内携带 Python、运行依赖、配置示例和手部模型。
 
-2026-12-04 当前可用构建主机为 Linux。Windows 原生包的实际构建及运行结果以随交付附带的记录为准。当前没有可用 Mac 构建主机，macOS 交付物为构建资料，原生 `.app`、签名和启动验证等待在 Apple Silicon Mac 上执行。
+Windows x64 与 macOS ARM64 使用 GitHub Actions 原生 runner 构建，并执行包内自检、四进程 smoke 和摄像头枚举检查。结果与实际运行环境以每个制品附带的 `validation.json` 为准；云端 runner 无实体摄像头，实际多设备切换仍需目标硬件验收。
 
 ## 构建输入
 
@@ -45,7 +45,7 @@ EMG_BUILD_PYTHON="/absolute/path/python3.12" ./packaging/build_macos.command
 成功输出包括以下文件。
 
 - `dist/native/EMGDesktop.app`
-- `dist/native/emg-desktop-client-1.1.0-darwin-arm64.zip`
+- `dist/native/emg-desktop-client-1.1.1-darwin-arm64.zip`
 - 对应的 `.zip.sha256` 和 `build-info.json`
 - `build/logs/macos-arm64-<UTC时间>` 中的构建、签名、自检、smoke 与验证记录
 

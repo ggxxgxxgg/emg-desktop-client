@@ -2,6 +2,8 @@ PySide6==6.8.3; sys_platform == "win32"
 PySide6==6.11.0; sys_platform != "win32"
 bleak==0.22.3
 opencv-contrib-python==4.13.0.90
+cv2-enumerate-cameras==1.4.0; sys_platform == "win32"
+pyobjc-framework-AVFoundation==10.3; sys_platform == "darwin"
 mediapipe==0.10.32
 numpy==2.2.6
 scipy==1.13.1

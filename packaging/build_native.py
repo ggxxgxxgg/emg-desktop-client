@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import platform
+import runpy
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,7 @@ def main() -> int:
     if args.arch and sys.platform != "darwin":
         parser.error("--arch selects a macOS binary architecture")
     root = Path(__file__).resolve().parent.parent
+    version = runpy.run_path(str(root / "src/emg_client/__init__.py"))["__version__"]
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, EMG_BUILD_MODEL=str(model))
@@ -47,7 +49,7 @@ def main() -> int:
     name = "EMGDesktop.app" if sys.platform == "darwin" else "EMGDesktop"
     artifact = output / name
     manifest = {
-        "application": "emg-desktop-client", "version": "1.1.0",
+        "application": "emg-desktop-client", "version": version,
         "source_commit": args.source_commit,
         "platform": sys.platform, "architecture": args.arch or platform.machine(),
         "python": sys.version, "model_sha256": MODEL_SHA256,
@@ -56,7 +58,10 @@ def main() -> int:
     }
     manifest_path = output / "build-info.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    archive_base = output / f"emg-desktop-client-1.1.0-{sys.platform}-{manifest['architecture']}"
+    archive_platform = (
+        "windows-x64" if sys.platform == "win32" else f"darwin-{manifest['architecture']}"
+    )
+    archive_base = output / f"emg-desktop-client-{version}-{archive_platform}"
     if sys.platform == "darwin":
         archive = Path(str(archive_base) + ".zip")
         subprocess.run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent",

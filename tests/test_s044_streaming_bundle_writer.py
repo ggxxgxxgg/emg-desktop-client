@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from emg_client import __producer__
 from emg_client.config.models import EmgConfig, EmgResamplerConfig
 from emg_client.emg.contracts import EmgBatch, EmgRecordedPacket, EmgStandardizedBatch
 from emg_client.emg.quality_status import STATUS_RLE_COLUMNS, decode_rle_status
@@ -198,7 +199,7 @@ def test_empty_bundle_declares_frozen_grid_and_zero_decoded_rows(tmp_path, enabl
         manifest = json.loads(bundle.read("manifest.json"))
         assert manifest["hardware_sample_rate_hz"] == 1000
         assert manifest["sample_rate_hz"] == output_rate
-        assert manifest["producer"] == "EMGDesktopClient/1.1.0"
+        assert manifest["producer"] == __producer__
         assert manifest["resampling"]["enabled"] is enabled
         if enabled:
             assert manifest["time_grid_semantics"] == "piecewise_uniform_across_clock_epochs"

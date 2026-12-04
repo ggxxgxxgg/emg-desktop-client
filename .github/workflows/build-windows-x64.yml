@@ -1,0 +1,221 @@
+name: Build Windows x64
+run-name: Windows x64 - ${{ inputs.request_id || github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Optional identifier used to locate this build from gh
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: '1'
+      QT_QPA_PLATFORM: offscreen
+      EMG_LOG_DIR: ${{ github.workspace }}/build/logs/runtime
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12 x64
+        id: python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Verify runner and prepare the pinned model
+        timeout-minutes: 5
+        run: |
+          New-Item -ItemType Directory -Force assets, build/logs/ci | Out-Null
+          @'
+          import hashlib
+          import platform
+          import runpy
+          import struct
+          import sys
+          import urllib.request
+          from pathlib import Path
+
+          assert sys.platform == "win32" and struct.calcsize("P") == 8
+          assert sys.version_info[:2] == (3, 12)
+          print(sys.version, platform.platform())
+          url = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+                 "hand_landmarker/float16/1/hand_landmarker.task")
+          model = Path("assets/hand_landmarker.task")
+          with urllib.request.urlopen(url, timeout=120) as response:
+              model.write_bytes(response.read())
+          expected = runpy.run_path("packaging/build_native.py")["MODEL_SHA256"]
+          actual = hashlib.sha256(model.read_bytes()).hexdigest()
+          assert actual == expected, f"Model checksum mismatch: {actual}"
+          print(f"Model verified: {model.stat().st_size} bytes, SHA-256 {actual}")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Windows preflight failed' }
+
+      - name: Build the Windows application
+        timeout-minutes: 40
+        run: |
+          & .\packaging\build_windows.ps1 -Python '${{ steps.python.outputs.python-path }}'
+
+      - name: Test camera discovery and selection on Windows
+        timeout-minutes: 10
+        run: |
+          & .\.build-venv\Scripts\python.exe -m pip install pytest
+          if ($LASTEXITCODE -ne 0) { throw 'pytest installation failed' }
+          & .\.build-venv\Scripts\python.exe -m pytest -q `
+            tests/test_native_camera_discovery.py tests/test_native_camera_selection.py `
+            tests/test_camera_switching.py tests/test_s009_gui_framework_and_panels.py `
+            tests/test_native_packaging.py --junitxml=build/logs/ci/camera-tests.xml
+          if ($LASTEXITCODE -ne 0) { throw 'Camera regression tests failed' }
+          & .\.build-venv\Scripts\python.exe -m emg_client --list-cameras > build/logs/ci/source-cameras.json
+          if ($LASTEXITCODE -ne 0) { throw 'Native MSMF enumeration failed' }
+          @'
+          import json
+          from pathlib import Path
+
+          cameras = json.loads(Path("build/logs/ci/source-cameras.json").read_text(encoding="utf-8-sig"))
+          assert isinstance(cameras, list), cameras
+          print(f"Native MSMF enumeration succeeded: {len(cameras)} camera(s)")
+          '@ | & .\.build-venv\Scripts\python.exe -
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid camera enumeration report' }
+
+      - name: Verify packaged execution and collect the archive
+        timeout-minutes: 10
+        run: |
+          @'
+          import hashlib
+          import json
+          import os
+          import runpy
+          import shutil
+          import subprocess
+          from datetime import UTC, datetime
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          output = Path("dist/native")
+          app = output / "EMGDesktop"
+          executable = (app / "EMGDesktop.exe").resolve()
+          info_path = output / "build-info.json"
+          info = json.loads(info_path.read_text())
+          assert info["platform"] == "win32", info
+          assert info["architecture"].lower() in ("amd64", "x86_64", "x64"), info
+          assert info["source_commit"] == os.environ["GITHUB_SHA"], info
+          expected_model = runpy.run_path("packaging/build_native.py")["MODEL_SHA256"]
+          models = list(app.rglob("hand_landmarker.task"))
+          assert models, "The application is missing its model"
+          for model in models:
+              assert hashlib.sha256(model.read_bytes()).hexdigest() == expected_model
+
+          logs = Path("build/logs/windows-validation").resolve()
+          logs.mkdir(parents=True, exist_ok=True)
+
+          def run_check(name, flag):
+              check_dir = logs / name
+              check_dir.mkdir()
+              env = dict(os.environ, EMG_LOG_DIR=str(check_dir))
+              env["PATH"] = os.pathsep.join((os.path.join(env["SystemRoot"], "System32"),
+                                             env["SystemRoot"]))
+              result = subprocess.run([str(executable), flag], env=env, capture_output=True,
+                                      timeout=120, check=False)
+              (check_dir / "stdout.log").write_bytes(result.stdout)
+              (check_dir / "stderr.log").write_bytes(result.stderr)
+              assert result.returncode == 0, (name, result.returncode, result.stderr)
+              # A windowed PyInstaller executable may send Python streams to launcher.log.
+              launcher = check_dir / "launcher.log"
+              return (result.stdout.decode("utf-8", errors="replace") + "\n" +
+                      (launcher.read_text(encoding="utf-8") if launcher.exists() else ""))
+
+          def decode_report(text, report_type):
+              decoder = json.JSONDecoder()
+              for offset, char in enumerate(text):
+                  if char not in "[{":
+                      continue
+                  try:
+                      value, _ = decoder.raw_decode(text[offset:])
+                  except json.JSONDecodeError:
+                      continue
+                  if isinstance(value, report_type):
+                      return value
+              raise AssertionError(f"No JSON {report_type.__name__} in packaged output: {text}")
+
+          self_check = decode_report(run_check("self-check", "--self-check"), dict)
+          assert self_check["passed"], self_check
+          assert any(check["name"] == "model_asset" and check["status"] == "ok"
+                     for check in self_check["checks"]), self_check
+          cameras = decode_report(run_check("camera-discovery", "--list-cameras"), list)
+          run_check("headless-smoke", "--headless-smoke")
+          smoke_logs = "\n".join(path.read_text(encoding="utf-8", errors="replace")
+                                 for path in (logs / "headless-smoke").glob("*.log"))
+          assert "Headless smoke passed" in smoke_logs, smoke_logs
+          assert "Packaged model inference passed" in smoke_logs, smoke_logs
+
+          archives = list(output.glob("*-windows-x64.zip"))
+          assert len(archives) == 1, archives
+          archive = archives[0]
+          checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+          checksum_file = archive.with_suffix(".zip.sha256")
+          assert checksum_file.read_text().strip() == f"{checksum}  {archive.name}"
+          with ZipFile(archive) as zipped:
+              assert zipped.testzip() is None
+              assert "EMGDesktop/EMGDesktop.exe" in zipped.namelist()
+              assert json.loads(zipped.read("EMGDesktop/build-info.json")) == info
+          validation = {
+              "source_commit": info["source_commit"],
+              "version": info["version"],
+              "validated_utc": datetime.now(UTC).isoformat(),
+              "architecture": "x64",
+              "archive": archive.name,
+              "archive_sha256": checksum,
+              "model_verification": "passed",
+              "startup_self_check": "passed; inspect logs for warnings",
+              "camera_discovery": "passed",
+              "camera_count": len(cameras),
+              "headless_smoke": "passed",
+              "hardware_acceptance": "pending",
+              "signing": "unsigned",
+          }
+          report = logs / "validation.json"
+          report.write_text(json.dumps(validation, indent=2) + "\n", encoding="utf-8")
+          artifact = Path("build/ci-artifact")
+          artifact.mkdir(parents=True, exist_ok=True)
+          for path in (archive, checksum_file, info_path, report):
+              shutil.copy2(path, artifact / path.name)
+          print(json.dumps(validation, indent=2))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged application validation failed' }
+
+      - name: Upload validated application
+        uses: actions/upload-artifact@v4
+        with:
+          name: emg-desktop-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci-artifact/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload build and runtime diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emg-desktop-windows-x64-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/logs/
+            build/native-work/**/warn-*.txt
+            build/native-work/**/xref-*.html
+            dist/native/build-info.json
+          if-no-files-found: warn
+          retention-days: 14

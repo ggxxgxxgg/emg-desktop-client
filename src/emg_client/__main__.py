@@ -32,6 +32,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Print a JSON platform compatibility report and exit",
     )
     parser.add_argument(
+        "--list-cameras", action="store_true",
+        help="Print detected cameras as JSON without opening video streams and exit",
+    )
+    parser.add_argument(
         "--platform",
         choices=("linux", "windows", "macos"),
         default=None,
@@ -48,6 +52,13 @@ def main(argv: list[str] | None = None) -> int:
     from emg_client.platform_adapters.registry import get_platform_bundle
 
     logger = configure_process_logging(process_role="P1-GUI")
+    if args.list_cameras:
+        import json
+        from dataclasses import asdict
+
+        devices = get_platform_bundle().camera.discover_devices()
+        print(json.dumps([asdict(device) for device in devices], ensure_ascii=False, indent=2))
+        return 0
     config_path = args.config
 
     if args.headless_smoke or args.self_check:

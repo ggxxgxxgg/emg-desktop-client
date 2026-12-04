@@ -40,6 +40,22 @@ def test_linux_camera_discovery_accepts_injected_space_path(tmp_path: Path) -> N
     assert devices[0].display_name == "Audited camera"
 
 
+def test_linux_discovers_multiple_cameras_in_numeric_order(tmp_path: Path) -> None:
+    sysfs_root = tmp_path / "video4linux"
+    for number in (6, 7, 8, 9, 10, 11):
+        node = sysfs_root / f"video{number}"
+        node.mkdir(parents=True)
+        (node / "index").write_text(str(number % 2), encoding="utf-8")
+        (node / "name").write_text("Web Camera", encoding="utf-8")
+    (sysfs_root / "video-invalid").mkdir()
+    devices = LinuxCameraAdapter(sysfs_root=sysfs_root).discover_devices()
+    assert [device.device_index for device in devices] == [6, 8, 10]
+    assert [device.device_path for device in devices] == [
+        "/dev/video6", "/dev/video8", "/dev/video10",
+    ]
+    assert len({device.camera_id for device in devices}) == 3
+
+
 def test_credential_adapter_marks_process_local_fallback(monkeypatch) -> None:
     """A missing native keyring remains usable while exposing the fallback state."""
     fake_keyring = types.ModuleType("keyring")

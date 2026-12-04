@@ -66,11 +66,9 @@ class LinuxCameraAdapter(CameraAdapter):
         devices: list[CameraDeviceInfo] = []
         if not sysfs_root.exists():
             return devices
-        for node in sorted(sysfs_root.glob("video*")):
-            suffix = node.name.removeprefix("video")
-            if not suffix.isdigit():
-                continue
-            idx = int(suffix)
+        nodes = [node for node in sysfs_root.glob("video*") if node.name[5:].isdigit()]
+        for node in sorted(nodes, key=lambda item: int(item.name[5:])):
+            idx = int(node.name[5:])
             # In Linux V4L2, index attribute '0' marks primary video capture vs '1' metadata
             index_attr = node / "index"
             if index_attr.exists():
@@ -109,15 +107,9 @@ class WindowsCameraAdapter(CameraAdapter):
         return CAP_MSMF
 
     def discover_devices(self) -> list[CameraDeviceInfo]:
-        return [
-            CameraDeviceInfo(
-                camera_id="cam0",
-                device_index=0,
-                display_name="Windows Default Camera (MSMF)",
-                device_path=None,
-                backend_name="msmf",
-            )
-        ]
+        from emg_client.platform_adapters.camera_discovery import discover_windows_cameras
+
+        return discover_windows_cameras()
 
 
 class MacOSCameraAdapter(CameraAdapter):
@@ -132,15 +124,9 @@ class MacOSCameraAdapter(CameraAdapter):
         return CAP_AVFOUNDATION
 
     def discover_devices(self) -> list[CameraDeviceInfo]:
-        return [
-            CameraDeviceInfo(
-                camera_id="cam0",
-                device_index=0,
-                display_name="macOS Default Camera (AVFoundation)",
-                device_path=None,
-                backend_name="avfoundation",
-            )
-        ]
+        from emg_client.platform_adapters.camera_discovery import discover_macos_cameras
+
+        return discover_macos_cameras()
 
 
 class StandardBleAdapter(BleAdapter):
