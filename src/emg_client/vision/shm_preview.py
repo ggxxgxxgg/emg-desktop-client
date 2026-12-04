@@ -18,7 +18,9 @@ from emg_client.contracts.ipc import (
     SHM_PREVIEW_VERSION,
     SharedMemoryPreviewHeader,
 )
+from emg_client.platform_adapters.base import HostPlatform
 from emg_client.platform_adapters.clock import host_monotonic_ns
+from emg_client.platform_adapters.registry import detect_host_platform
 
 _HEADER_STRUCT = struct.Struct("<4sHHQQIIII")
 DEFAULT_SHM_PREVIEW_NAME = "emg_vision_preview_v1"
@@ -30,7 +32,7 @@ def _native_shared_memory_name(name: str) -> str:
     # Darwin's PSHMNAMLEN is 31 bytes, including the leading slash. Camera
     # switches append a UUID, so preserve identity through a bounded digest.
     actual_name = name if name.startswith("/") else f"/{name}"
-    if sys.platform == "darwin" and len(os.fsencode(actual_name)) > 31:
+    if detect_host_platform() == HostPlatform.MACOS and len(os.fsencode(actual_name)) > 31:
         return "emg_" + hashlib.sha256(os.fsencode(name)).hexdigest()[:24]
     return name
 

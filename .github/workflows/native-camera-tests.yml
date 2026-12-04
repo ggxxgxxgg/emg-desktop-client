@@ -1,0 +1,149 @@
+name: Native camera diagnostics
+run-name: Native camera diagnostics - ${{ inputs.request_id || github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Optional identifier used to locate this diagnostic run
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostics:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            architecture: x64
+          - os: macos-latest
+            architecture: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: '1'
+      PYTHONUNBUFFERED: '1'
+      PYTHONFAULTHANDLER: '1'
+      QT_QPA_PLATFORM: offscreen
+      EMG_LOG_DIR: ${{ github.workspace }}/build/logs/native-camera/runtime
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.architecture }}
+
+      - name: Install the constrained runtime and test runner
+        run: python -m pip install -c packaging/constraints-runtime.txt -e . pytest
+
+      - name: Compare isolated image and GUI regressions
+        timeout-minutes: 6
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import platform
+          import subprocess
+          import sys
+          import textwrap
+          import time
+          from pathlib import Path
+
+          output = Path("build/logs/native-camera")
+          output.mkdir(parents=True, exist_ok=True)
+          # These tests use simulated detectors and temporary model fixtures.
+          # No external model download or physical camera is needed.
+          gui = "tests/test_s009_gui_framework_and_panels.py"
+          asset_test = gui + "::test_gesture_catalog_asset_and_edits_update_scheduled_trials"
+          drag_test = gui + "::test_discrete_trial_drop_order_reaches_start_request"
+          suite = [
+              "tests/test_native_camera_discovery.py",
+              "tests/test_native_camera_selection.py",
+              "tests/test_camera_switching.py",
+              gui,
+              "tests/test_native_packaging.py",
+          ]
+
+          png_script = textwrap.dedent('''
+              from pathlib import Path
+              from tempfile import TemporaryDirectory
+              from PySide6.QtCore import Qt
+              from PySide6.QtGui import QImage
+              from PySide6.QtWidgets import QApplication
+
+              app = QApplication([])
+              with TemporaryDirectory() as directory:
+                  target = Path(directory) / "roundtrip.png"
+                  image = QImage(2, 2, QImage.Format.Format_RGB32)
+                  image.fill(Qt.GlobalColor.white)
+                  print("Saving PNG", flush=True)
+                  assert image.save(str(target))
+                  loaded = QImage(str(target))
+                  assert not loaded.isNull()
+                  assert (loaded.width(), loaded.height()) == (2, 2)
+                  assert loaded.pixelColor(0, 0) == Qt.GlobalColor.white
+                  print("PNG roundtrip passed", flush=True)
+              print("Leaving Python for native cleanup", flush=True)
+          ''')
+
+          def pytest_script(name, tests):
+              arguments = ["-vv", "-o", "addopts=", "-o", "faulthandler_timeout=30",
+                           "--junitxml=" + str(output / (name + ".xml")), *tests]
+              return ("import faulthandler, pytest, sys\n"
+                      f"code = pytest.main({arguments!r})\n"
+                      "faulthandler.enable()\n"
+                      "print('pytest returned; entering native cleanup', code, flush=True)\n"
+                      "raise SystemExit(code)\n")
+
+          cases = [
+              ("png-roundtrip", png_script),
+              ("asset-only", pytest_script("asset-only", [asset_test])),
+              ("drag-then-asset", pytest_script("drag-then-asset", [drag_test, asset_test])),
+              ("camera-suite", pytest_script("camera-suite", suite)),
+          ]
+          report = {"source_commit": os.environ["GITHUB_SHA"],
+                    "platform": platform.platform(), "architecture": platform.machine(),
+                    "python": sys.version, "checks": []}
+          for name, script in cases:
+              started = time.monotonic()
+              print(f"Starting {name}", flush=True)
+              try:
+                  result = subprocess.run([sys.executable, "-c", script],
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                          timeout=60, check=False)
+                  log, code, timed_out = result.stdout, result.returncode, False
+              except subprocess.TimeoutExpired as exc:
+                  log, code, timed_out = exc.stdout or b"", None, True
+              (output / (name + ".log")).write_bytes(log)
+              check = {"name": name, "returncode": code, "timed_out": timed_out,
+                       "elapsed_seconds": round(time.monotonic() - started, 3)}
+              report["checks"].append(check)
+              print(log.decode("utf-8", errors="replace"), flush=True)
+              print(json.dumps(check), flush=True)
+          (output / "results.json").write_text(json.dumps(report, indent=2) + "\n",
+                                               encoding="utf-8")
+          raise SystemExit(0 if all(item["returncode"] == 0
+                                   for item in report["checks"]) else 1)
+          PY
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-camera-diagnostics-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/logs/native-camera/
+          if-no-files-found: warn
+          retention-days: 14

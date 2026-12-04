@@ -5,10 +5,8 @@ from __future__ import annotations
 import errno
 import os
 import queue
-import sys
 import uuid
 from dataclasses import asdict
-from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -19,6 +17,7 @@ from emg_client.contracts.ipc import ControlCommand
 from emg_client.contracts.ipc import ControlCommandType as Command
 from emg_client.contracts.ipc import ProcessRole as Role
 from emg_client.contracts.ipc import StatusEventType as Event
+from emg_client.platform_adapters.base import HostPlatform
 from emg_client.processes import p3_vision
 from emg_client.vision import shm_preview
 from emg_client.vision.mediapipe_runner import SimulatedDetectorBackend
@@ -28,9 +27,7 @@ from emg_client.vision.shm_preview import SharedMemoryPreviewReader, SharedMemor
 @pytest.fixture
 def darwin_shared_memory_limit(monkeypatch):
     posix = pytest.importorskip("_posixshmem")
-    monkeypatch.setattr(shm_preview, "sys", SimpleNamespace(
-        platform="darwin", version_info=sys.version_info,
-    ))
+    monkeypatch.setattr(shm_preview, "detect_host_platform", lambda: HostPlatform.MACOS)
     # XNU accepts at most 31 bytes, including the leading slash. Enforce the
     # native boundary on Linux too, so long preview names cannot regress in CI.
     for operation in ("shm_open", "shm_unlink"):
