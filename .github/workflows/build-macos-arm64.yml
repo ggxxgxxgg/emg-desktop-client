@@ -1,0 +1,134 @@
+name: Build macOS ARM64
+run-name: macOS arm64 - ${{ inputs.request_id || github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Optional identifier used to locate this build from gh
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: '1'
+      QT_QPA_PLATFORM: offscreen
+      EMG_LOG_DIR: ${{ github.workspace }}/build/logs/runtime
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12 ARM64
+        id: python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: arm64
+
+      - name: Verify runner and prepare the pinned model
+        timeout-minutes: 5
+        run: |
+          mkdir -p assets build/logs/ci
+          exec > >(tee build/logs/ci/preflight.log) 2>&1
+          sw_vers
+          python - <<'PY'
+          import platform
+          import sys
+
+          print(sys.version)
+          print(platform.platform())
+          assert sys.platform == "darwin", "A macOS runner is required"
+          assert platform.machine() == "arm64", "macos-latest must provide ARM64"
+          assert sys.version_info[:2] == (3, 12), "The build requires Python 3.12"
+          PY
+          curl --fail --location --show-error --retry 3 --connect-timeout 30 --max-time 120 \
+            https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task \
+            --output assets/hand_landmarker.task
+          python - <<'PY'
+          import hashlib
+          import runpy
+          from pathlib import Path
+
+          expected = runpy.run_path("packaging/build_native.py")["MODEL_SHA256"]
+          model = Path("assets/hand_landmarker.task")
+          actual = hashlib.sha256(model.read_bytes()).hexdigest()
+          assert actual == expected, f"Model checksum mismatch: {actual}"
+          print(f"Model verified: {model.stat().st_size} bytes, SHA-256 {actual}")
+          PY
+
+      - name: Build app and run packaged model and headless checks
+        timeout-minutes: 50
+        env:
+          EMG_BUILD_PYTHON: ${{ steps.python.outputs.python-path }}
+        # The script installs constraints-runtime.txt + requirements-native.txt in .build-venv.
+        # Frozen --headless-smoke calls check_packaged_model and exercises all worker processes.
+        # build_native.py archives the app with ditto -c -k --sequesterRsrc --keepParent.
+        run: bash packaging/build_macos.command 2>&1 | tee build/logs/ci/build-command.log
+
+      - name: Verify and collect the ditto archive
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import shutil
+          from pathlib import Path
+
+          output = Path("dist/native")
+          archives = list(output.glob("*-darwin-arm64.zip"))
+          reports = list(Path("build/logs").glob("macos-arm64-*/validation.json"))
+          assert len(archives) == len(reports) == 1, (archives, reports)
+          archive, report = archives[0], reports[0]
+          checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+          checksum_file = archive.with_suffix(".zip.sha256")
+          assert checksum_file.read_text().strip() == f"{checksum}  {archive.name}"
+          validation = json.loads(report.read_text())
+          build_info_path = output / "build-info.json"
+          build_info = json.loads(build_info_path.read_text())
+          assert build_info["platform"] == "darwin", build_info
+          for metadata in (build_info, validation):
+              assert metadata["source_commit"] == os.environ["GITHUB_SHA"], metadata
+              assert metadata["architecture"] == "arm64", metadata
+          assert validation["archive_sha256"] == checksum, validation
+          for check in ("codesign_verification", "model_verification", "headless_smoke"):
+              assert validation[check] == "passed", validation
+          assert validation["startup_self_check"].startswith("passed"), validation
+          artifact = Path("build/ci-artifact")
+          artifact.mkdir(parents=True, exist_ok=True)
+          for path in (archive, checksum_file, build_info_path, report):
+              shutil.copy2(path, artifact / path.name)
+          PY
+
+      - name: Upload validated application
+        uses: actions/upload-artifact@v4
+        with:
+          name: emg-desktop-macos-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci-artifact/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload build and runtime diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emg-desktop-macos-arm64-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/logs/
+            build/native-work/**/warn-*.txt
+            build/native-work/**/xref-*.html
+            dist/native/build-info.json
+          if-no-files-found: warn
+          retention-days: 14
