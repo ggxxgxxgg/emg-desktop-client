@@ -1,110 +1,49 @@
 {
   "application": "emg-desktop-client",
-  "version": "1.0.0",
-  "delivery_kind": "source_bundle",
-  "acceptance_as_of": "2026-12-02",
+  "version": "1.1.0",
+  "delivery_kind": "native_windows_candidate_and_macos_arm64_build_kit",
+  "acceptance_as_of": "2026-12-04",
   "acceptance_status": "partially_verified",
   "python": "3.12",
   "entrypoint": "emg_client.__main__:main",
+  "native_entrypoint": "packaging/native_entry.py",
   "config_template": "config/example.json",
   "required_runtime_assets": [
     "src/emg_client",
-    "pyproject.toml",
-    "requirements.lock",
     "config/example.json",
     "assets/hand_landmarker.task"
   ],
-  "model_asset_source": "Source bundles include assets/hand_landmarker.task; a Git checkout must provide the same verified asset or set EMG_HAND_LANDMARKER_MODEL_PATH",
   "model_asset_sha256": "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1",
-  "dependency_lock_scope": "Verified Ubuntu development environment only; Windows/macOS installation and platform-specific dependency resolution remain unverified",
   "platforms": {
     "ubuntu": {
       "adapter": "v4l2/bluez",
-      "camera_api": "cv2.CAP_V4L2",
-      "ble_backend": "bluez",
-      "credential_store": "Secret Service",
-      "gpu_policy": "auto with CPU fallback",
-      "hardware_validation": "S015 local Ubuntu with adapter B (33fa:0012), real wristband and 1920x1080@30 camera verified for the recorded scenarios; adapter A on its original host remains open"
+      "validation": "1,448 offline tests passed at 258a587; recorded hardware evidence in S008"
     },
     "windows": {
       "adapter": "msmf/winrt",
-      "camera_api": "cv2.CAP_MSMF",
-      "ble_backend": "winrt",
-      "credential_store": "Windows Credential Manager",
-      "timer_policy": "timeBeginPeriod(1) during high-rate workers",
-      "gpu_policy": "CPU fallback for MediaPipe Python wheel",
-      "hardware_validation": "Offline adapter simulation only; target installation, BLE, camera and credential store require target-machine validation"
+      "architecture": "x86_64",
+      "packaging_qt": "6.8.3",
+      "validation": "Windows source baseline and targeted fixes executed; native binary results recorded alongside each artifact; real camera and BLE acceptance pending"
     },
     "macos": {
       "adapter": "avfoundation/corebluetooth",
-      "camera_api": "cv2.CAP_AVFOUNDATION",
-      "ble_backend": "corebluetooth",
-      "credential_store": "Keychain",
-      "gpu_policy": "auto with CPU fallback",
-      "hardware_validation": "Offline adapter simulation only; target installation, BLE, camera and credential store require target-machine validation"
+      "architecture": "arm64",
+      "minimum_os": "13",
+      "packaging_qt": "6.11.0",
+      "validation": "M4 target confirmed; no Mac build host available, app build and runtime validation pending"
     }
   },
-  "offline_gate": [
-    "python -m compileall -q src tests",
-    "python -m ruff check src tests",
-    "QT_QPA_PLATFORM=offscreen PYTHONPATH=src python -m pytest -q -k 'not test_real_v4l2_2k_usb_camera_mjpeg_and_keep_alive_if_present'",
-    "QT_QPA_PLATFORM=offscreen PYTHONPATH=src python -m emg_client --self-check",
-    "QT_QPA_PLATFORM=offscreen PYTHONPATH=src python -m emg_client --headless-smoke"
-  ],
-  "verified_software_baseline": {
-    "code_commit": "28de0d71d9fabbc2141e03ae98bef93c8409768a",
-    "offline_tests_passed": 1124,
-    "offline_tests_deselected": 1,
-    "product_scope": "S069 continuous and discrete mock EMG, synthetic camera, recording backfill, four independently checked bundles and simulated upload"
-  },
-  "verified_hardware_scenarios": {
-    "local_adapter_b_product": {
-      "run_id": "20261129T055035Z-babbbc10",
-      "code_commit": "e5a4ab207f9fe4c9153a6ed0a51d27a4c4ae205e",
-      "adapter_usb_id": "33fa:0012",
-      "camera": "1920x1080@30",
-      "hand_side": "left",
-      "bundles": 5,
-      "emg_samples": 62760,
-      "decoded_video_frames": 2298,
-      "motion_trials_detected": 4,
-      "stationary_trials_without_events": 4,
-      "scope": "Recorded host, device, saved parameters and eight trials; application-to-file accounting, no HCI capture or cross-scenario accuracy claim"
-    },
-    "local_scan_regression": {
-      "run_id": "20261201T234949850350Z-2805863",
-      "code_commit": "ef94bd361ba796ffc09f198a0f26ccdfacf9a2d0",
-      "scope": "Operator-confirmed scan readiness, five advertisements and graceful cancellation with a terminal report"
-    },
-    "controlled_active_disconnect_recovery": {
-      "run_id": "20261128T044216Z-16a07232",
-      "scope": "Historical remote Ubuntu adapter B link run; stop/keepalive/restart and one operator-controlled active power-cycle recovery, not an idle recovery or all-platform claim"
-    },
-    "desktop_platform_roundtrip": {
-      "experiment_ids": [8, 9],
-      "scope": "Previously verified real BLE discrete/continuous bundles: upload, ingest, conversion, download hash and replay; not a new upload of the latest five bundles"
-    }
-  },
-  "sampling_policy": "Keep the configured 2000 Hz and report measured arrival rates separately. P007/D-23 accepts the current device's approximately 826 Hz; the latest five windows measured approximately 738-986 Hz. Near-2000 Hz arrival is not a release gate for this accepted scenario.",
-  "stop_policy": "P008/D-24: cmd5 acknowledgement is observational; missing ACK does not block local stop/save or force disconnect. Write failures remain recorded.",
+  "dependency_constraints": "packaging/constraints-runtime.txt",
+  "build_tool_requirements": "packaging/requirements-native.txt",
+  "build_instructions": "packaging/README-native.md",
+  "software_baseline": "258a58787f17cf525d9f23429dc8249a830a740c",
+  "artifact_provenance": "build-info.json and SHA256SUMS in the delivered artifact",
   "known_unverified_hardware": [
-    "Adapter A (10d7:b012) on its original Ubuntu host: normal product acceptance after device recovery",
-    "Windows/macOS target installation, BLE, camera permissions, credential store and full product flow",
-    "Real 60-120 Hz target camera capture and recording; existing high-rate evidence uses synthetic frames",
-    "GPU delegate initialization and benefit on target machines; CPU fallback has offline coverage",
-    "Motion detection across other subjects, lighting and viewpoints; no independently annotated physical onset/offset accuracy"
+    "Windows desktop credentials, actual BLE and camera",
+    "macOS installation, permissions, BLE, camera and Keychain",
+    "60–120 Hz actual camera recording",
+    "GPU delegate execution on target hardware"
   ],
-  "release_blockers": [
-    "Each new target must verify installation, permissions and its devices before a supported-target claim",
-    "Real-camera deployment requires the verified model asset; startup-self-check warnings alone do not prove device readiness",
-    "A deployment without a GPU must retain the verified CPU fallback path"
-  ],
-  "deferred_acceptance": {
-    "target_version": "1.1.0",
-    "scope_decision": "P018",
-    "items": {
-      "S015": "Remaining target-machine, adapter, camera, GPU and cross-condition motion coverage",
-      "S050": "Implement and verify stable pagination for a full platform mirror recovery across the cleanup watermark, including over 500 records, concurrent changes and repeated recovery"
-    }
-  }
+  "quality_policy": "Objective sample quality masks; no automatic Pass/Warn/Reject grading",
+  "stop_policy": "Missing cmd5 ACK is observational and does not block local stop/save"
 }

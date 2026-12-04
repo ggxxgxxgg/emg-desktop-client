@@ -25,5 +25,7 @@ def test_example_config_and_release_manifest_are_loadable() -> None:
     from emg_client.config import AppConfig
 
     AppConfig.from_dict(example)
-    assert manifest["version"] == "1.0.0"
+    from emg_client import __version__
+
+    assert manifest["version"] == __version__
     assert set(manifest["platforms"]) == {"ubuntu", "windows", "macos"}

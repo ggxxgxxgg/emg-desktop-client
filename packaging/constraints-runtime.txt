@@ -1,0 +1,9 @@
+PySide6==6.8.3; sys_platform == "win32"
+PySide6==6.11.0; sys_platform != "win32"
+bleak==0.22.3
+opencv-contrib-python==4.13.0.90
+mediapipe==0.10.32
+numpy==2.2.6
+scipy==1.13.1
+httpx==0.27.0
+keyring==25.7.0

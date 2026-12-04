@@ -48,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     from emg_client.platform_adapters.registry import get_platform_bundle
 
     logger = configure_process_logging(process_role="P1-GUI")
+    config_path = args.config
 
     if args.headless_smoke or args.self_check:
         config = AppConfig.load_json(args.config) if args.config else AppConfig()
@@ -66,6 +67,12 @@ def main(argv: list[str] | None = None) -> int:
             config = AppConfig.load_json(config_path)
         else:
             config = AppConfig()
+
+    if getattr(sys, "frozen", False):
+        from emg_client.platform_adapters.packaged_runtime import packaged_data_root
+
+        existing_config = config_path if config_path is not None and config_path.exists() else None
+        config.data_root_dir = packaged_data_root(config.data_root_dir, existing_config)
 
     if args.self_check:
         from emg_client.platform_adapters.self_check import run_startup_self_check
@@ -104,6 +111,10 @@ def main(argv: list[str] | None = None) -> int:
             ready_pids.keys() == pongs.keys() == exit_codes.keys() == set(WORKER_ROLES)
             and all(code == 0 for code in exit_codes.values())
         )
+        if getattr(sys, "frozen", False):
+            from emg_client.platform_adapters.packaged_runtime import check_packaged_model
+
+            logger.info("Packaged model inference passed: %s", check_packaged_model())
         log_result = logger.info if passed else logger.error
         log_result(
             "Headless smoke %s: gui=%s ready=%s pongs=%d exits=%s",

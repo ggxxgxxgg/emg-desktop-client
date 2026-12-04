@@ -66,9 +66,10 @@ def configure_process_logging(
 
     formatter = StructuredLogFormatter(process_role=process_role, json_mode=json_mode)
 
-    stream_handler = logging.StreamHandler(sys.stderr)
-    stream_handler.setFormatter(formatter)
-    root.addHandler(stream_handler)
+    if sys.stderr is not None:
+        stream_handler = logging.StreamHandler(sys.stderr)
+        stream_handler.setFormatter(formatter)
+        root.addHandler(stream_handler)
 
     if log_dir is not None:
         log_dir.mkdir(parents=True, exist_ok=True)

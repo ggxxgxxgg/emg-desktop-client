@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -48,6 +49,10 @@ def resolve_hand_landmarker_model_path(explicit_path: str | Path | None = None) 
     env_path = os.environ.get("EMG_HAND_LANDMARKER_MODEL_PATH")
     if env_path and env_path.strip():
         candidates.append(Path(env_path))
+
+    bundled_root = getattr(sys, "_MEIPASS", None)
+    if bundled_root is not None:
+        candidates.append(Path(bundled_root) / "assets" / "hand_landmarker.task")
 
     # Relative to <C>/src/emg_client/vision/mediapipe_runner.py
     here = Path(__file__).resolve()
