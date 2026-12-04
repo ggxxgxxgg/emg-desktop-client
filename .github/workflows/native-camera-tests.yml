@@ -50,7 +50,7 @@ jobs:
         run: python -m pip install -c packaging/constraints-runtime.txt -e . pytest
 
       - name: Compare isolated image and GUI regressions
-        timeout-minutes: 6
+        timeout-minutes: 10
         run: |
           python - <<'PY'
           import json
@@ -112,6 +112,16 @@ jobs:
               ("png-roundtrip", png_script),
               ("asset-only", pytest_script("asset-only", [asset_test])),
               ("drag-then-asset", pytest_script("drag-then-asset", [drag_test, asset_test])),
+              ("gui-only", pytest_script("gui-only", [gui])),
+              ("discovery-then-asset", pytest_script("discovery-then-asset", [
+                  "tests/test_native_camera_discovery.py", asset_test,
+              ])),
+              ("selection-then-asset", pytest_script("selection-then-asset", [
+                  "tests/test_native_camera_selection.py", asset_test,
+              ])),
+              ("switching-then-asset", pytest_script("switching-then-asset", [
+                  "tests/test_camera_switching.py", asset_test,
+              ])),
               ("camera-suite", pytest_script("camera-suite", suite)),
           ]
           report = {"source_commit": os.environ["GITHUB_SHA"],
