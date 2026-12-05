@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import queue
+import shutil
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -252,6 +253,31 @@ class P4StorageRuntime:
         self._writer = None
         self._session_active = False
         return error
+
+    def _discard_session(self) -> None:
+        session_id = self._session_id
+        if not session_id or Path(session_id).name != session_id:
+            raise ValueError("Cannot safely discard a session with an invalid ID")
+        if self._writer is not None:
+            if self._writer.is_finalized:
+                raise RuntimeError("Cannot discard an already finalized session")
+            partial_dir = self._writer.partial_dir
+            self._writer.abort(clean_partial=True)
+            self._writer = None
+            if partial_dir.exists():
+                shutil.rmtree(partial_dir)
+
+        videos_root = self._gc.data_root_dir / "videos"
+        resolved_root = videos_root.resolve()
+        for directory in (videos_root / session_id, videos_root / f"{session_id}.partial"):
+            if directory.parent.resolve() != resolved_root or directory.is_symlink():
+                raise ValueError("Refusing to discard data outside the session video directory")
+            if directory.exists():
+                shutil.rmtree(directory)
+
+        self._session_active = False
+        self._last_recovery_path = None
+        self._last_usage_report = self._gc.inspect_usage()
 
     def _build_queue_accounting_snapshot(self) -> dict[str, dict[str, Any]]:
         return {
@@ -575,6 +601,9 @@ class P4StorageRuntime:
                     raise TimeoutError("Discrete event tail did not reach storage")
                 self.drain_all_queues()
                 time.sleep(.002)
+        if payload.get("discard_session"):
+            self._discard_session()
+            return None
         if any(channel is not None and payload.get(key) is not None
                and account.consumed != int(payload[key]) for key, account, channel in expected):
             raise ValueError("Producer terminal queue counts do not match storage")
@@ -724,6 +753,7 @@ class P4StorageRuntime:
                     correlation_id=cmd.command_id,
                     payload=self.build_telemetry_payload(
                         bundle_summary=summary.to_dict() if summary is not None else None,
+                        discarded=bool(cmd.payload.get("discard_session")),
                     ),
                 )
             except Exception as exc:

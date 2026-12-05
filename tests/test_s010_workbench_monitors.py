@@ -50,6 +50,8 @@ def test_workbench_feeds_live_emg_and_camera_monitors(tmp_path: Path) -> None:
         assert window.camera_monitor.last_painted_seq > 0
 
         window.task_panel.stop_button.click()
+        _wait(window.task_panel.save_button.isEnabled)
+        window.task_panel.save_button.click()
         _wait(lambda: controller._state == "idle")
     finally:
         window.close()

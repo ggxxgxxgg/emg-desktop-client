@@ -281,6 +281,8 @@ def test_workbench_previews_before_ble_connection_and_after_stop(tmp_path):
             )
         )
         window.task_panel.stop_button.click()
+        _wait(window.task_panel.save_button.isEnabled)
+        window.task_panel.save_button.click()
         _wait(window.task_panel.start_button.isEnabled)
         _wait(lambda: window.camera_monitor._header is not None)
         seq = window.camera_monitor._header.seq_num

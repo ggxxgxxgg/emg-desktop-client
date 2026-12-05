@@ -255,6 +255,8 @@ def test_s007_workbench_resampling_matrix(tmp_path, monkeypatch, mode, hardware,
         assert time.monotonic() - started >= duration - (2 if not short_run else 0)
         if task.stop_button.isEnabled():
             task.stop_button.click()
+        _wait(task.save_button.isEnabled, timeout=40)
+        task.save_button.click()
         _wait(task.start_button.isEnabled, timeout=40)
         assert set(stopped) == {ProcessRole.P2_EMG, ProcessRole.P3_VISION, ProcessRole.P4_STORAGE}
         assert stopped[ProcessRole.P2_EMG]["session_success"]

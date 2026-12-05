@@ -88,6 +88,8 @@ def test_s011_workbench_mode_matrix_hot_reload_and_clean_shutdown(tmp_path: Path
         )
         QTest.qWait(250)
         task.stop_button.click()
+        _wait(task.save_button.isEnabled)
+        task.save_button.click()
         _wait(lambda: len(_bundle_paths(tmp_path / "sessions")) == 1)
         _wait(task.start_button.isEnabled)
 
@@ -117,6 +119,8 @@ def test_s011_workbench_mode_matrix_hot_reload_and_clean_shutdown(tmp_path: Path
             )
             QTest.qWait(250)
             task.stop_button.click()
+            _wait(task.save_button.isEnabled)
+            task.save_button.click()
             expected_bundles = 2 if sub_mode == "fast_transition" else 3
             _wait(
                 lambda expected_bundles=expected_bundles: len(
@@ -132,6 +136,8 @@ def test_s011_workbench_mode_matrix_hot_reload_and_clean_shutdown(tmp_path: Path
         _wait(task.stop_button.isEnabled)
         QTest.qWait(250)
         task.stop_button.click()
+        _wait(task.save_button.isEnabled)
+        task.save_button.click()
         _wait(lambda: len(_bundle_paths(tmp_path / "sessions")) == 4)
         _wait(task.start_button.isEnabled)
 

@@ -273,6 +273,35 @@ def test_incomplete_results_never_publish_zip_and_received_data_is_recoverable(
     assert recovery.is_dir(), "Startup GC must retain attributable recovery files"
 
 
+def test_discard_session_removes_only_its_partial_data_and_video(tmp_path):
+    cfg = AppConfig(data_root_dir=str(tmp_path))
+    statuses = queue.Queue()
+    storage = P4StorageRuntime(cfg, queue.Queue(), statuses)
+    storage.handle_command(command(C.START_SESSION, payload={"session_id": "discard-me"},
+                                   role=R.P4_STORAGE))
+    video_dir = tmp_path / "videos" / "discard-me"
+    partial_video_dir = tmp_path / "videos" / "discard-me.partial"
+    unrelated_video_dir = tmp_path / "videos" / "keep"
+    video_dir.mkdir(parents=True)
+    partial_video_dir.mkdir()
+    unrelated_video_dir.mkdir()
+
+    statuses.get_nowait()
+    storage.handle_command(command(
+        C.STOP_SESSION, "discard", {
+            "session_id": "discard-me", "abort_session": True, "discard_session": True,
+        }, R.P4_STORAGE,
+    ))
+
+    result = statuses.get_nowait()
+    assert result.payload["discarded"] is True
+    assert storage.writer is None and not storage.session_active
+    assert not list(tmp_path.glob("*.partial"))
+    assert not list(tmp_path.glob("*.zip"))
+    assert not video_dir.exists() and not partial_video_dir.exists()
+    assert unrelated_video_dir.is_dir()
+
+
 def test_start_cannot_finalize_previous_session_and_stale_stop_cannot_steal_it(tmp_path):
     cfg = AppConfig(data_root_dir=str(tmp_path))
     statuses = queue.Queue()
@@ -605,6 +634,10 @@ def test_controller_keeps_stop_pending_until_identity_checked_producers_and_stor
     assert controller._state == "stopping"
     controller.handle_status(StatusEvent(E.SESSION_STOPPED, R.P3_VISION, 1,
         correlation_id="2", payload={"session_id": "current", "session_success": True}))
+    assert controller._state == "awaiting_save"
+    assert not any(kind == C.STOP_SESSION and role == R.P4_STORAGE
+                   for role, kind, _ in sent)
+    controller.save_session()
     assert sent[-1][:2] == (R.P4_STORAGE, C.STOP_SESSION)
     assert sent[-1][2]["producers_complete"] is True
     assert sent[-1][2]["resampling_quality"] == {"sample_status_counts": {"native_clean": 7}}
@@ -628,6 +661,29 @@ def test_controller_close_cancels_visual_stop_instead_of_waiting_for_full_backfi
     assert any(role == R.P3_VISION and kind == C.SHUTDOWN for role, kind, _ in sent)
     assert controller._state == "stopping"
     assert not any(role == R.P4_STORAGE for role, _, _ in sent)
+
+
+def test_controller_close_preserves_completed_session_without_manual_save(gui_controller):
+    controller, sent = gui_controller
+    controller._state = "awaiting_save"
+    controller._stops = {R.P2_EMG: {}, R.P3_VISION: {}}
+
+    controller.close()
+
+    assert sent[-1][:2] == (R.P4_STORAGE, C.STOP_SESSION)
+    assert sent[-1][2]["abort_session"] is True
+
+
+def test_controller_discards_completed_session_on_request(gui_controller):
+    controller, sent = gui_controller
+    controller._state = "awaiting_save"
+    controller._stops = {R.P2_EMG: {}, R.P3_VISION: {}}
+
+    controller.discard_session()
+
+    assert sent[-1][:2] == (R.P4_STORAGE, C.STOP_SESSION)
+    assert sent[-1][2]["abort_session"] is True
+    assert sent[-1][2]["discard_session"] is True
 
 
 def test_gc_protects_active_and_recoverable_recording_owners(tmp_path):

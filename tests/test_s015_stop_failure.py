@@ -203,7 +203,9 @@ def test_failed_ble_stop_reaches_real_zip_and_returns_gui_to_idle(workbench, fai
             controller.handle_status(event)
         controller.handle_status(StatusEvent(Event.SESSION_STOPPED, Role.P3_VISION, 3,
                                              correlation_id="p3-stop"))
-        assert supervisor.send_command.call_count == 3, "P4 must finalize after producer errors"
+        assert supervisor.send_command.call_count == 2, "P4 waits for manual save"
+        controller.save_session()
+        assert supervisor.send_command.call_count == 3, "P4 finalizes after manual save"
         role, command, payload = supervisor.send_command.call_args.args
         assert role == Role.P4_STORAGE and command == Command.STOP_SESSION
         assert not payload["abort_session"]
@@ -260,6 +262,8 @@ def test_producer_error_waits_for_terminal_stop_and_duplicate_cannot_finalize_tw
         stopped = StatusEvent(Event.SESSION_STOPPED, producer, 2, correlation_id=command_id)
         controller.handle_status(stopped)
         controller.handle_status(stopped)
+    assert supervisor.send_command.call_count == 2
+    controller.save_session()
     assert supervisor.send_command.call_count == 3
     controller.handle_status(StatusEvent(Event.ERROR, Role.P4_STORAGE, 4,
                                          correlation_id="p4-stop", payload={"error": "Disk full"}))

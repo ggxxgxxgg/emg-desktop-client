@@ -87,6 +87,9 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
             ) == "rms"
             for status in observed
         ))
+        _wait(task.save_button.isEnabled)
+        assert not list((tmp_path / "sessions").glob("*.zip"))
+        task.save_button.click()
         _wait(lambda: bool(list((tmp_path / "sessions").glob("*.zip"))))
         _wait(task.start_button.isEnabled)
         with ZipFile(next((tmp_path / "sessions").glob("*.zip"))) as bundle:
@@ -136,6 +139,9 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
         ))
         task.stop_button.click()
         assert not device.resampling_enabled.isEnabled()
+        _wait(task.save_button.isEnabled)
+        assert len(list((tmp_path / "sessions").glob("*.zip"))) == 1
+        task.save_button.click()
         _wait(lambda: len(list((tmp_path / "sessions").glob("*.zip"))) == 2)
         _wait(task.start_button.isEnabled)
         for artifact in (tmp_path / "sessions").glob("*.zip"):
@@ -159,6 +165,15 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
         assert saved.resampler.target_sample_rate_hz == 750
         assert saved.resampler.max_interp_gap_ms == 4.5
         assert window.emg_quality.arrival_text == "待采集"
+
+        task.start_button.click()
+        _wait(task.stop_button.isEnabled)
+        task.stop_button.click()
+        _wait(task.discard_button.isEnabled)
+        assert len(list((tmp_path / "sessions").glob("*.zip"))) == 2
+        task.discard_button.click()
+        _wait(task.start_button.isEnabled)
+        assert len(list((tmp_path / "sessions").glob("*.zip"))) == 2
     finally:
         window.close()
         _wait(lambda: not window.isVisible(), timeout=20)

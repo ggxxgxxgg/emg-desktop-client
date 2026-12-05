@@ -43,6 +43,8 @@ class CollectionTaskPanel(CollapsibleSectionCard):
     changed = Signal()
     start_requested = Signal(object)
     stop_requested = Signal()
+    save_requested = Signal()
+    discard_requested = Signal()
     readiness_action_requested = Signal(str)
 
     def __init__(self, config: DiscreteCollectionConfig) -> None:
@@ -87,6 +89,20 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.stop_button.setMinimumWidth(96)
         self.stop_button.clicked.connect(self.stop_requested)
 
+        self.save_button = QPushButton("保存数据")
+        self.save_button.setProperty("role", "accent")
+        self.save_button.setMinimumHeight(34)
+        self.save_button.setMinimumWidth(96)
+        self.save_button.setEnabled(False)
+        self.save_button.clicked.connect(self.save_requested)
+
+        self.discard_button = QPushButton("丢弃数据")
+        self.discard_button.setProperty("role", "danger")
+        self.discard_button.setMinimumHeight(34)
+        self.discard_button.setMinimumWidth(96)
+        self.discard_button.setEnabled(False)
+        self.discard_button.clicked.connect(self.discard_requested)
+
         self.readiness_label = QLabel("就绪")
         self.readiness_label.setProperty("role", "muted")
         self.readiness_label.setWordWrap(False)
@@ -113,6 +129,8 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         cta_row.setSpacing(8)
         cta_row.addWidget(self.start_button)
         cta_row.addWidget(self.stop_button)
+        cta_row.addWidget(self.save_button)
+        cta_row.addWidget(self.discard_button)
         bar_layout.addLayout(cta_row)
 
         # Secondary settings hosted inside the collapsible task drawer section.
@@ -466,13 +484,17 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.error.hide()
         self.start_requested.emit(payload)
 
-    def set_active(self, active: bool, *, pending: bool = False) -> None:
+    def set_active(
+        self, active: bool, *, pending: bool = False, save_ready: bool = False,
+    ) -> None:
         editable = not active and not pending
         self.task_fields.setEnabled(editable)
         self.discrete_section.setEnabled(editable)
         self.motion_section.setEnabled(not pending)
         self.start_button.setEnabled(editable)
         self.stop_button.setEnabled(active and not pending)
+        self.save_button.setEnabled(save_ready)
+        self.discard_button.setEnabled(save_ready)
         if pending:
             self.summary.set_status("处理中", "warning")
         elif active:

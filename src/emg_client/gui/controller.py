@@ -92,6 +92,8 @@ class WorkbenchController(QObject):
         self._filter_payload: dict | None = None
         self._stops: dict[Role, dict] = {}
         self._storage_finalizing = False
+        self._save_requested = False
+        self._discard_requested = False
         self._abort = False
         self._session_error = False
         self._filter_epochs: list[dict] = []
@@ -138,6 +140,8 @@ class WorkbenchController(QObject):
         window.task_panel.changed.connect(self._refresh_controls)
         window.task_panel.start_requested.connect(self.start_session)
         window.task_panel.stop_requested.connect(self.stop_session)
+        window.task_panel.save_requested.connect(self.save_session)
+        window.task_panel.discard_requested.connect(self.discard_session)
         window.task_panel.readiness_action_requested.connect(self._handle_readiness_action)
         window.task_panel.motion_section.apply_requested.connect(self._apply_motion)
         window.task_panel.motion_section.save_requested.connect(self._save_motion_defaults)
@@ -543,6 +547,7 @@ class WorkbenchController(QObject):
             or self._device_busy
             or bool(self._camera_request or self._ble_scan_request)
             or not (idle or self._state == "active"),
+            save_ready=self._state == "awaiting_save" and not blocked,
         )
         self.window.ble_panel.set_busy(blocked or self._device_busy)
         self.window.ble_panel.set_locked(not idle)
@@ -560,6 +565,7 @@ class WorkbenchController(QObject):
             "starting": ("正在启动", "warning"),
             "active": ("采集中", "positive"),
             "stopping": ("正在保存", "warning"),
+            "awaiting_save": ("等待手动保存", "warning"),
         }[self._state]
         self.window.session_badge.set_status(text, tone)
         self.window.waveform_monitor.set_acquisition_active(self._state == "active")
@@ -582,6 +588,8 @@ class WorkbenchController(QObject):
                 self.window.live_phase_label.setText(
                     f"连续采集进行中（已采 {mins:02d}:{secs:02d}）"
                 )
+        elif self._state == "awaiting_save":
+            text, tone = "采集已结束 · 点击“保存数据”生成实验包", "warning"
         elif self._state == "starting":
             text, tone = "正在启动采集进程…", "warning"
         elif self._state == "stopping":
@@ -644,6 +652,8 @@ class WorkbenchController(QObject):
         self.window.cloud_upload_manager.set_collection_active(True)
         self._state = "starting"
         self._abort = False
+        self._save_requested = False
+        self._discard_requested = False
         self._session_error = False
         self._refresh_controls()
         self._request_start(Role.P4_STORAGE)
@@ -658,6 +668,23 @@ class WorkbenchController(QObject):
     def stop_session(self) -> None:
         if self._state == "active":
             self._finish_session()
+
+    def save_session(self) -> None:
+        if self._state != "awaiting_save":
+            return
+        self._save_requested = True
+        self._state = "stopping"
+        self._refresh_controls()
+        self._finalize_if_ready()
+
+    def discard_session(self) -> None:
+        if self._state != "awaiting_save":
+            return
+        self._discard_requested = True
+        self._abort = True
+        self._state = "stopping"
+        self._refresh_controls()
+        self._finalize_if_ready()
 
     def _finish_session(self, *, abort: bool = False) -> None:
         self._state = "stopping"
@@ -689,10 +716,16 @@ class WorkbenchController(QObject):
     def _finalize_if_ready(self) -> None:
         if self._storage_finalizing or len(self._stops) != 2:
             return
+        if not (self._abort or self._save_requested):
+            self._state = "awaiting_save"
+            self.window.live_phase_label.setText("采集已结束，请点击“保存数据”生成实验包。")
+            self._refresh_controls()
+            return
         emg = self._stops[Role.P2_EMG]
         vision = self._stops[Role.P3_VISION]
         payload = {
             "abort_session": self._abort,
+            "discard_session": self._discard_requested,
             "session_id": self._session.get("session_id"),
             "producers_complete": all(
                 data.get("session_success") is not False for data in (emg, vision)
@@ -729,6 +762,8 @@ class WorkbenchController(QObject):
 
     def _return_to_idle(self) -> None:
         self._storage_finalizing = False
+        self._save_requested = False
+        self._discard_requested = False
         self._motion_timer.stop()
         if self._motion_request:
             self.window.task_panel.motion_section.status.setText("采集已结束，请重新应用参数。")
@@ -943,6 +978,8 @@ class WorkbenchController(QObject):
                         )
                     else:
                         self.window.show_notice(f"已保存实验  {filename}", tone="positive")
+                elif payload.get("discarded"):
+                    self.window.show_notice("本次未保存数据已丢弃。", tone="neutral")
                 self._return_to_idle()
             elif request == Command.STOP_SESSION and self._state == "stopping":
                 self._stops[role] = payload
@@ -1047,8 +1084,14 @@ class WorkbenchController(QObject):
         self._camera_timer.stop()
         self._save()
         if self._state == "active":
-            self.stop_session()
+            self._finish_session(abort=True)
+        elif self._state == "awaiting_save":
+            self._abort = True
+            self._state = "stopping"
+            self._finalize_if_ready()
         elif self._state == "stopping":
+            if not self._save_requested:
+                self._abort = True
             self._cancel_visual_stop_for_close()
         self._refresh_controls()
         self._complete_close()

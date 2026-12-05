@@ -211,6 +211,8 @@ def test_workbench_live_apply_save_and_restart_defaults(tmp_path, monkeypatch):
             assert tuning.apply_button.isEnabled() and "未收到" in tuning.status.text()
             assert controller.config.discrete.image_motion_on == .27
         task.stop_button.click()
+        _wait(task.save_button.isEnabled)
+        task.save_button.click()
         _wait(task.start_button.isEnabled)
         with ZipFile(next((tmp_path / "sessions").glob("*.zip"))) as bundle:
             rows = [json.loads(row) for row in bundle.read("motion_diagnostics.jsonl").splitlines()]
