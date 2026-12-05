@@ -123,13 +123,13 @@ jobs:
 
           logs = Path("build/logs/windows-validation").resolve()
           logs.mkdir(parents=True, exist_ok=True)
+          system_root = Path(os.environ["SystemRoot"])
 
           def run_check(name, flag):
               check_dir = logs / name
               check_dir.mkdir()
               env = dict(os.environ, EMG_LOG_DIR=str(check_dir))
-              env["PATH"] = os.pathsep.join((os.path.join(env["SystemRoot"], "System32"),
-                                             env["SystemRoot"]))
+              env["PATH"] = os.pathsep.join((str(system_root / "System32"), str(system_root)))
               result = subprocess.run([str(executable), flag], env=env, capture_output=True,
                                       timeout=120, check=False)
               (check_dir / "stdout.log").write_bytes(result.stdout)
