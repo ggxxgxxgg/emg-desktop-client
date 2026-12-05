@@ -18,7 +18,7 @@ from emg_client.emg.quality_status import (
     BIT_DROPOUT_FILL,
     BIT_FILTER_WARMUP,
 )
-from emg_client.gui.app import EmgZoomDialog
+from emg_client.gui.app import EmgMainWindow, EmgZoomDialog
 from emg_client.gui.waveform import EmgWaveformMonitor
 from emg_client.gui.waveform_model import EmgRingBufferModel
 
@@ -331,6 +331,19 @@ def test_zoom_retains_history_after_source_destruction_and_delete_on_close(app):
     QCoreApplication.sendPostedEvents(zoom, QEvent.Type.DeferredDelete)
     assert not shiboken6.isValid(zoom)
     assert model.receivers(SIGNAL("appended(PyObject,int)")) == 0
+
+
+def test_workbench_releases_shared_history_on_destruction(app):
+    window = EmgMainWindow()
+    model = window.waveform_monitor.model
+    try:
+        zoom = window.open_emg_zoom_dialog()
+        assert zoom.monitor.model is model
+        zoom.close()
+        assert shiboken6.isValid(model)
+    finally:
+        dispose(window)
+    assert not shiboken6.isValid(model)
 
 
 def test_sync_shares_cache_but_theme_resize_and_views_stay_independent(app):

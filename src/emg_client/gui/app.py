@@ -746,6 +746,8 @@ class EmgMainWindow(QMainWindow):
         self.waveform_monitor = EmgWaveformMonitor(
             sample_rate_hz=self.config.emg.effective_sample_rate_hz
         )
+        # Both waveform views share this history for the lifetime of the workbench.
+        self.waveform_monitor.model.setParent(self)
         self.waveform_monitor.set_signal_normalized(bool(self.config.emg.enable_normalize))
         self.waveform_monitor.set_rectify_mode(
             self.config.emg.rectify_mode
